@@ -40,7 +40,12 @@ back. If the app is force-quit while navigating, restart the flight.
 ## Run it
 
 1. Open `XPlaneAvionics.xcodeproj` in Xcode 16 or later.
-2. Under Signing & Capabilities, pick your team and set your own bundle identifier.
+2. Create `Local.xcconfig` next to `Config.xcconfig` with your own team and app ID.
+   Git ignores it. Don't set these in Xcode's Signing tab, which writes them to a tracked file.
+
+       DEVELOPMENT_TEAM = YOURTEAMID
+       PRODUCT_BUNDLE_IDENTIFIER = com.yourname.XPlaneAvionics
+
 3. Run on an iPad with iPadOS 17 or later.
 4. Put the iPad and the X-Plane computer on the same network.
 5. In the app, enter the computer's IP address. Allow local network access when asked.
