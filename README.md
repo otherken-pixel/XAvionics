@@ -7,8 +7,35 @@ endorsed by Garmin or Laminar Research.
 
 ## Status
 
-- PFD: attitude, slip, airspeed, altitude, vertical speed, heading, baro (display only)
-- Navigator: not built yet
+Built and run on an iPad. Not yet tested in flight.
+
+- PFD: air data, HSI and CDI, glidepath, two bearing pointers, speed and VS bugs,
+  VNAV deviation, V-speeds, minimums, timer
+- MFD: moving map, engine gauges, flight plan, nearest airports, traffic, FAA charts
+- GFC 500-style autopilot with VNAV and annunciations, PMA1000BT-style audio panel,
+  transponder
+- Two GTNs: Direct-To, flight plan, holds, airways, OBS, parallel track, US
+  departures, arrivals and approaches, missed approach, messages, FAA charts.
+  They drive X-Plane's GPS needles
+- One window per instrument, combined layouts and keyboard control
+- Not yet: GI 275, visual approaches, checklists, weather, terrain and airspace alerts
+
+The multiple windows and keyboard control have not been tried yet.
+
+## Navigation data
+
+Make the waypoint list from your own X-Plane folder, before building:
+
+    python3 tools/build_navdata.py "/path/to/X-Plane 12/Resources/default data"
+
+For airport names and frequencies:
+
+    python3 tools/build_airports.py "/path/to/X-Plane 12/Global Scenery/Global Airports/Earth nav data/apt.dat"
+
+The output is ignored by git. Don't publish it.
+
+The GTN takes over X-Plane's GPS while it navigates. Press Stop nav to hand it
+back. If the app is force-quit while navigating, restart the flight.
 
 ## Run it
 
@@ -22,15 +49,12 @@ endorsed by Garmin or Laminar Research.
 If the app shows NO DATA, check the IP address, the iPad's Local Network
 permission, X-Plane's network settings and the computer's firewall (UDP 49000).
 
-## Planned panel
+## Windows and keyboard
 
-Simplified practice versions, not replicas.
+The grid button changes what a window shows and opens more windows. On an Apple
+silicon Mac, choose "My Mac (Designed for iPad)" as the run destination.
 
-1. PFD (10.6" layout): attitude and air data
-2. PFD: HSI, CDI and glidepath
-3. GFC 500-style autopilot controller and annunciations
-4. Touchscreen navigator 1: direct-to, flight plan, approaches, map
-5. MFD: map and engine data
-6. Navigator 2
-7. Transponder with ADS-B traffic
-8. Audio panel
+Every shortcut uses Option. The Knobs and Autopilot menus list them. A hardware
+knob box works if it can send those keystrokes.
+
+Charts come from the FAA's d-TPP and are downloaded by the app.
