@@ -21,3 +21,16 @@ endorsed by Garmin or Laminar Research.
 
 If the app shows NO DATA, check the IP address, the iPad's Local Network
 permission, X-Plane's network settings and the computer's firewall (UDP 49000).
+
+## Planned panel
+
+Simplified practice versions, not replicas.
+
+1. PFD (10.6" layout): attitude and air data
+2. PFD: HSI, CDI and glidepath
+3. GFC 500-style autopilot controller and annunciations
+4. Touchscreen navigator 1: direct-to, flight plan, approaches, map
+5. MFD: map and engine data
+6. Navigator 2
+7. Transponder with ADS-B traffic
+8. Audio panel
