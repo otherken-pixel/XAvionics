@@ -191,6 +191,9 @@ extension PFDView {
                             windStyle = windStyle % 3 + 1
                         }
                         menuToggle("Reversionary EIS Strip", lit: reversionary) { reversionary.toggle() }
+                        menuToggle("GFC 500 ESP: \(gfc.espEnabled ? "Enabled" : "Disabled")", lit: gfc.espEnabled) {
+                            toggleESP?()
+                        }
                         Divider()
                         Text("Synthetic Vision (SVT)").font(.subheadline).foregroundStyle(cyan)
                         menuToggle("SVT Terrain", lit: svtEnabled) { svtEnabled.toggle() }
@@ -202,6 +205,7 @@ extension PFDView {
                             menuToggle("TAWS Terrain Shading", lit: svtTaws) { svtTaws.toggle() }
                             menuToggle("Flight Path Marker", lit: svtFpm) { svtFpm.toggle() }
                             menuToggle("Horizon Heading", lit: svtHorizonHdg) { svtHorizonHdg.toggle() }
+                            menuToggle("ProMotion 60 FPS SVT", lit: svt60Fps) { svt60Fps.toggle() }
                         }
                         Divider()
                         Text("SR22 G1 V-Speed Bugs (kt)").font(.subheadline).foregroundStyle(.gray)

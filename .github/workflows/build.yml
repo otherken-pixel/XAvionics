@@ -7,5 +7,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: xcodebuild -project XAvionics.xcodeproj -scheme XAvionics -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
-      - run: xcodebuild -project XAvionics.xcodeproj -scheme XAvionics -destination 'platform=iOS Simulator,name=iPad (10th generation)' CODE_SIGNING_ALLOWED=NO test
+      - name: Build & Test (iOS Simulator)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; sims=[s for r,l in d.items() if 'iOS' in r for s in l if s.get('isAvailable')]; ipad=[s for s in sims if 'iPad' in s['name']]; print((ipad or sims)[0]['udid'])")
+          echo "Using iOS Simulator UDID: $SIM_ID"
+          xcodebuild -project XAvionics.xcodeproj -scheme XAvionics -destination "id=$SIM_ID" CODE_SIGNING_ALLOWED=NO test

@@ -129,6 +129,16 @@ final class CockpitAudio: ObservableObject {
         speak("Smart Glide deactivated", key: "sg_off", cooldown: 5)
     }
 
+    /// GFC 500 AFMS §3 p. 3-5 & §7 p. 7-1: Underspeed / Overspeed protection voice alert.
+    func callAirspeedProtection() {
+        speak("Airspeed, airspeed", key: "gfc_airspeed", cooldown: 8)
+    }
+
+    /// GFC 500 AFMS §3 p. 3-5 & §7 p. 7-2: ESP 10-second auto-LVL autopilot engagement alert.
+    func callEngagingAutopilot() {
+        speak("Engaging autopilot", key: "gfc_esp_lvl", cooldown: 10)
+    }
+
     private func speak(_ phrase: String, key: String, cooldown: TimeInterval) {
         guard enabled, voiceEnabled else { return }
         let now = Date()

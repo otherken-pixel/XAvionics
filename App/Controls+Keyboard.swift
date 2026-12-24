@@ -6,23 +6,48 @@ extension XPlaneLink {
         isLive && (values[ref] ?? 0) >= level
     }
 
-    /// Wings level and level flight (blue LVL button), engaging the autopilot if it is off.
+    /// Wings level and zero vertical speed (blue LVL button, AFMS §7 p. 7-5–7-6), engaging AP + YD if off.
     func levelFlight() {
+        lvlActive = true
+        trackMode = false
         if !isOn(.autopilot) { press(.autopilot) }
         if !isOn(.rollMode, 2) { press(.level) }
-        if !isOn(.altitudeMode, 2) { press(.altitude) }
+        if isBench {
+            set(.vsMode, to: 0)
+            set(.speedMode, to: 0)
+            set(.glideslopeMode, to: 0)
+            set(.altitudeMode, to: 2)
+            let held = ((values[.altitude] ?? 0) / 10).rounded() * 10
+            set(.altitudeHoldFt, to: held)
+            altHoldBaseFt = held
+        } else if !isOn(.altitudeMode, 2) {
+            press(.altitude)
+        }
+        // Re-assert LVL because press(.level/.altitude) clears lvlActive for normal button presses.
+        lvlActive = true
     }
 
-    /// The GFC 500 pitch wheel: changes the target of the active vertical mode.
-    /// Moving it while VNAV is coupled smoothly cancels VNAV into VS mode.
+    /// The GFC 500 UP/DN pitch wheel (AFMS §4 p. 4-3, §7 p. 7-4–7-5):
+    /// - VS: ±100 fpm clamped to -2000...+2000 fpm
+    /// - IAS: ∓1 kt clamped to 77...(Vne - 10) KIAS
+    /// - ALT: ±10 ft clamped to ±200 ft from captured reference altitude
+    /// - PIT: ±0.5° nose up/down
     func nudge(_ direction: Double) {
         onPitchWheel?()
+        lvlActive = false
         if isOn(.vsMode, 2), let rate = values[.selectedVerticalSpeed] {
-            set(.selectedVerticalSpeed, to: rate + direction * 100)
+            set(.selectedVerticalSpeed, to: Self.clampVS(rate + direction * 100))
         } else if isOn(.speedMode, 2), let speed = values[.selectedAirspeed] {
+            let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? 204) : 204.0
             // Nose up means fly slower.
-            set(.selectedAirspeed, to: max(50, speed - direction))
-        } else if !isOn(.altitudeMode, 2) {
+            set(.selectedAirspeed, to: Self.clampIAS(speed - direction, vne: vne))
+        } else if isOn(.altitudeMode, 2) {
+            let cur = values[.altitudeHoldFt] ?? values[.altitude] ?? 0
+            let base = altHoldBaseFt ?? cur
+            altHoldBaseFt = base
+            let next = Self.clampAltHoldNudge(current: cur, base: base, delta: direction * 10)
+            set(.altitudeHoldFt, to: next)
+        } else {
             press(direction > 0 ? .noseUp : .noseDown)
         }
     }

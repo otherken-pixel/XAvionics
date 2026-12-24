@@ -223,6 +223,118 @@ final class XAvionicsTests: XCTestCase {
         XCTAssertEqual(computer.peaks[0], 1475)
     }
 
+    // MARK: - GFC 500 (Cirrus SR22 AFMS) Autopilot & Protections Parity
+
+    func testGFC500PitchWheelClamping() {
+        // AFMS §7 (p. 7-4–7-5): VS -2000..+2000 FPM (100 FPM steps), IAS 77..Vne-10 KIAS, ALT ±200 ft (10 ft steps)
+        XCTAssertEqual(XPlaneLink.clampVS(-2500), -2000)
+        XCTAssertEqual(XPlaneLink.clampVS(2600), 2000)
+        XCTAssertEqual(XPlaneLink.clampVS(760), 800)
+
+        XCTAssertEqual(XPlaneLink.clampIAS(65, vne: 204), 77)
+        XCTAssertEqual(XPlaneLink.clampIAS(202, vne: 204), 194)
+        XCTAssertEqual(XPlaneLink.clampIAS(115, vne: 204), 115)
+
+        XCTAssertEqual(XPlaneLink.clampAltHoldNudge(current: 3000, base: 3000, delta: 10), 3010)
+        XCTAssertEqual(XPlaneLink.clampAltHoldNudge(current: 3190, base: 3000, delta: 50), 3200)
+        XCTAssertEqual(XPlaneLink.clampAltHoldNudge(current: 2810, base: 3000, delta: -50), 2800)
+    }
+
+    func testGFC500ESPThresholdsAndRollHysteresis() {
+        // Nominal cruise: ESP inactive
+        let nominal = XPlaneLink.evaluateESP(pitch: 4, roll: 20, ias: 140, agl: 2000, prevRollSide: 0)
+        XCTAssertFalse(nominal.active)
+
+        // Roll engages > 45° and holds until back inside 30° on that side (AFMS Fig. 7-1 & 7-2)
+        let rightEngage = XPlaneLink.evaluateESP(pitch: 2, roll: 46, ias: 140, agl: 2000, prevRollSide: 0)
+        XCTAssertTrue(rightEngage.active)
+        XCTAssertEqual(rightEngage.rollSide, 1)
+        XCTAssertEqual(rightEngage.reason, "ROLL")
+
+        let rightHold = XPlaneLink.evaluateESP(pitch: 2, roll: 34, ias: 140, agl: 2000, prevRollSide: 1)
+        XCTAssertTrue(rightHold.active)
+        XCTAssertEqual(rightHold.rollSide, 1)
+
+        let rightClear = XPlaneLink.evaluateESP(pitch: 2, roll: 29, ias: 140, agl: 2000, prevRollSide: 1)
+        XCTAssertFalse(rightClear.active)
+        XCTAssertEqual(rightClear.rollSide, 0)
+
+        // Pitch +23° / -15°, High speed > 201 kt, Low speed < 72 kt only > 200 ft AGL
+        XCTAssertEqual(XPlaneLink.evaluateESP(pitch: 24, roll: 0, ias: 110, agl: 2000, prevRollSide: 0).reason, "PITCH")
+        XCTAssertEqual(XPlaneLink.evaluateESP(pitch: -16, roll: 0, ias: 140, agl: 2000, prevRollSide: 0).reason, "PITCH")
+        XCTAssertEqual(XPlaneLink.evaluateESP(pitch: 0, roll: 0, ias: 202, agl: 2000, prevRollSide: 0).reason, "HIGH SPD")
+        XCTAssertEqual(XPlaneLink.evaluateESP(pitch: 0, roll: 0, ias: 70, agl: 500, prevRollSide: 0).reason, "LOW SPD")
+        XCTAssertFalse(XPlaneLink.evaluateESP(pitch: 0, roll: 0, ias: 70, agl: 150, prevRollSide: 0).active)
+
+        // Outside ±50° pitch or ±75° roll engagement envelope: ESP inactive
+        XCTAssertFalse(XPlaneLink.evaluateESP(pitch: 55, roll: 0, ias: 110, agl: 2000, prevRollSide: 0).active)
+        XCTAssertFalse(XPlaneLink.evaluateESP(pitch: 0, roll: 80, ias: 140, agl: 2000, prevRollSide: 0).active)
+    }
+
+    func testGFC500SpeedProtectionHysteresis() {
+        // AFMS §7 (p. 7-1–7-2): MINSPD <=77 / >82 kt; MAXSPD >=Vne-10 (194) / <186 kt
+        XCTAssertTrue(XPlaneLink.evaluateSpeedProtection(ias: 77, vne: 204, apOn: true, prevMin: false, prevMax: false).minSpd)
+        XCTAssertTrue(XPlaneLink.evaluateSpeedProtection(ias: 80, vne: 204, apOn: true, prevMin: true, prevMax: false).minSpd)
+        XCTAssertFalse(XPlaneLink.evaluateSpeedProtection(ias: 83, vne: 204, apOn: true, prevMin: true, prevMax: false).minSpd)
+
+        XCTAssertTrue(XPlaneLink.evaluateSpeedProtection(ias: 194, vne: 204, apOn: true, prevMin: false, prevMax: false).maxSpd)
+        XCTAssertTrue(XPlaneLink.evaluateSpeedProtection(ias: 190, vne: 204, apOn: true, prevMin: false, prevMax: true).maxSpd)
+        XCTAssertFalse(XPlaneLink.evaluateSpeedProtection(ias: 185, vne: 204, apOn: true, prevMin: false, prevMax: true).maxSpd)
+
+        let apOff = XPlaneLink.evaluateSpeedProtection(ias: 70, vne: 204, apOn: false, prevMin: true, prevMax: false)
+        XCTAssertFalse(apOff.minSpd)
+        XCTAssertFalse(apOff.maxSpd)
+    }
+
+    @MainActor
+    func testGFC500APAutoEngagesYDAndAPDiscClearsBoth() {
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        let prevBenchFly = d.object(forKey: "benchFly")
+        defer {
+            if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") }
+            if let prevBenchFly { d.set(prevBenchFly, forKey: "benchFly") } else { d.removeObject(forKey: "benchFly") }
+        }
+        d.set(true, forKey: "bench")
+        d.set(false, forKey: "benchFly")
+
+        let link = XPlaneLink()
+        defer { link.stop() }
+        link.start(host: "")
+
+        // Engaging AP automatically engages Yaw Damper (AFMS §4 p. 4-2)
+        link.press(.autopilot)
+        XCTAssertTrue(link.isOn(.autopilot))
+        XCTAssertTrue(link.isOn(.yawDamper))
+
+        // Pressing GMC AP key disengages AP but leaves YD engaged
+        link.press(.autopilot)
+        XCTAssertFalse(link.isOn(.autopilot))
+        XCTAssertTrue(link.isOn(.yawDamper))
+
+        // Re-engage AP, then press Yoke AP DISC -> disconnects BOTH AP and YD
+        link.press(.autopilot)
+        link.press(.apDisconnect)
+        XCTAssertFalse(link.isOn(.autopilot))
+        XCTAssertFalse(link.isOn(.yawDamper))
+        XCTAssertNotNil(link.apDisconnected)
+        XCTAssertNotNil(link.ydDisconnected)
+
+        // Second press of Yoke AP DISC silences & clears disconnect alerts (AFMS §3 p. 3-3)
+        link.press(.apDisconnect)
+        XCTAssertNil(link.apDisconnected)
+        XCTAssertNil(link.ydDisconnected)
+
+        // Blue LVL engages AP+YD in wings-level / zero-VS; TRK cancels LVL
+        link.levelFlight()
+        XCTAssertTrue(link.lvlActive)
+        XCTAssertTrue(link.isOn(.autopilot))
+        XCTAssertTrue(link.isOn(.yawDamper))
+        link.toggleTrackMode()
+        XCTAssertFalse(link.lvlActive)
+        XCTAssertTrue(link.trackMode)
+    }
+
     // MARK: - Menu Shortcut Uniqueness (prevents macOS UIMenuBuilder launch crash)
 
     @MainActor

@@ -155,7 +155,43 @@ struct GTNView: View {
     var page: Page { stack.last ?? .home }
 
     var body: some View {
-        GeometryReader { space in
+        lifecycleContainer
+            .alert("Delete the active flight plan?", isPresented: $confirmDelete) {
+                Button("Cancel", role: .cancel) {}
+                Button("OK", role: .destructive) {
+                    navigator.clear()
+                    stack = [.flightPlan]
+                }
+            }
+            .alert("Set Transponder to Squawk 7700?", isPresented: $confirmSquawk7700) {
+                Button("Cancel", role: .cancel) {}
+                Button("Squawk 7700", role: .destructive) {
+                    glide.setEmergencySquawk(set: set)
+                }
+            } message: {
+                Text("Transponder will be tuned to emergency code 7700 in ALT mode.")
+            }
+            .alert("Cancel Smart Glide?", isPresented: $confirmCancelGlide) {
+                Button("Keep Active", role: .cancel) {}
+                Button("Cancel Smart Glide", role: .destructive) {
+                    glide.deactivate(navigator: navigator)
+                }
+            }
+            .modifier(GTNDialogsModifier(
+                header: $header,
+                airwayMenuName: $airwayMenuName,
+                collapsedAirways: $collapsedAirways,
+                navigator: navigator,
+                airportIdent: { airportIdent($0) },
+                onViewCharts: { show(.charts($0)) },
+                onSelectProcedure: { openProcedure($0) }
+            ))
+    }
+
+    private var lifecycleContainer: some View {
+        let altBucket = Int((values[.altitude] ?? 0) / 50)
+        let latBucket = Int((values[.latitude] ?? 0) * 500)
+        return GeometryReader { space in
             AnyView(unitView)
                 .scaleEffect(min(space.size.width / 875, space.size.height / 403))
                 .position(x: space.size.width / 2, y: space.size.height / 2)
@@ -171,12 +207,12 @@ struct GTNView: View {
             runways = await r
             map = await m
         }
-        .onChange(of: Int((values[.altitude] ?? 0) / 50)) { _, _ in
+        .onChange(of: altBucket) { _, _ in
             if glide.isActive {
                 glide.update(navigator: navigator, book: book, runways: runways, values: values)
             }
         }
-        .onChange(of: Int((values[.latitude] ?? 0) * 500)) { _, _ in
+        .onChange(of: latBucket) { _, _ in
             if glide.isActive {
                 glide.update(navigator: navigator, book: book, runways: runways, values: values)
             }
@@ -190,55 +226,6 @@ struct GTNView: View {
             if navigator.selfTest {
                 navigator.selfTest = false
                 navigator.release()
-            }
-        }
-        .alert("Delete the active flight plan?", isPresented: $confirmDelete) {
-            Button("Cancel", role: .cancel) {}
-            Button("OK", role: .destructive) {
-                navigator.clear()
-                stack = [.flightPlan]
-            }
-        }
-        .alert("Set Transponder to Squawk 7700?", isPresented: $confirmSquawk7700) {
-            Button("Cancel", role: .cancel) {}
-            Button("Squawk 7700", role: .destructive) {
-                glide.setEmergencySquawk(set: set)
-            }
-        } message: {
-            Text("Transponder will be tuned to emergency code 7700 in ALT mode.")
-        }
-        .alert("Cancel Smart Glide?", isPresented: $confirmCancelGlide) {
-            Button("Keep Active", role: .cancel) {}
-            Button("Cancel Smart Glide", role: .destructive) {
-                glide.deactivate(navigator: navigator)
-            }
-        }
-        .confirmationDialog(header.map { "\($0.rawValue) options" } ?? "",
-                            isPresented: Binding(get: { header != nil }, set: { if !$0 { header = nil } }),
-                            titleVisibility: .visible) {
-            if let kind = header {
-                if kind == .approach, let start = navigator.approachStart {
-                    Button("Activate Approach") { navigator.activateProcedure(at: start) }
-                    Button("Activate Vectors to Final") { navigator.vectorsToFinal(from: start) }
-                    Button("Activate Missed Approach") { navigator.activateMissed() }
-                }
-                Button("View Charts") { show(.charts(airportIdent(kind))) }
-                Button("Select \(kind.rawValue)") { openProcedure(kind) }
-                Button("Remove \(kind.rawValue)", role: .destructive) { navigator.removeProcedure(kind) }
-            }
-        }
-        .confirmationDialog(airwayMenuName.map { "Airway \($0)" } ?? "",
-                            isPresented: Binding(get: { airwayMenuName != nil }, set: { if !$0 { airwayMenuName = nil } }),
-                            titleVisibility: .visible) {
-            if let name = airwayMenuName {
-                Button(collapsedAirways.contains(name) ? "Expand Airway" : "Collapse Airway") {
-                    if collapsedAirways.contains(name) { collapsedAirways.remove(name) }
-                    else { collapsedAirways.insert(name) }
-                }
-                Button("Remove Airway", role: .destructive) {
-                    collapsedAirways.remove(name)
-                    navigator.removeAirway(name)
-                }
             }
         }
     }
@@ -2036,6 +2023,48 @@ struct GTNView: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
+    }
+}
+
+private struct GTNDialogsModifier: ViewModifier {
+    @Binding var header: ProcedureKind?
+    @Binding var airwayMenuName: String?
+    @Binding var collapsedAirways: Set<String>
+    let navigator: Navigator
+    let airportIdent: (ProcedureKind) -> String
+    let onViewCharts: (String) -> Void
+    let onSelectProcedure: (ProcedureKind) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(header.map { "\($0.rawValue) options" } ?? "",
+                                isPresented: Binding(get: { header != nil }, set: { if !$0 { header = nil } }),
+                                titleVisibility: .visible) {
+                if let kind = header {
+                    if kind == .approach, let start = navigator.approachStart {
+                        Button("Activate Approach") { navigator.activateProcedure(at: start) }
+                        Button("Activate Vectors to Final") { navigator.vectorsToFinal(from: start) }
+                        Button("Activate Missed Approach") { navigator.activateMissed() }
+                    }
+                    Button("View Charts") { onViewCharts(airportIdent(kind)) }
+                    Button("Select \(kind.rawValue)") { onSelectProcedure(kind) }
+                    Button("Remove \(kind.rawValue)", role: .destructive) { navigator.removeProcedure(kind) }
+                }
+            }
+            .confirmationDialog(airwayMenuName.map { "Airway \($0)" } ?? "",
+                                isPresented: Binding(get: { airwayMenuName != nil }, set: { if !$0 { airwayMenuName = nil } }),
+                                titleVisibility: .visible) {
+                if let name = airwayMenuName {
+                    Button(collapsedAirways.contains(name) ? "Expand Airway" : "Collapse Airway") {
+                        if collapsedAirways.contains(name) { collapsedAirways.remove(name) }
+                        else { collapsedAirways.insert(name) }
+                    }
+                    Button("Remove Airway", role: .destructive) {
+                        collapsedAirways.remove(name)
+                        navigator.removeAirway(name)
+                    }
+                }
+            }
     }
 }
 

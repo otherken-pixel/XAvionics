@@ -14,6 +14,8 @@ struct PFDView: View {
     @ObservedObject var navigator: Navigator
     var computer: EngineComputer? = nil
     let apDisconnected: Date?
+    var gfc: GFC500Status = GFC500Status()
+    var toggleESP: (() -> Void)? = nil
     let values: [DataRef: Double]
     let isLive: Bool
     var traffic: [Int: Target] = [:]
@@ -47,6 +49,7 @@ struct PFDView: View {
     @AppStorage("pfdSvtFpm") var svtFpm = true
     @AppStorage("pfdSvtHorizonHdg") var svtHorizonHdg = true
     @AppStorage("pfdSvtTraffic") var svtTraffic = true
+    @AppStorage("pfdSvt60Fps") var svt60Fps = false
     @AppStorage("pfdInsetMap") var insetMap = false
 
     @ObservedObject var terrain = TerrainStore.shared
@@ -154,7 +157,8 @@ struct PFDView: View {
                                      y: (geometry.size.height - Self.size.height * scale) / 2)
                 ZStack(alignment: .topLeading) {
                     if let cam = svtCamera {
-                        SVTMetalView(camera: cam, tawsEnabled: svtTaws, terrainRevision: terrain.revision)
+                        SVTMetalView(camera: cam, tawsEnabled: svtTaws, terrainRevision: terrain.revision,
+                                     preferredFPS: svt60Fps ? 60 : 30)
                             .frame(width: 1180 * scale, height: 708 * scale)
                             .offset(x: origin.x, y: origin.y)
                             .allowsHitTesting(false)
@@ -169,19 +173,20 @@ struct PFDView: View {
                     }
                 }
                 .contentShape(Rectangle())
+                .defersSystemGestures(on: .bottom)
                 .gesture(DragGesture(minimumDistance: 0)
                     .onChanged { drag in
                         let start = canvasPoint(drag.startLocation, origin, scale)
                         if turned == 0 {
                             let dLeft = hypot(start.x - Self.leftKnob.x, start.y - Self.leftKnob.y)
                             let dRight = hypot(start.x - Self.rightKnob.x, start.y - Self.rightKnob.y)
-                            dragOuter = (dLeft > 24 && dLeft < 60) || (dRight > 24 && dRight < 60)
+                            dragOuter = (dLeft > 24 && dLeft < 64) || (dRight > 24 && dRight < 64)
                         }
                         turn(start: start, travel: drag.translation.height / scale, outer: dragOuter)
                     }
                     .onEnded { drag in
                         if turned == 0 && abs(drag.translation.height / scale) < 8 {
-                            tap(canvasPoint(drag.startLocation, origin, scale))
+                            tap(canvasPoint(drag.startLocation, origin, scale), scale: scale)
                         }
                         turned = 0
                     })
@@ -338,7 +343,17 @@ struct PFDView: View {
     }
 
     private func hit(_ point: CGPoint, _ center: CGPoint) -> Bool {
-        hypot(point.x - center.x, point.y - center.y) < 58
+        hypot(point.x - center.x, point.y - center.y) < 62
+    }
+
+    /// Expands small canvas hit zones when scaled down (e.g. 0.75x on 7.6" iPhone Duo)
+    /// so every touch target remains comfortable (>= 44 pt) without overlapping neighbors.
+    private func hitZone(_ rect: CGRect, scale: Double, maxPadX: CGFloat = 10, maxPadY: CGFloat = 12) -> CGRect {
+        guard scale > 0.1, scale < 0.92 else { return rect }
+        let targetCanvas = 44.0 / scale
+        let padX = min(maxPadX, max(0, (targetCanvas - rect.width) / 2))
+        let padY = min(maxPadY, max(0, (targetCanvas - rect.height) / 2))
+        return rect.insetBy(dx: -padX, dy: -padY)
     }
 
     func centerCourseToStation() {
@@ -402,41 +417,59 @@ struct PFDView: View {
 
         if hit(start, Self.leftKnob) {
             stepLeft(amount * (outer ? 10 : 1))
+            CockpitHaptics.knobDetent(coarse: outer)
         } else if hit(start, Self.rightKnob) {
             stepRight(amount, coarse: outer)
+            CockpitHaptics.knobDetent(coarse: outer)
         }
     }
 
-    private func tap(_ point: CGPoint) {
-        if Self.leftHdgLabelArea.contains(point) {
+    private func tap(_ point: CGPoint, scale: Double = 1.0) {
+        if hitZone(Self.leftHdgLabelArea, scale: scale, maxPadX: 2, maxPadY: 14).contains(point) {
             leftSetsCourse = false
-        } else if Self.leftCrsLabelArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.leftCrsLabelArea, scale: scale, maxPadX: 2, maxPadY: 14).contains(point) {
             leftSetsCourse = true
-        } else if Self.rightBaroLabelArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.rightBaroLabelArea, scale: scale, maxPadX: 1, maxPadY: 14).contains(point) {
             rightMode = .baro
-        } else if Self.rightAltLabelArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.rightAltLabelArea, scale: scale, maxPadX: 1, maxPadY: 14).contains(point) {
             rightMode = .altitude
-        } else if Self.rightMinLabelArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.rightMinLabelArea, scale: scale, maxPadX: 1, maxPadY: 14).contains(point) {
             rightMode = .minimums
+            CockpitHaptics.softkeyTap()
         } else if hit(point, Self.leftKnob) {
             leftSetsCourse.toggle()
+            CockpitHaptics.softkeyTap()
         } else if hit(point, Self.rightKnob) {
             rightMode = RightKnob(rawValue: (rightMode.rawValue + 1) % 3) ?? .baro
-        } else if Self.leftOuterMinus.contains(point) { stepLeft(-10) }
-        else if Self.leftOuterPlus.contains(point) { stepLeft(10) }
-        else if Self.leftInnerMinus.contains(point) { stepLeft(-1) }
-        else if Self.leftInnerPlus.contains(point) { stepLeft(1) }
-        else if Self.leftSyncBtn.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.leftOuterMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepLeft(-10); CockpitHaptics.knobDetent(coarse: true)
+        } else if hitZone(Self.leftOuterPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepLeft(10); CockpitHaptics.knobDetent(coarse: true)
+        } else if hitZone(Self.leftInnerMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepLeft(-1); CockpitHaptics.knobDetent(coarse: false)
+        } else if hitZone(Self.leftInnerPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepLeft(1); CockpitHaptics.knobDetent(coarse: false)
+        } else if hitZone(Self.leftSyncBtn, scale: scale, maxPadX: 6, maxPadY: 10).contains(point) {
             if leftSetsCourse {
                 centerCourseToStation()
             } else if let hdg = values[.heading] {
                 set(.headingBug, hdg.rounded())
             }
-        } else if Self.rightOuterMinus.contains(point) { stepRight(-1, coarse: true) }
-        else if Self.rightOuterPlus.contains(point) { stepRight(1, coarse: true) }
-        else if Self.rightInnerMinus.contains(point) { stepRight(-1, coarse: false) }
-        else if Self.rightInnerPlus.contains(point) { stepRight(1, coarse: false) }
-        else if Self.rightSyncBtn.contains(point) {
+            CockpitHaptics.modeEngage()
+        } else if hitZone(Self.rightOuterMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepRight(-1, coarse: true); CockpitHaptics.knobDetent(coarse: true)
+        } else if hitZone(Self.rightOuterPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepRight(1, coarse: true); CockpitHaptics.knobDetent(coarse: true)
+        } else if hitZone(Self.rightInnerMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepRight(-1, coarse: false); CockpitHaptics.knobDetent(coarse: false)
+        } else if hitZone(Self.rightInnerPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
+            stepRight(1, coarse: false); CockpitHaptics.knobDetent(coarse: false)
+        } else if hitZone(Self.rightSyncBtn, scale: scale, maxPadX: 6, maxPadY: 10).contains(point) {
             switch rightMode {
             case .baro: set(.baro, 29.92)
             case .altitude:
@@ -444,27 +477,30 @@ struct PFDView: View {
             case .minimums:
                 minimums = 0
             }
-        } else if Self.hdgBoxArea.contains(point) {
-            openKeypad(.hdg)
-        } else if Self.crsBoxArea.contains(point) {
-            openKeypad(.crs)
-        } else if Self.altSelArea.contains(point) {
-            openKeypad(.alt)
-        } else if Self.baroBoxArea.contains(point) {
-            openKeypad(.baro)
-        } else if Self.minBoxArea.contains(point) {
-            openKeypad(.min)
-        } else if Self.tempBoxArea.contains(point) {
-            tempMode = (tempMode + 1) % 3
-        } else if Self.menuArea.contains(point) {
-            showMenu.toggle()
-        } else if Self.obsArea.contains(point) {
+            CockpitHaptics.modeEngage()
+        } else if hitZone(Self.hdgBoxArea, scale: scale).contains(point) {
+            openKeypad(.hdg); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.crsBoxArea, scale: scale).contains(point) {
+            openKeypad(.crs); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.altSelArea, scale: scale).contains(point) {
+            openKeypad(.alt); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.baroBoxArea, scale: scale).contains(point) {
+            openKeypad(.baro); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.minBoxArea, scale: scale).contains(point) {
+            openKeypad(.min); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.tempBoxArea, scale: scale).contains(point) {
+            tempMode = (tempMode + 1) % 3; CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.menuArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
+            showMenu.toggle(); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.obsArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
             if navigator.suspended { navigator.unsuspend() } else { navigator.toggleOBS() }
-        } else if Self.hsiModeArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.hsiModeArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
             if !hsiArc && !hsiMap { hsiArc = true }
             else if hsiArc { hsiArc = false; hsiMap = true }
             else { hsiMap = false }
-        } else if Self.timerArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.timerArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
             if showUTC {
                 showUTC = false
             } else if let start = timerStart {
@@ -475,16 +511,20 @@ struct PFDView: View {
             } else {
                 timerStart = Date()
             }
-        } else if Self.bearingArea.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.bearingArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
             bearing = Bearing(rawValue: (bearing.rawValue + 1) % 4) ?? .off
-        } else if Self.bearing2Area.contains(point) {
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.bearing2Area, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
             bearing2 = Bearing(rawValue: (bearing2.rawValue + 1) % 4) ?? .off
-        } else if Self.standardArea.contains(point) {
-            toggleStdBaro()
-        } else if Self.cdiArea.contains(point)
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.standardArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
+            toggleStdBaro(); CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.cdiArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point)
                     || CGRect(x: 468, y: 308, width: 264, height: 46).contains(point) {
             guard let source = values[.source] else { return }
             set(.source, Double((Int(source) + 1) % 3))
+            CockpitHaptics.modeEngage()
         }
     }
 
@@ -649,6 +689,24 @@ struct PFDView: View {
             }
         }
 
+        // GFC 500 AFMS Fig. 7-1 & 7-2 (p. 7-3): Green ESP roll limit double-hash marks (||) at ±45°;
+        // when exceeded, the crossed side shifts inward to ±30° disengagement limit.
+        if gfc.espEnabled && (values[.autopilot] ?? 0) < 1 && !declutter {
+            let leftESP: Double = gfc.espActiveRoll == -1 ? -30.0 : -45.0
+            let rightESP: Double = gfc.espActiveRoll == 1 ? 30.0 : 45.0
+            for angle in [leftESP, rightESP] {
+                var espTick = scaleCtx
+                espTick.rotate(by: .degrees(angle))
+                line(espTick, CGPoint(x: -2.5, y: -132), CGPoint(x: -2.5, y: -146), width: 2.2, color: green)
+                line(espTick, CGPoint(x: 2.5, y: -132), CGPoint(x: 2.5, y: -146), width: 2.2, color: green)
+            }
+            if let reason = gfc.espActiveReason {
+                let badge = CGRect(x: 546, y: 54, width: 108, height: 22)
+                fill(context, badge, green.opacity(0.92))
+                text(context, "ESP \(reason)", at: CGPoint(x: badge.midX, y: badge.midY), size: 12, color: .black)
+            }
+        }
+
         // Roll pointer + slip/skid trapezoid
         triangle(ptrCtx, CGPoint(x: 0, y: -131), CGPoint(x: -10, y: -114), CGPoint(x: 10, y: -114), .white)
         if let slip = values[.slip] {
@@ -728,10 +786,14 @@ struct PFDView: View {
     }
 
     private var currentLateralActive: String? {
+        if gfc.lvlActive { return "LVL" }
+        if Int(values[.togaStatus] ?? 0) == 2 {
+            return (values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA"
+        }
+        if gfc.trackMode && Int(values[.headingMode] ?? 0) == 2 { return "TRK" }
         let gps = Int(values[.source] ?? 2) == 2
         let radio = localizerTuned ? "LOC" : "VOR"
         let choices: [(DataRef, String)] = [
-            (.togaStatus, "TO/GA"),
             (.backCourseMode, "BC"),
             (.approachMode, gps ? "GPS" : localizerTuned ? "LOC" : "VAPP"),
             (.gpsMode, "GPS"),
@@ -743,6 +805,10 @@ struct PFDView: View {
     }
 
     private var currentVerticalActive: String? {
+        if gfc.lvlActive { return "LVL" }
+        if Int(values[.togaStatus] ?? 0) == 2 {
+            return (values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA"
+        }
         if navigator.vnavAltCaptured != nil { return "ALTV" }
         if navigator.vnavCoupled { return "VNAV" }
         let gps = Int(values[.source] ?? 2) == 2
@@ -751,7 +817,6 @@ struct PFDView: View {
             (.altitudeMode, "ALT"),
             (.vsMode, "VS"),
             (.speedMode, "IAS"),
-            (.togaStatus, "TO/GA"),
             (.pitchMode, "PIT"),
         ]
         return choices.first { Int(values[$0.0] ?? 0) == 2 }?.1
@@ -764,16 +829,27 @@ struct PFDView: View {
         let gps = Int(values[.source] ?? 2) == 2
         let radio = localizerTuned ? "LOC" : "VOR"
         let latChoices: [(DataRef, String)] = [
-            (.togaStatus, "TO/GA"), (.backCourseMode, "BC"),
+            (.togaStatus, (values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA"),
+            (.backCourseMode, "BC"),
             (.approachMode, gps ? "GPS" : localizerTuned ? "LOC" : "VAPP"),
             (.gpsMode, "GPS"), (.navMode, gps ? "GPS" : radio),
-            (.headingMode, "HDG"), (.rollMode, "ROL"),
+            (.headingMode, gfc.trackMode ? "TRK" : "HDG"), (.rollMode, "ROL"),
         ]
 
-        // Lateral active (green, reverse-video flash for 5s on capture) + armed (white below).
+        // Lateral active: AFMS §4 (p. 4-2) 10s inverse-video green flash on normal capture,
+        // or 10s flashing amber on abnormal mode reversion.
+        let flashPhase = Int(now.timeIntervalSinceReferenceDate * 4) % 2 == 0
         if let active = currentLateralActive {
-            let flash = now.timeIntervalSince(latCaptureAt) < 5 && Int(now.timeIntervalSince(latCaptureAt) * 4) % 2 == 0
-            if flash {
+            let abnormal = gfc.abnormalLatRevertAt.map { now.timeIntervalSince($0) < 10 } ?? false
+            let normalFlash = now.timeIntervalSince(latCaptureAt) < 10 && flashPhase
+            if abnormal {
+                if flashPhase {
+                    fill(context, CGRect(x: 332, y: 4, width: 108, height: 22), amber)
+                    text(context, active, at: CGPoint(x: 386, y: 15), size: 19, color: .black)
+                } else {
+                    text(context, active, at: CGPoint(x: 386, y: 15), size: 19, color: amber)
+                }
+            } else if normalFlash {
                 fill(context, CGRect(x: 332, y: 4, width: 108, height: 22), green)
                 text(context, active, at: CGPoint(x: 386, y: 15), size: 19, color: .black)
             } else {
@@ -803,8 +879,16 @@ struct PFDView: View {
         default: break
         }
         if activeVert != nil {
-            let flash = now.timeIntervalSince(vertCaptureAt) < 5 && Int(now.timeIntervalSince(vertCaptureAt) * 4) % 2 == 0
-            if flash {
+            let abnormal = gfc.abnormalVertRevertAt.map { now.timeIntervalSince($0) < 10 } ?? false
+            let normalFlash = now.timeIntervalSince(vertCaptureAt) < 10 && flashPhase
+            if abnormal {
+                if flashPhase {
+                    fill(context, CGRect(x: 754, y: 4, width: 144, height: 22), amber)
+                    text(context, label, at: CGPoint(x: 826, y: 15), size: 14, color: .black)
+                } else {
+                    text(context, label, at: CGPoint(x: 826, y: 15), size: 14, color: amber)
+                }
+            } else if normalFlash {
                 fill(context, CGRect(x: 754, y: 4, width: 144, height: 22), green)
                 text(context, label, at: CGPoint(x: 826, y: 15), size: 14, color: .black)
             } else {
@@ -816,7 +900,7 @@ struct PFDView: View {
         var armedVert: [String] = []
         let onGlide = activeVert == "GP" || activeVert == "GS"
         if !onGlide {
-            let climbing = ["VS", "IAS", "TO/GA", "PIT", "VNAV"].contains(activeVert ?? "")
+            let climbing = ["VS", "IAS", "TO", "GA", "TO/GA", "PIT", "VNAV"].contains(activeVert ?? "")
             if Int(values[.altitudeMode] ?? 0) == 1 || climbing { armedVert.append("ALTS") }
             if navigator.vnavCoupled, let path = navigator.vertical,
                let sel = values[.selectedAltitude], path.altitude > sel + 50 {
@@ -827,25 +911,63 @@ struct PFDView: View {
         if Int(values[.glideslopeMode] ?? 0) == 1 { armedVert.append(gps ? "GP" : "GS") }
         text(context, armedVert.joined(separator: " "), at: CGPoint(x: 826, y: 37), size: 12)
 
-        // Center AP / YD / FD / Disconnected scoreboard
-        if (values[.failServo] ?? 0) >= 6 {
-            fill(context, CGRect(x: 520, y: 10, width: 110, height: 28), .red)
-            text(context, "AFCS FAIL", at: CGPoint(x: 575, y: 24), size: 16, color: .white)
-        } else if let off = apDisconnected, now.timeIntervalSince(off) < 5 {
-            if Int(now.timeIntervalSince(off) * 4) % 2 == 0 {
-                fill(context, CGRect(x: 535, y: 10, width: 44, height: 28), .yellow)
-                text(context, "AP", at: CGPoint(x: 557, y: 24), size: 21, color: .black)
+        // Center AP / YD / FD / PFT / PTRIM / AFCS scoreboard (GFC 500 AFMS §7 p. 7-7)
+        let servoFail = (values[.failServo] ?? 0) >= 6
+        if servoFail {
+            if (values[.director] ?? 0) >= 1 {
+                // AP failed, FD remains operational: Amber AP with Red X
+                let apRect = CGRect(x: 535, y: 10, width: 44, height: 28)
+                fill(context, apRect, amber)
+                text(context, "AP", at: CGPoint(x: apRect.midX, y: apRect.midY), size: 20, color: .black)
+                line(context, CGPoint(x: apRect.minX, y: apRect.minY), CGPoint(x: apRect.maxX, y: apRect.maxY), width: 2.5, color: .red)
+                line(context, CGPoint(x: apRect.minX, y: apRect.maxY), CGPoint(x: apRect.maxX, y: apRect.minY), width: 2.5, color: .red)
+            } else {
+                let afcsRect = CGRect(x: 540, y: 10, width: 72, height: 28)
+                fill(context, afcsRect, .red)
+                text(context, "AFCS", at: CGPoint(x: afcsRect.midX, y: afcsRect.midY), size: 18, color: .white)
             }
-        } else if (values[.autopilot] ?? 0) >= 1 {
-            text(context, "AP", at: CGPoint(x: 557, y: 24), size: 21, color: green)
-        } else if (values[.director] ?? 0) >= 1 {
-            text(context, "FD", at: CGPoint(x: 557, y: 24), size: 21, color: green)
-        }
-        if (values[.yawDamper] ?? 0) >= 1 {
-            text(context, "YD", at: CGPoint(x: 645, y: 24), size: 21, color: green)
+        } else if gfc.pftActive {
+            // Preflight Test (PFT): white-boxed white text
+            let pftRect = CGRect(x: 562, y: 10, width: 64, height: 28)
+            fill(context, pftRect, .black)
+            context.stroke(Path(pftRect), with: .color(.white), lineWidth: 1.5)
+            text(context, "PFT", at: CGPoint(x: pftRect.midX, y: pftRect.midY), size: 18, color: .white)
+        } else {
+            let apDisc = gfc.apDisconnected ?? apDisconnected
+            if let off = apDisc, now.timeIntervalSince(off) < 5 {
+                if flashPhase {
+                    let r = CGRect(x: 535, y: 10, width: 44, height: 28)
+                    fill(context, r, gfc.apAbnormalDisconnect ? .red : .yellow)
+                    text(context, "AP", at: CGPoint(x: r.midX, y: r.midY), size: 21,
+                         color: gfc.apAbnormalDisconnect ? .white : .black)
+                }
+            } else if (values[.autopilot] ?? 0) >= 1 {
+                text(context, "AP", at: CGPoint(x: 557, y: 24), size: 21, color: green)
+            } else if (values[.director] ?? 0) >= 1 {
+                text(context, "FD", at: CGPoint(x: 557, y: 24), size: 21, color: green)
+            }
+
+            // Yaw Damper status: green active, flashing yellow normal disc, flashing red abnormal disc
+            if let ydOff = gfc.ydDisconnected, now.timeIntervalSince(ydOff) < 5 {
+                if flashPhase {
+                    let r = CGRect(x: 616, y: 10, width: 44, height: 28)
+                    fill(context, r, gfc.ydAbnormalDisconnect ? .red : .yellow)
+                    text(context, "YD", at: CGPoint(x: r.midX, y: r.midY), size: 20,
+                         color: gfc.ydAbnormalDisconnect ? .white : .black)
+                }
+            } else if (values[.yawDamper] ?? 0) >= 1 {
+                text(context, "YD", at: CGPoint(x: 638, y: 24), size: 21, color: green)
+            }
         }
 
-        // GFC 500 TRIM UP / TRIM DN & Underspeed/Overspeed Protection (MINSPD / MAXSPD)
+        // Red PTRIM failure annunciation on airspeed/pitot loss (AFMS §7 p. 7-7)
+        if (values[.failPitot] ?? 0) >= 6 {
+            let r = CGRect(x: 676, y: 10, width: 64, height: 28)
+            fill(context, r, .red)
+            text(context, "PTRIM", at: CGPoint(x: r.midX, y: r.midY), size: 15, color: .white)
+        }
+
+        // GFC 500 TRIM UP / TRIM DN & Underspeed/Overspeed Protection (MINSPD / MAXSPD — yellow w/ black text per AFMS §7 p. 7-7)
         if (values[.autopilot] ?? 0) >= 1 {
             let trimDir = values[.elevatorTrimDir] ?? 0
             let trimVal = values[.elevatorTrim] ?? 0
@@ -853,21 +975,17 @@ struct PFDView: View {
                 : (trimDir < -0.5 || trimVal < -0.75 ? "TRIM DN" : nil)
             if let trimWarn {
                 let r = CGRect(x: 906, y: 4, width: 88, height: 22)
-                fill(context, r, amber)
+                fill(context, r, .yellow)
                 text(context, trimWarn, at: CGPoint(x: r.midX, y: r.midY), size: 13, color: .black)
             }
-            if let ias = values[.airspeed], ias > 35 {
-                let vs1 = values[.vs1] ?? 70
-                let vno = values[.vno] ?? 178
-                if ias < vs1 + 7 {
-                    let r = CGRect(x: 906, y: 28, width: 88, height: 20)
-                    fill(context, r, amber)
-                    text(context, "MINSPD", at: CGPoint(x: r.midX, y: r.midY), size: 13, color: .black)
-                } else if ias > vno + 2 {
-                    let r = CGRect(x: 906, y: 28, width: 88, height: 20)
-                    fill(context, r, .red)
-                    text(context, "MAXSPD", at: CGPoint(x: r.midX, y: r.midY), size: 13, color: .white)
-                }
+            if gfc.minSpdActive {
+                let r = CGRect(x: 906, y: 28, width: 88, height: 20)
+                fill(context, r, .yellow)
+                text(context, "MINSPD", at: CGPoint(x: r.midX, y: r.midY), size: 13, color: .black)
+            } else if gfc.maxSpdActive {
+                let r = CGRect(x: 906, y: 28, width: 88, height: 20)
+                fill(context, r, .yellow)
+                text(context, "MAXSPD", at: CGPoint(x: r.midX, y: r.midY), size: 13, color: .black)
             }
         }
     }

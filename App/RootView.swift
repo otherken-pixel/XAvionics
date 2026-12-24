@@ -325,6 +325,7 @@ private struct PFDPanelSlot: View {
 
     var body: some View {
         PFDView(navigator: navigator, computer: computer, apDisconnected: link.apDisconnected,
+                gfc: link.gfcStatus, toggleESP: { link.toggleESP() },
                 values: link.values, isLive: link.isLive, traffic: link.traffic,
                 set: { link.set($0, to: $1) })
     }
@@ -366,6 +367,8 @@ private struct ControlsPanelSlot: View {
     var body: some View {
         Fitted {
             ControlsView(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
+                         gfc: telemetry.gfcStatus, toggleTrack: { link.toggleTrackMode() },
+                         toggleESP: { link.toggleESP() }, setESPInterrupted: { link.espInterrupted = $0 },
                          values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
                          topPadding: topPadding,
                          set: { link.set($0, to: $1) }, press: { link.press($0) })

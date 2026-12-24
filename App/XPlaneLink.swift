@@ -2,6 +2,24 @@ import Foundation
 import Darwin
 import AudioToolbox
 
+/// Snapshot of GFC 500 AFCS state driven by `XPlaneLink` for PFD FMA & ControlsView.
+struct GFC500Status: Equatable {
+    var lvlActive = false
+    var trackMode = false
+    var apDisconnected: Date? = nil
+    var apAbnormalDisconnect = false
+    var ydDisconnected: Date? = nil
+    var ydAbnormalDisconnect = false
+    var pftActive = false
+    var espEnabled = true
+    var espActiveRoll = 0      // -1 left active (30°), +1 right active (30°), 0 nominal (±45°)
+    var espActiveReason: String? = nil
+    var minSpdActive = false
+    var maxSpdActive = false
+    var abnormalLatRevertAt: Date? = nil
+    var abnormalVertRevertAt: Date? = nil
+}
+
 /// Low-rate telemetry snapshot (5 Hz + immediate on user/discrete actions) so MFD, GTN,
 /// and Controls panels avoid re-evaluating their entire SwiftUI trees on every 30 Hz attitude packet.
 @MainActor
@@ -10,6 +28,7 @@ final class PanelTelemetry: ObservableObject {
     @Published var isLive = false
     @Published var traffic: [Int: Target] = [:]
     @Published var identUntil: Date?
+    @Published var gfcStatus = GFC500Status()
 }
 
 /// Talks to X-Plane over an unconnected UDP socket, so replies are accepted
@@ -27,8 +46,49 @@ final class XPlaneLink: ObservableObject {
     private var heard: [Int: Target] = [:]
     /// When the autopilot last disconnected; cleared by the next AP press or second AP DISC.
     @Published var apDisconnected: Date?
+    @Published var apAbnormalDisconnect = false
+    @Published var ydDisconnected: Date?
+    @Published var ydAbnormalDisconnect = false
+    /// Active GFC 500 LVL (Wings Level + Zero VS) & TRK (Ground Track) states.
+    @Published var lvlActive = false
+    @Published var trackMode = false
+    /// GFC 500 Preflight Test (PFT) countdown on startup (AFMS §4 p. 4-2, §7 p. 7-7).
+    @Published var pftUntil: Date?
+    /// GFC 500 Electronic Stability & Protection (ESP) — defaults Enabled on power cycle (AFMS §4 p. 4-12).
+    @Published var espEnabled = true
+    @Published var espInterrupted = false
+    @Published private(set) var espActiveRoll = 0
+    @Published private(set) var espActiveReason: String?
+    private var espEngagedSince: Date?
+    /// GFC 500 USP (MINSPD: 77/82 kt) & OSP (MAXSPD: Vne-10 / 186 kt) latched hysteresis states.
+    @Published private(set) var minSpdActive = false
+    @Published private(set) var maxSpdActive = false
+    /// Abnormal mode reversion timestamps (10s amber FMA flash per AFMS §4 p. 4-2).
+    @Published var abnormalLatRevertAt: Date?
+    @Published var abnormalVertRevertAt: Date?
+    /// Altitude captured when ALT mode was engaged (pitch wheel nudges clamp to ±200 ft of this).
+    var altHoldBaseFt: Double?
     /// Active transponder IDENT window (18 seconds).
     @Published var identUntil: Date?
+
+    var gfcStatus: GFC500Status {
+        GFC500Status(
+            lvlActive: lvlActive,
+            trackMode: trackMode,
+            apDisconnected: apDisconnected,
+            apAbnormalDisconnect: apAbnormalDisconnect,
+            ydDisconnected: ydDisconnected,
+            ydAbnormalDisconnect: ydAbnormalDisconnect,
+            pftActive: pftUntil.map { Date() < $0 } ?? false,
+            espEnabled: espEnabled,
+            espActiveRoll: espActiveRoll,
+            espActiveReason: espActiveReason,
+            minSpdActive: minSpdActive,
+            maxSpdActive: maxSpdActive,
+            abnormalLatRevertAt: abnormalLatRevertAt,
+            abnormalVertRevertAt: abnormalVertRevertAt
+        )
+    }
     /// No X-Plane: made-up SR22 G1 values parked at KUZA, to practice controls offline.
     @Published private(set) var isBench = false
     /// When true in Bench Mode, runs a 20 Hz kinematic flight model responding to GFC 500 & GTN.
@@ -163,6 +223,8 @@ final class XPlaneLink: ObservableObject {
     private func startBench() {
         isBench = true
         isLive = true
+        pftUntil = Date().addingTimeInterval(3.0)
+        espEnabled = true
         values = [
             .latitude: 34.9878, .longitude: -81.0572, .elevation: 203.0, .altitude: 666, .altitudeHoldFt: 3000,
             .radioAltitude: 0, .turnRate: 0,
@@ -179,7 +241,7 @@ final class XPlaneLink: ObservableObject {
             .rpm: 1000, .manifold: 14.2, .fuelFlow: 0.0022, .oilTemp: 82, .oilPressure: 55,
             .cht1: 168, .cht2: 171, .cht3: 174, .cht4: 172, .cht5: 176, .cht6: 169,
             .egt1: 680, .egt2: 695, .egt3: 705, .egt4: 690, .egt5: 710, .egt6: 685,
-            .power: 45000, .maxPower: 231167, .hobbs: 1422 * 3600,
+            .power: 45000, .maxPower: 231167, .hobbs: 1422.0 * 3600.0,
             .micSelect: 6, .listenCom1: 1, .autopilot: 0, .director: 0,
         ]
         traffic = [
@@ -250,32 +312,44 @@ final class XPlaneLink: ObservableObject {
         var pitch = values[.pitch] ?? 0
         var vs = values[.verticalSpeed] ?? 0
 
-        // Lateral target heading
+        // Lateral target heading (supports LVL, TRK with WCA, NAV/APR, and HDG)
         let apOn = (values[.autopilot] ?? 0) >= 1
         let guidance = benchNavGuidance?()
         var targetBank = 0.0
         if apOn {
-            if (values[.navMode] ?? 0) >= 2 || (values[.approachMode] ?? 0) >= 2,
-               let navHdg = guidance?.desiredHeadingMag {
+            if lvlActive || (values[.togaStatus] ?? 0) >= 1 {
+                targetBank = 0.0
+            } else if trackMode {
+                let bug = values[.headingBug] ?? hdg
+                let curTrk = values[.groundTrack] ?? hdg
+                let err = ((bug - curTrk + 540).truncatingRemainder(dividingBy: 360)) - 180
+                targetBank = max(-30, min(30, err * 1.4))
+            } else if (values[.navMode] ?? 0) >= 2 || (values[.approachMode] ?? 0) >= 2,
+                      let navHdg = guidance?.desiredHeadingMag {
                 let err = ((navHdg - hdg + 540).truncatingRemainder(dividingBy: 360)) - 180
-                targetBank = max(-25, min(25, err * 1.4))
+                targetBank = max(-30, min(30, err * 1.4))
             } else if (values[.headingMode] ?? 0) >= 2 {
                 let bug = values[.headingBug] ?? hdg
                 let err = ((bug - hdg + 540).truncatingRemainder(dividingBy: 360)) - 180
-                targetBank = max(-25, min(25, err * 1.4))
+                targetBank = max(-30, min(30, err * 1.4))
             }
         }
         roll += (targetBank - roll) * min(1, dt * 3.5)
         let turnRateDegSec = tan(roll * .pi / 180) * 1091.0 / max(ias, 60)
         hdg = (hdg + turnRateDegSec * dt + 360).truncatingRemainder(dividingBy: 360)
 
-        // Vertical mode: ALT capture, VS, IAS, TO/GA, or Glidepath
+        // Vertical mode: LVL (zero VS), GA (+7° pitch), GP, VS, IAS, ALT
         let altSel = values[.selectedAltitude] ?? 3000
         var targetVS = 0.0
         var targetIAS = AircraftProfile.current.cruiseIAS
-        if (values[.togaStatus] ?? 0) >= 1 {
-            targetVS = 900
-            targetIAS = 105
+        var overridePitch: Double? = nil
+        if lvlActive {
+            targetVS = 0.0
+        } else if (values[.togaStatus] ?? 0) >= 1 {
+            // AFMS §7 p. 7-5: Go-Around commands +7° nose-up pitch, wings level.
+            overridePitch = 7.0
+            targetVS = 850
+            targetIAS = 101
         } else if (values[.glideslopeMode] ?? 0) >= 2, let gpFpm = guidance?.glidepathFpm {
             targetVS = max(-1200, min(300, gpFpm))
             targetIAS = 95
@@ -285,6 +359,7 @@ final class XPlaneLink: ObservableObject {
                 values[.vsMode] = 0
                 values[.altitudeMode] = 2
                 values[.altitudeHoldFt] = altSel
+                altHoldBaseFt = altSel
                 targetVS = 0
             }
         } else if (values[.speedMode] ?? 0) >= 2 {
@@ -294,6 +369,7 @@ final class XPlaneLink: ObservableObject {
                 values[.speedMode] = 0
                 values[.altitudeMode] = 2
                 values[.altitudeHoldFt] = altSel
+                altHoldBaseFt = altSel
                 targetVS = 0
             }
         } else if (values[.altitudeMode] ?? 0) >= 2 {
@@ -305,7 +381,7 @@ final class XPlaneLink: ObservableObject {
         ias += (targetIAS - ias) * min(1, dt * 0.8)
         alt = max(666, alt + (vs / 60.0) * dt)
 
-        let targetPitch = max(-10, min(14, vs / 180.0))
+        let targetPitch = overridePitch ?? max(-15, min(20, vs / 180.0))
         pitch += (targetPitch - pitch) * min(1, dt * 3.0)
 
         let tas = ias * (1.0 + alt * 0.00002)
@@ -343,6 +419,7 @@ final class XPlaneLink: ObservableObject {
         let burnKg = (values[.fuelFlow] ?? 0.011) * dt
         values[.fuelLeft] = max(0, (values[.fuelLeft] ?? 110) - burnKg * 0.5)
         values[.fuelRight] = max(0, (values[.fuelRight] ?? 110) - burnKg * 0.5)
+        evaluateGFC500Protections(now: Date())
         syncPanelTelemetry(force: false)
     }
 
@@ -382,6 +459,7 @@ final class XPlaneLink: ObservableObject {
         let present = heard.filter { $0.value.isThere }
         if present != traffic { traffic = present }
         if let until = identUntil, now > until { identUntil = nil }
+        if isLive { evaluateGFC500Protections(now: now) }
         syncPanelTelemetry(force: false)
         if !isLive && now.timeIntervalSince(lastSubscribe) > 2 {
             subscribe(active: true)
@@ -405,21 +483,232 @@ final class XPlaneLink: ObservableObject {
     func press(_ command: XCommand) {
         guard isLive else { return }
         if command == .ident { identUntil = Date().addingTimeInterval(18) }
-        if command == .goAround { onGoAround?() }
-        if command == .apDisconnect {
-            if (values[.autopilot] ?? 0) < 1 && apDisconnected != nil {
-                // Second press of red AP DISC silences the disconnect alert, as on GFC 500.
-                apDisconnected = nil
+        if command == .goAround {
+            lvlActive = false
+            trackMode = false
+            onGoAround?()
+        }
+        if [.heading, .nav, .approach, .backCourse].contains(command) {
+            lvlActive = false
+            trackMode = false
+        }
+        if [.altitude, .verticalSpeed, .indicatedAirspeed].contains(command) {
+            lvlActive = false
+        }
+        // AFMS §4 (p. 4-10) & §7 (p. 7-6): NAV key automatically arms BC if tuned to LOC within 75° of back course!
+        var effectiveCommand = command
+        if command == .nav {
+            let src = Int(values[.source] ?? 2)
+            if src == 0 || src == 1 {
+                let freqRef: DataRef = src == 1 ? .nav2Active : .nav1Active
+                let khz = values[freqRef] ?? 0
+                let isLoc = khz >= 10800 && khz < 11200 && (Int(khz.rounded()) / 10) % 2 == 1
+                if isLoc, let hdg = values[.heading], let crs = values[.course] {
+                    let bcCourse = normalized(crs + 180)
+                    let diff = abs(normalized(hdg - bcCourse + 180) - 180)
+                    if diff <= 75.0 { effectiveCommand = .backCourse }
+                }
             }
         }
+        if effectiveCommand == .apDisconnect {
+            lvlActive = false
+            trackMode = false
+            if (values[.autopilot] ?? 0) < 1 && (values[.yawDamper] ?? 0) < 1
+                && (apDisconnected != nil || ydDisconnected != nil) {
+                // Second press of red AP DISC silences & clears disconnect alerts (AFMS §3 p. 3-3).
+                apDisconnected = nil
+                apAbnormalDisconnect = false
+                ydDisconnected = nil
+                ydAbnormalDisconnect = false
+            } else {
+                // AFMS §4 (p. 4-2): Yoke AP DISC disconnects BOTH AP and Yaw Damper!
+                if (values[.yawDamper] ?? 0) >= 1 {
+                    ydDisconnected = Date()
+                    ydAbnormalDisconnect = false
+                    if !isBench { send(XCommand.yawDamper.packet) }
+                }
+            }
+        }
+        if effectiveCommand == .yawDamper {
+            if (values[.yawDamper] ?? 0) >= 1 {
+                ydDisconnected = Date()
+                ydAbnormalDisconnect = false
+            } else {
+                ydDisconnected = nil
+                ydAbnormalDisconnect = false
+            }
+        }
+        if effectiveCommand == .altitude, !isOn(.altitudeMode, 2), let alt = values[.altitude] {
+            altHoldBaseFt = (alt / 10).rounded() * 10
+        }
         if isBench {
-            handleBenchCommand(command)
+            handleBenchCommand(effectiveCommand)
             syncPanelTelemetry(force: true)
             return
         }
-        if command == .autopilot { apDisconnected = nil }
+        if effectiveCommand == .autopilot {
+            let engaging = (values[.autopilot] ?? 0) < 1
+            apDisconnected = nil
+            apAbnormalDisconnect = false
+            // AFMS §4 (p. 4-2): Engaging AP automatically engages Yaw Damper; pressing AP key leaves YD on!
+            if engaging && (values[.yawDamper] ?? 0) < 1 {
+                send(XCommand.yawDamper.packet)
+                ydDisconnected = nil
+            }
+            if !engaging { lvlActive = false }
+        }
         syncPanelTelemetry(force: true)
-        send(command.packet)
+        send(effectiveCommand.packet)
+    }
+
+    /// Toggles GMC 507 Track Mode (TRK): tracks the selected bug as magnetic ground track (AFMS §4 p. 4-5).
+    func toggleTrackMode() {
+        guard isLive else { return }
+        lvlActive = false
+        if trackMode {
+            trackMode = false
+            if isBench {
+                values[.headingMode] = 0
+                values[.rollMode] = 2
+            } else {
+                send(XCommand.level.packet)
+            }
+        } else {
+            trackMode = true
+            if let trk = values[.groundTrack], (values[.groundSpeed] ?? 0) > 15 {
+                set(.headingBug, to: trk.rounded())
+            }
+            if isBench {
+                for r: DataRef in [.rollMode, .headingMode, .navMode, .gpsMode, .approachMode, .backCourseMode, .togaStatus] {
+                    values[r] = 0
+                }
+                values[.headingMode] = 2
+                values[.director] = max(values[.director] ?? 0, 1)
+            } else {
+                send(XCommand.heading.packet)
+            }
+        }
+        syncPanelTelemetry(force: true)
+    }
+
+    /// Disables ESP via 5-second airborne AP DISC hold or PFD/GI 275 menu (AFMS §4 p. 4-12).
+    func toggleESP() {
+        espEnabled.toggle()
+        if !espEnabled {
+            espActiveRoll = 0
+            espActiveReason = nil
+            espEngagedSince = nil
+        }
+        syncPanelTelemetry(force: true)
+    }
+
+    // MARK: - GFC 500 AFMS Protections (ESP, USP/OSP, Engagement Envelope)
+
+    /// Pure SR22 GFC 500 ESP envelope evaluator (AFMS §7 p. 7-2–7-3).
+    nonisolated static func evaluateESP(pitch: Double, roll: Double, ias: Double, agl: Double,
+                                        prevRollSide: Int) -> (active: Bool, rollSide: Int, reason: String?) {
+        // Must be within engagement envelope (±50° pitch, ±75° roll)
+        guard abs(pitch) <= 50, abs(roll) <= 75 else { return (false, 0, nil) }
+        // Roll ESP: engages at ±45°, disengages when back inside ±30° on the crossed side (Fig. 7-1 & 7-2).
+        var rollSide = 0
+        if roll > 45 || (prevRollSide == 1 && roll > 30) {
+            rollSide = 1
+        } else if roll < -45 || (prevRollSide == -1 && roll < -30) {
+            rollSide = -1
+        }
+        if rollSide != 0 { return (true, rollSide, "ROLL") }
+        if pitch > 23 || pitch < -15 { return (true, 0, "PITCH") }
+        if ias > 201 { return (true, 0, "HIGH SPD") }
+        if agl > 200 && ias > 35 && ias < 72 { return (true, 0, "LOW SPD") }
+        return (false, 0, nil)
+    }
+
+    /// Pure SR22 GFC 500 Underspeed / Overspeed Protection hysteresis (AFMS §7 p. 7-1–7-2):
+    /// MINSPD: activates <= 77 KIAS, clears > 82 KIAS.
+    /// MAXSPD: activates >= Vne - 10 KIAS, clears < 186 KIAS (or Vne - 18).
+    nonisolated static func evaluateSpeedProtection(ias: Double, vne: Double, apOn: Bool,
+                                                    prevMin: Bool, prevMax: Bool) -> (minSpd: Bool, maxSpd: Bool) {
+        guard apOn, ias > 35 else { return (false, false) }
+        let minActive = prevMin ? (ias <= 82.0) : (ias <= 77.0)
+        let maxTrigger = max(140.0, vne - 10.0)
+        let maxClear = min(186.0, maxTrigger - 8.0)
+        let maxActive = prevMax ? (ias >= maxClear) : (ias >= maxTrigger)
+        return (minActive, maxActive)
+    }
+
+    /// AFMS §7 (p. 7-4–7-5) Pitch Wheel Clamping Helpers.
+    nonisolated static func clampVS(_ fpm: Double) -> Double {
+        min(2000.0, max(-2000.0, (fpm / 100.0).rounded() * 100.0))
+    }
+
+    nonisolated static func clampIAS(_ kt: Double, vne: Double) -> Double {
+        let upper = max(77.0, (vne - 10.0).rounded())
+        return min(upper, max(77.0, kt.rounded()))
+    }
+
+    nonisolated static func clampAltHoldNudge(current: Double, base: Double, delta: Double) -> Double {
+        let next = ((current + delta) / 10.0).rounded() * 10.0
+        return min(base + 200.0, max(base - 200.0, next))
+    }
+
+    private func evaluateGFC500Protections(now: Date) {
+        let apOn = (values[.autopilot] ?? 0) >= 1
+        let pitch = values[.pitch] ?? 0
+        let roll = values[.roll] ?? 0
+        let ias = values[.airspeed] ?? 0
+        let agl = values[.radioAltitude] ?? 0
+        let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? 204) : 204.0
+
+        // 1. Engagement Envelope auto-disconnect if AP engaged beyond ±50° pitch or ±75° roll (AFMS §7 p. 7-6)
+        if apOn && (abs(pitch) > 50 || abs(roll) > 75) {
+            lvlActive = false
+            trackMode = false
+            apDisconnected = now
+            apAbnormalDisconnect = true
+            CockpitAudio.shared.playAutopilotDisconnect()
+            if isBench {
+                values[.autopilot] = 0
+                values[.yawDamper] = 0
+                ydDisconnected = now
+                ydAbnormalDisconnect = true
+            } else {
+                send(XCommand.apDisconnect.packet)
+            }
+            return
+        }
+
+        // 2. USP (MINSPD) / OSP (MAXSPD) with AFMS hysteresis & "AIRSPEED, AIRSPEED" voice alert!
+        let spd = Self.evaluateSpeedProtection(ias: ias, vne: vne, apOn: apOn,
+                                               prevMin: minSpdActive, prevMax: maxSpdActive)
+        if (spd.minSpd && !minSpdActive) || (spd.maxSpd && !maxSpdActive) {
+            CockpitAudio.shared.callAirspeedProtection()
+        }
+        minSpdActive = spd.minSpd
+        maxSpdActive = spd.maxSpd
+
+        // 3. Electronic Stability & Protection (ESP) when AP is OFF (AFMS §7 p. 7-2–7-3)
+        if !apOn && espEnabled && !espInterrupted && (values[.failServo] ?? 0) < 6 {
+            let res = Self.evaluateESP(pitch: pitch, roll: roll, ias: ias, agl: agl, prevRollSide: espActiveRoll)
+            espActiveRoll = res.rollSide
+            espActiveReason = res.reason
+            if res.active {
+                if espEngagedSince == nil { espEngagedSince = now }
+                if let since = espEngagedSince, now.timeIntervalSince(since) >= 10.0 {
+                    // AFMS §3 p. 3-5 & §7 p. 7-2: 10s in ESP auto-engages AP in LVL mode!
+                    espEngagedSince = nil
+                    espActiveRoll = 0
+                    espActiveReason = nil
+                    CockpitAudio.shared.callEngagingAutopilot()
+                    levelFlight()
+                }
+            } else {
+                espEngagedSince = nil
+            }
+        } else {
+            espActiveRoll = 0
+            espActiveReason = nil
+            espEngagedSince = nil
+        }
     }
 
     private func handleBenchCommand(_ command: XCommand) {
@@ -443,6 +732,10 @@ final class XPlaneLink: ObservableObject {
             noteAutopilot(engaged ? 0 : 1)
             values[.autopilot] = engaged ? 0 : 1
             if !engaged {
+                // AFMS §4 (p. 4-2): Engaging AP automatically engages Yaw Damper!
+                values[.yawDamper] = 1
+                ydDisconnected = nil
+                ydAbnormalDisconnect = false
                 values[.director] = 2
                 if (values[.rollMode] ?? 0) == 0 && (values[.headingMode] ?? 0) == 0 && (values[.navMode] ?? 0) == 0 {
                     values[.rollMode] = 2
@@ -450,13 +743,25 @@ final class XPlaneLink: ObservableObject {
                 if (values[.pitchMode] ?? 0) == 0 && (values[.altitudeMode] ?? 0) == 0 && (values[.vsMode] ?? 0) == 0 && (values[.speedMode] ?? 0) == 0 {
                     values[.pitchMode] = 2
                 }
+            } else {
+                lvlActive = false
             }
         case .apDisconnect:
-            if (values[.autopilot] ?? 0) >= 1 {
-                noteAutopilot(0)
+            if (values[.autopilot] ?? 0) >= 1 || (values[.yawDamper] ?? 0) >= 1 {
+                if (values[.autopilot] ?? 0) >= 1 { noteAutopilot(0) }
+                if (values[.yawDamper] ?? 0) >= 1 {
+                    ydDisconnected = Date()
+                    ydAbnormalDisconnect = false
+                }
                 values[.autopilot] = 0
+                values[.yawDamper] = 0
+                lvlActive = false
+                trackMode = false
             } else {
                 apDisconnected = nil
+                apAbnormalDisconnect = false
+                ydDisconnected = nil
+                ydAbnormalDisconnect = false
             }
         case .flightDirector:
             if (values[.autopilot] ?? 0) < 1 {
@@ -598,6 +903,8 @@ final class XPlaneLink: ObservableObject {
         if panelTelemetry.isLive != isLive { panelTelemetry.isLive = isLive }
         if panelTelemetry.traffic != traffic { panelTelemetry.traffic = traffic }
         if panelTelemetry.identUntil != identUntil { panelTelemetry.identUntil = identUntil }
+        let curGfc = gfcStatus
+        if panelTelemetry.gfcStatus != curGfc { panelTelemetry.gfcStatus = curGfc }
     }
 
     private func receive() {

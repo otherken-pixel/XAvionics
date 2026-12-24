@@ -7,6 +7,10 @@ struct ControlsView: View {
     @EnvironmentObject private var rsg: RealSimGearGFC500
     let level: () -> Void
     let nudge: (Double) -> Void
+    var gfc: GFC500Status = GFC500Status()
+    var toggleTrack: () -> Void = {}
+    var toggleESP: () -> Void = {}
+    var setESPInterrupted: (Bool) -> Void = { _ in }
     let values: [DataRef: Double]
     let isLive: Bool
     var identUntil: Date? = nil
@@ -17,28 +21,41 @@ struct ControlsView: View {
     @State private var entry = ""
     @State private var radioBank = 1  // 1: COM1/NAV1, 2: COM2/NAV2
     @State private var wheelClicks = 0
+    @State private var apDiscHoldStart: Date?
+    @State private var apDiscHoldTask: Task<Void, Never>?
     @AppStorage("displayBrightness") private var brightness = 1.0
     @AppStorage("com833") private var com833 = false
 
     var body: some View {
-        VStack(spacing: 12) {
-            if !isLive {
-                Text("NO DATA FROM X-PLANE")
-                    .font(.headline).padding(6).background(.red)
-            }
-            if rsg.physicalReplacesOnScreen {
-                hardwareAPStandbyStrip
-            } else {
-                autopilot
-            }
-            audio
-            HStack(alignment: .top, spacing: 12) {
-                radios
-                transponder
+        GeometryReader { geo in
+            let narrow = geo.size.width < 700
+            ScrollView(geo.size.height < 640 || narrow ? .vertical : []) {
+                VStack(spacing: narrow ? 8 : 12) {
+                    if !isLive {
+                        Text("NO DATA FROM X-PLANE")
+                            .font(.headline).padding(6).background(.red)
+                    }
+                    if rsg.physicalReplacesOnScreen {
+                        hardwareAPStandbyStrip
+                    } else {
+                        autopilot
+                    }
+                    audio
+                    if narrow {
+                        radios
+                        transponder
+                    } else {
+                        HStack(alignment: .top, spacing: 12) {
+                            radios
+                            transponder
+                        }
+                    }
+                }
+                .padding(.top, topPadding)
+                .padding([.horizontal, .bottom], narrow ? 10 : 14)
+                .frame(maxWidth: .infinity, alignment: .top)
             }
         }
-        .padding(.top, topPadding)
-        .padding([.horizontal, .bottom], 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(.white)
         .disabled(!isLive)
@@ -90,116 +107,195 @@ struct ControlsView: View {
         }
     }
 
-    // MARK: - GFC 500 Autopilot (Real Faceplate Ergonomics + Yoke Strip)
+    // MARK: - GFC 500 / GMC 507 Autopilot (AFMS Fig. 7-3 Exact Faceplate + Yoke Strip)
 
     private var autopilot: some View {
-        panel("GARMIN GFC 500") {
-            HStack(alignment: .center, spacing: 10) {
-                // Left block: HDG knob + Lateral modes (HDG / NAV / APR)
-                VStack(spacing: 8) {
-                    rotaryControl(
-                        title: "HDG",
-                        value: values[.headingBug].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---",
-                        syncLabel: "PUSH SYNC",
-                        sync: { if let h = values[.heading] { set(.headingBug, h.rounded()) } },
-                        coarseStep: { delta in turnHeading(delta * 10) },
-                        fineStep: { delta in turnHeading(delta) }
-                    )
-                    HStack(spacing: 6) {
-                        key("HDG", lit: on(.headingMode, 2)) { press(.heading) }
-                        key("NAV", lit: on(.navMode, 2) || on(.gpsMode, 2),
-                            armed: values[.navMode] == 1 || values[.gpsMode] == 1) { press(.nav) }
-                        key("APR", lit: on(.approachMode, 2) || on(.glideslopeMode, 2),
-                            armed: values[.approachMode] == 1 || values[.glideslopeMode] == 1) { press(.approach) }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                // Center-left: AP / FD / YD / Blue LVL
-                VStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        key("AP", lit: on(.autopilot)) { press(.autopilot) }
-                        // Real GFC 500 ignores FD press while AP servos are engaged.
-                        key("FD", lit: on(.director)) { if !on(.autopilot) { press(.flightDirector) } }
-                    }
-                    HStack(spacing: 6) {
-                        key("YD", lit: on(.yawDamper)) { press(.yawDamper) }
-                        Button(action: level) {
-                            VStack(spacing: 4) {
-                                Capsule().fill(on(.autopilot) && on(.rollMode, 2) && on(.altitudeMode, 2) ? .green : Color.white.opacity(0.6))
-                                    .frame(width: 24, height: 4)
-                                Text("LVL").font(.headline.bold())
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(Color(red: 0.08, green: 0.36, blue: 0.82), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .frame(width: 170)
-
-                // Center: Vertical Trim-Style Pitch Wheel (UP = NOSE DN, DOWN = NOSE UP!)
-                pitchWheel
-
-                // Right block: Vertical modes (ALT / VS / VNAV / IAS) + ALT SEL knob
-                VStack(spacing: 8) {
-                    rotaryControl(
-                        title: "ALT SEL",
-                        value: values[.selectedAltitude].map { String(format: "%.0f ft", $0) } ?? "---",
-                        syncLabel: "PUSH SYNC",
-                        sync: { if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100) } },
-                        coarseStep: { delta in turnAlt(delta * 1000) },
-                        fineStep: { delta in turnAlt(delta * 100) }
-                    )
-                    HStack(spacing: 6) {
-                        key("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
-                        key("VS", lit: on(.vsMode, 2)) {
-                            if !on(.vsMode, 2), let vs = values[.verticalSpeed] {
-                                set(.selectedVerticalSpeed, (vs / 100).rounded() * 100)
-                            }
-                            press(.verticalSpeed)
-                        }
-                        key("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
-                            armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
-                            navigator.toggleVNAV()
-                        }
-                        key("IAS", lit: on(.speedMode, 2)) {
-                            if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
-                                set(.selectedAirspeed, ias.rounded())
-                            }
-                            press(.indicatedAirspeed)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-
-            // Yoke / Throttle switches strip: Red AP DISC, TO/GA, CWS + active target readout
-            HStack(spacing: 10) {
-                Button { press(.apDisconnect) } label: {
-                    Text("AP DISC (Yoke)")
-                        .font(.subheadline.bold())
-                        .frame(width: 145, height: 36)
-                        .background(Color(red: 0.72, green: 0.12, blue: 0.12), in: RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-
-                key("TO/GA", lit: on(.togaStatus)) { press(.goAround) }
-                    .frame(width: 110, height: 38)
-
-                key("CWS", lit: false) { press(.cws) }
-                    .frame(width: 90, height: 38)
-
-                Spacer()
-
-                Text(target).font(.title3.monospacedDigit()).foregroundStyle(.cyan)
-            }
+        panel("GARMIN GFC 500 · GMC 507") {
+            gmcFaceplate
+            yokeStrip
         }
+    }
+
+    private var gmcFaceplate: some View {
+        HStack(alignment: .center, spacing: 8) {
+            // Col 1: HDG / TRK rotary knob (PUSH SYNC) + HDG key beneath
+            VStack(spacing: 6) {
+                rotaryControl(
+                    title: gfc.trackMode ? "TRK" : "HDG / TRK",
+                    value: values[.headingBug].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---",
+                    syncLabel: "PUSH SYNC",
+                    sync: {
+                        if gfc.trackMode, let trk = values[.groundTrack], (values[.groundSpeed] ?? 0) > 15 {
+                            set(.headingBug, trk.rounded())
+                        } else if let h = values[.heading] {
+                            set(.headingBug, h.rounded())
+                        }
+                    },
+                    coarseStep: { delta in turnHeading(delta * 10) },
+                    fineStep: { delta in turnHeading(delta) }
+                )
+                gmcKey("HDG", lit: on(.headingMode, 2) && !gfc.trackMode && !gfc.lvlActive) { press(.heading) }
+            }
+            .frame(maxWidth: .infinity)
+
+            // Col 2: Vertical lateral stack — APR / NAV / TRK (GMC 507 Fig. 7-3)
+            VStack(spacing: 6) {
+                gmcKey("APR", lit: on(.approachMode, 2) || on(.glideslopeMode, 2),
+                       armed: values[.approachMode] == 1 || values[.glideslopeMode] == 1) { press(.approach) }
+                gmcKey("NAV", lit: on(.navMode, 2) || on(.gpsMode, 2) || on(.backCourseMode, 2),
+                       armed: values[.navMode] == 1 || values[.gpsMode] == 1 || values[.backCourseMode] == 1) { press(.nav) }
+                gmcKey("TRK", lit: gfc.trackMode && on(.headingMode, 2)) { toggleTrack() }
+            }
+            .frame(width: 82)
+
+            // Col 3: 2x2 Center block — AP + Blue white-bordered LVL (top), FD + YD (bottom)
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    gmcKey("AP", lit: on(.autopilot)) { press(.autopilot) }
+                    Button(action: level) {
+                        VStack(spacing: 2) {
+                            gmcTriangle(lit: gfc.lvlActive, armed: false)
+                            Text("LVL").font(.headline.bold()).foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(Color(red: 0.06, green: 0.36, blue: 0.86), in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white, lineWidth: 1.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+                HStack(spacing: 6) {
+                    // Real GFC 500 ignores FD press while AP servos are engaged.
+                    gmcKey("FD", lit: on(.director)) { if !on(.autopilot) { press(.flightDirector) } }
+                    gmcKey("YD", lit: on(.yawDamper)) { press(.yawDamper) }
+                }
+            }
+            .frame(width: 158)
+
+            // Vertical white bezel divider + Trim-Style Pitch Wheel (DN ▲ / UP ▼)
+            Rectangle().fill(Color.white.opacity(0.35)).frame(width: 1.5, height: 118)
+            pitchWheel
+
+            // Col 5: Vertical pitch stack — IAS / VNAV / VS (GMC 507 Fig. 7-3)
+            VStack(spacing: 6) {
+                gmcKey("IAS", lit: on(.speedMode, 2)) {
+                    if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
+                        set(.selectedAirspeed, XPlaneLink.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
+                    }
+                    press(.indicatedAirspeed)
+                }
+                gmcKey("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
+                       armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
+                    navigator.toggleVNAV()
+                }
+                gmcKey("VS", lit: on(.vsMode, 2)) {
+                    if !on(.vsMode, 2), let vs = values[.verticalSpeed] {
+                        set(.selectedVerticalSpeed, XPlaneLink.clampVS((vs / 100).rounded() * 100))
+                    }
+                    press(.verticalSpeed)
+                }
+            }
+            .frame(width: 82)
+
+            // Col 6: ALT SEL rotary knob (PUSH SYNC) + ALT key beneath
+            VStack(spacing: 6) {
+                rotaryControl(
+                    title: "ALT SEL",
+                    value: values[.selectedAltitude].map { String(format: "%.0f ft", $0) } ?? "---",
+                    syncLabel: "PUSH SYNC",
+                    sync: { if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100) } },
+                    coarseStep: { delta in turnAlt(delta * 1000) },
+                    fineStep: { delta in turnAlt(delta * 100) }
+                )
+                gmcKey("ALT", lit: on(.altitudeMode, 2) && !gfc.lvlActive, armed: values[.altitudeMode] == 1) { press(.altitude) }
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var yokeStrip: some View {
+        HStack(spacing: 8) {
+            Text(apDiscHoldStart != nil ? "HOLD 5s · ESP" : "AP DISC (Yoke)")
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+                .frame(width: 148, height: 36)
+                .background(apDiscHoldStart != nil ? Color.orange : Color(red: 0.72, green: 0.12, blue: 0.12),
+                            in: RoundedRectangle(cornerRadius: 8))
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard apDiscHoldStart == nil else { return }
+                        apDiscHoldStart = Date()
+                        setESPInterrupted(true)
+                        if on(.autopilot) || on(.yawDamper) || gfc.apDisconnected != nil || gfc.ydDisconnected != nil {
+                            press(.apDisconnect)
+                        }
+                        apDiscHoldTask?.cancel()
+                        apDiscHoldTask = Task {
+                            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                            guard !Task.isCancelled else { return }
+                            await MainActor.run {
+                                if gfc.espEnabled {
+                                    toggleESP()
+                                    CockpitAudio.shared.playChime()
+                                }
+                            }
+                        }
+                    }
+                    .onEnded { _ in
+                        apDiscHoldTask?.cancel()
+                        apDiscHoldTask = nil
+                        apDiscHoldStart = nil
+                        setESPInterrupted(false)
+                    })
+
+            key((values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA", lit: on(.togaStatus)) { press(.goAround) }
+                .frame(width: 78, height: 38)
+
+            key("CWS", lit: false) { press(.cws) }
+                .frame(width: 72, height: 38)
+
+            Button(action: toggleESP) {
+                let espText = gfc.espActiveReason.map { "ESP \($0)" } ?? (gfc.espEnabled ? "ESP ON" : "ESP OFF")
+                let bg: Color = gfc.espActiveReason != nil ? .green
+                    : (gfc.espEnabled ? Color(white: 0.22) : Color.orange.opacity(0.85))
+                let fg: Color = gfc.espActiveReason != nil || !gfc.espEnabled ? .black : .green
+                Text(espText)
+                    .font(.caption.bold())
+                    .foregroundStyle(fg)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(bg, in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Text(target).font(.title3.monospacedDigit()).foregroundStyle(.cyan)
+        }
+    }
+
+    private func gmcTriangle(lit: Bool, armed: Bool) -> some View {
+        let color: Color = lit ? .green : (armed ? .white : Color(white: 0.32))
+        return Text("▼")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(color)
+    }
+
+    private func gmcKey(_ title: String, lit: Bool, armed: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                gmcTriangle(lit: lit, armed: armed)
+                Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.6)
+            }
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .background(Color(white: 0.19), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.18), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     private var pitchWheel: some View {
         VStack(spacing: 3) {
-            Button { nudge(-1) } label: {
+            Button { nudge(-1); CockpitHaptics.knobDetent() } label: {
                 Text("DN ▲").font(.caption.bold())
                     .frame(width: 68, height: 26)
                     .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
@@ -223,11 +319,12 @@ struct ControlsView: View {
                     if clicks != 0 {
                         wheelClicks = total
                         nudge(Double(clicks))
+                        CockpitHaptics.knobDetent()
                     }
                 }
                 .onEnded { _ in wheelClicks = 0 })
 
-            Button { nudge(1) } label: {
+            Button { nudge(1); CockpitHaptics.knobDetent() } label: {
                 Text("UP ▼").font(.caption.bold())
                     .frame(width: 68, height: 26)
                     .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
@@ -247,6 +344,8 @@ struct ControlsView: View {
     }
 
     private var target: String {
+        if gfc.lvlActive { return "LVL · 0° / 0 FPM" }
+        if on(.togaStatus) { return (values[.groundSpeed] ?? 0) < 35 ? "TO +7°" : "GA +7°" }
         if navigator.vnavAltCaptured != nil {
             return String(format: "ALTV %.0f ft", navigator.vnavAltCaptured ?? 0)
         }
@@ -258,6 +357,9 @@ struct ControlsView: View {
         if on(.altitudeMode, 2) {
             let held = values[.altitudeHoldFt] ?? values[.altitude] ?? 0
             return String(format: "ALT %.0f ft", (held / 10).rounded() * 10)
+        }
+        if gfc.trackMode, let bug = values[.headingBug] {
+            return String(format: "TRK %03.0f°", bug == 0 ? 360 : bug)
         }
         return ""
     }
@@ -436,7 +538,10 @@ struct ControlsView: View {
     }
 
     private func key(_ title: String, lit: Bool, armed: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            CockpitHaptics.softkeyTap()
+            action()
+        } label: {
             VStack(spacing: 4) {
                 // Captured (green) takes priority over armed (white) — e.g. LOC captured while GS still armed!
                 Capsule().fill(lit ? .green : (armed ? .white : Color(white: 0.3))).frame(width: 24, height: 4)

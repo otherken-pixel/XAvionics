@@ -19,6 +19,17 @@ extension Navigator {
             let latest = pendingImports[0]
             now.append("Flight Stream: \(latest.name) imported — preview in Flight Plan or Catalog.")
         }
+        if let leftKg = values[.fuelLeft], let rightKg = values[.fuelRight],
+           (values[.autopilot] ?? 0) >= 1 {
+            let imbalanceGal = abs(leftKg - rightKg) / 2.72
+            if imbalanceGal > 15.0 {
+                now.append(String(format: "GFC 500 Limit: Fuel imbalance %.1f gal (> 15 gal)", imbalanceGal))
+            }
+        }
+        if (values[.autopilot] ?? 0) >= 1, leg?.kind == .approach,
+           let agl = values[.radioAltitude], agl < 200, (values[.groundSpeed] ?? 0) > 40 {
+            now.append("GFC 500 Limit: Disengage AP below 200 ft AGL on approach")
+        }
         if tempCompEnabled, let t = destTempC {
             now.append(String(format: "Cold Temp Comp active (%.0f°C · Elev %.0f ft)", t, destinationElevationFt))
         }
@@ -100,8 +111,8 @@ extension Navigator {
         }
     }
 
-    /// Flies the Garmin VNAV path through X-Plane's VS mode, honoring ALT SEL (ALTS)
-    /// and leveling off at intermediate step-down constraints (ALTV) before resuming at the next TOD.
+    /// Flies the Garmin VNAV path through X-Plane's VS mode, honoring ALT SEL (ALTS),
+    /// intermediate constraints (ALTV), and all GFC 500 AFMS §4 (p. 4-4) inhibit conditions.
     func flyVNAV() {
         guard vnavArmed || vnavCoupled || vnavAltCaptured != nil else { return }
         let values = liveValues
@@ -110,9 +121,14 @@ extension Navigator {
         let inAlt = (values[.altitudeMode] ?? 0) == 2
         let apOrFd = (values[.autopilot] ?? 0) >= 1 || (values[.director] ?? 0) >= 1
 
-        if !apOrFd {
+        // AFMS §4 (p. 4-4): VNAV inhibited if non-GPS, VNAV off, OBS, Parallel Track, LOI/DR, or on ground.
+        let isGPS = Int(values[.source] ?? 2) == 2
+        let onGround = (values[.groundSpeed] ?? 0) < 35
+        let gpsLost = (values[.gpsFailure] ?? 0) >= 6
+        if !apOrFd || !vnavOn || !isGPS || obsCourse != nil || offsetMiles != 0 || gpsLost || onGround {
             vnavCoupled = false
             vnavAltCaptured = nil
+            if !isGPS || obsCourse != nil || offsetMiles != 0 || gpsLost { vnavArmed = false }
             return
         }
 

@@ -13,6 +13,7 @@ final class RealSimGearGFC500: ObservableObject {
         case yd = "YD"
         case lvl = "LVL (Blue)"
         case hdg = "HDG Mode"
+        case trk = "TRK Mode"
         case nav = "NAV Mode"
         case apr = "APR Mode"
         case bc = "BC Mode"
@@ -287,6 +288,7 @@ final class RealSimGearGFC500: ObservableObject {
         case "BTN_YD", "SW_YD": return .yd
         case "BTN_LVL", "SW_LVL", "BTN_LEVEL": return .lvl
         case "BTN_HDG", "SW_HDG": return .hdg
+        case "BTN_TRK", "SW_TRK": return .trk
         case "BTN_NAV", "SW_NAV": return .nav
         case "BTN_APR", "SW_APR", "BTN_APPR": return .apr
         case "BTN_BC", "SW_BC", "BTN_REV": return .bc
@@ -344,20 +346,21 @@ final class RealSimGearGFC500: ObservableObject {
         case .yd: link.press(.yawDamper)
         case .lvl: link.levelFlight()
         case .hdg: link.press(.heading)
+        case .trk: link.toggleTrackMode()
         case .nav: link.press(.nav)
         case .apr: link.press(.approach)
         case .bc: link.press(.backCourse)
         case .alt: link.press(.altitude)
         case .vs:
-            // Authentic GFC 500 behavior: syncs VS target to current vertical speed on engage
+            // Authentic GFC 500 behavior: syncs VS target to current vertical speed on engage (clamped ±2000 FPM)
             if !link.isOn(.vsMode, 2), let curVS = link.values[.verticalSpeed] {
-                link.set(.selectedVerticalSpeed, to: (curVS / 100).rounded() * 100)
+                link.set(.selectedVerticalSpeed, to: XPlaneLink.clampVS((curVS / 100).rounded() * 100))
             }
             link.press(.verticalSpeed)
         case .ias:
-            // Authentic GFC 500 behavior: syncs IAS target to current airspeed on engage
+            // Authentic GFC 500 behavior: syncs IAS target to current airspeed on engage (77..Vne-10 kt)
             if !link.isOn(.speedMode, 2), let curIAS = link.values[.airspeed], curIAS > 40 {
-                link.set(.selectedAirspeed, to: curIAS.rounded())
+                link.set(.selectedAirspeed, to: XPlaneLink.clampIAS(curIAS.rounded(), vne: link.values[.vne] ?? 204))
             }
             link.press(.indicatedAirspeed)
         case .vnv: navigator.toggleVNAV()
@@ -397,7 +400,9 @@ final class RealSimGearGFC500: ObservableObject {
             ("AP", link.isOn(.autopilot)),
             ("FD", link.isOn(.director)),
             ("YD", link.isOn(.yawDamper)),
-            ("HDG", link.isOn(.headingMode, 2)),
+            ("LVL", link.lvlActive),
+            ("HDG", link.isOn(.headingMode, 2) && !link.trackMode),
+            ("TRK", link.trackMode && link.isOn(.headingMode, 2)),
             ("NAV", link.isOn(.navMode, 1) || link.isOn(.gpsMode, 1)),
             ("APR", link.isOn(.approachMode, 1)),
             ("BC", link.isOn(.backCourseMode, 1)),

@@ -182,140 +182,169 @@ struct MFDMap: View {
     }
 
     var body: some View {
+        mapSplitView
+            .onChange(of: externalMenuOpen?.wrappedValue ?? false) { _, open in
+                if open && flyout == .none { flyout = .menu }
+                else if !open && flyout != .none { flyout = .none }
+            }
+            .onChange(of: flyout) { _, newValue in
+                externalMenuOpen?.wrappedValue = (newValue != .none)
+            }
+            .task {
+                runways = await Task.detached { RunwayDatabase.load() }.value
+            }
+            .onAppear {
+                updateTerrainOverlay()
+                if metarsShown, let ship = panned ?? navigator.position { weather.ensureMetars(around: ship, rangeNM: activeRange) }
+            }
+            .modifier(TerrainRefreshModifier(
+                metarsShown: metarsShown,
+                terrainShown: terrainShown,
+                terrainRevision: terrain.revision,
+                activeRange: activeRange,
+                effectiveKey: effective.rawValue,
+                altBucket: Int((values[.altitude] ?? 0) / 100),
+                hdgBucket: Int((values[.trueHeading] ?? 0) / 8),
+                onMetarToggle: { on in
+                    if on, let ship = panned ?? navigator.position { weather.ensureMetars(around: ship, rangeNM: activeRange) }
+                },
+                onForceTerrain: { updateTerrainOverlay(force: true) },
+                onAltTick: {
+                    updateTerrainOverlay()
+                    if glide.isActive { glide.update(navigator: navigator, book: book, runways: runways, values: values) }
+                },
+                onHdgTick: { updateTerrainOverlay() }
+            ))
+    }
+
+    private var mapSplitView: some View {
         HStack(spacing: 0) {
             GeometryReader { space in
-                ZStack(alignment: .topLeading) {
-                    if topo, let map = projection(space.size) {
-                        BaseMap(center: map.point(CGPoint(x: space.size.width / 2, y: space.size.height / 2)),
-                                pointsPerMile: map.scale, heading: map.rotation, height: space.size.height)
-                    } else {
-                        Color.black
-                    }
-                    if terrainShown, let img = terrainOverlay {
-                        Image(uiImage: img)
-                            .interpolation(.medium)
-                            .resizable()
-                            .frame(width: space.size.width, height: space.size.height)
-                            .allowsHitTesting(false)
-                    }
-                    canvas
-                        .gesture(pan(space.size))
-                        .simultaneousGesture(pinch)
-                        .onTapGesture { tap($0, space.size) }
-                    VStack(alignment: .leading, spacing: 4) {
-                        if glide.isActive {
-                            // Pilot's Guide §6 (p. 6-15): Top-left DIS/BRG APT user field during Smart Glide.
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("DIS / BRG APT").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
-                                if let target = glide.activeAirport {
-                                    Text(String(format: "%@  %.1fnm  %03.0f°",
-                                                target.airport.ident, target.distanceNM, target.bearingMag))
-                                        .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(magenta)
-                                } else {
-                                    Text("NONE").font(.system(size: 12, weight: .bold)).foregroundStyle(.yellow)
-                                }
-                            }
-                            .padding(.horizontal, 7).padding(.vertical, 4)
-                            .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
-                        } else if isGTN {
-                            gtnCornerField("DTK", navigator.guidance.map { String(format: "%03.0f°", $0.course) } ?? "___°")
-                        }
-                        Text(effective.rawValue + (autoZoom ? " · AUTO" : "")).font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
-                        if nexradShown {
-                            HStack(spacing: 4) {
-                                Text(weather.radarAgeText()).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
-                                ForEach([Color.green, .yellow, .red, magenta], id: \.self) { c in
-                                    Rectangle().fill(c).frame(width: 8, height: 8)
-                                }
-                            }
-                            .padding(.horizontal, 6).padding(.vertical, 4)
-                            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
-                        }
-                        if glide.isActive {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(glide.alertBanner ?? "SMART GLIDE · Vg \(glide.vgKtInt) KT")
-                                    .font(.system(size: 11, weight: .heavy))
-                                    .foregroundStyle(glide.alertBanner != nil ? .white : .black)
-                                if let target = glide.activeAirport {
-                                    Text("GLIDE: \(target.airport.ident)  \(String(format: "%.1fnm", target.distanceNM))  \(String(format: "%+.0fft", target.marginFt))")
-                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(glide.alertBanner != nil ? .white : .black)
-                                }
-                            }
-                            .padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(glide.alertBanner != nil ? Color.red : Color.yellow, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        Spacer()
-                        if isGTN && !glide.isActive {
-                            let speed = values[.groundSpeed] ?? 0
-                            gtnCornerField("GS", String(format: "%.0f kt", speed))
-                        }
-                    }
-                    .padding(6)
-
-                    VStack(alignment: .trailing, spacing: 4) {
-                        if glide.isActive {
-                            // Pilot's Guide §6 (p. 6-15): Top-right AGL field during Smart Glide.
-                            VStack(alignment: .trailing, spacing: 1) {
-                                Text("AGL").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
-                                Text(String(format: "%.0f FT", glide.ownshipAGL))
-                                    .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
-                            }
-                            .padding(.horizontal, 7).padding(.vertical, 4)
-                            .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
-                        } else if isGTN {
-                            gtnCornerField("DIS", navigator.guidance.map { String(format: "%.1f nm", $0.distance) } ?? "___ nm")
-                        }
-                        if !isGTN {
-                            key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 82)
-                                .padding(.top, 22)
-                        }
-                        if panned != nil {
-                            key("Back") { panned = nil }.frame(width: 72)
-                        }
-                        Spacer()
-                        HStack(spacing: 6) {
-                            key("Out") { autoZoom = false; step(1) }.frame(width: isGTN ? 54 : 70)
-                            key("In") { autoZoom = false; step(-1) }.frame(width: isGTN ? 54 : 70)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .padding(6)
-                    if !tapped.isEmpty { banner }
-                }
+                mapLayer(size: space.size)
             }
             if flyout == .menu { menu }
             if flyout == .setup { setup }
         }
-        .onChange(of: externalMenuOpen?.wrappedValue ?? false) { _, open in
-            if open && flyout == .none { flyout = .menu }
-            else if !open && flyout != .none { flyout = .none }
+    }
+
+    private func mapLayer(size: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            if topo, let map = projection(size) {
+                BaseMap(center: map.point(CGPoint(x: size.width / 2, y: size.height / 2)),
+                        pointsPerMile: map.scale, heading: map.rotation, height: size.height)
+            } else {
+                Color.black
+            }
+            if terrainShown, let img = terrainOverlay {
+                Image(uiImage: img)
+                    .interpolation(.medium)
+                    .resizable()
+                    .frame(width: size.width, height: size.height)
+                    .allowsHitTesting(false)
+            }
+            canvas
+                .gesture(pan(size))
+                .simultaneousGesture(pinch)
+                .onTapGesture { tap($0, size) }
+            topLeftHud
+            topRightHud
+            if !tapped.isEmpty { banner }
         }
-        .onChange(of: flyout) { _, newValue in
-            externalMenuOpen?.wrappedValue = (newValue != .none)
+    }
+
+    private var topLeftHud: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if glide.isActive {
+                // Pilot's Guide §6 (p. 6-15): Top-left DIS/BRG APT user field during Smart Glide.
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("DIS / BRG APT").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                    if let target = glide.activeAirport {
+                        Text(String(format: "%@  %.1fnm  %03.0f°",
+                                    target.airport.ident, target.distanceNM, target.bearingMag))
+                            .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(magenta)
+                    } else {
+                        Text("NONE").font(.system(size: 12, weight: .bold)).foregroundStyle(.yellow)
+                    }
+                }
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
+            } else if isGTN {
+                gtnCornerField("DTK", navigator.guidance.map { String(format: "%03.0f°", $0.course) } ?? "___°")
+            }
+            Text(effective.rawValue + (autoZoom ? " · AUTO" : ""))
+                .font(.caption2.bold())
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+            if nexradShown {
+                HStack(spacing: 4) {
+                    Text(weather.radarAgeText()).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                    ForEach([Color.green, .yellow, .red, magenta], id: \.self) { c in
+                        Rectangle().fill(c).frame(width: 8, height: 8)
+                    }
+                }
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
+            }
+            if glide.isActive {
+                smartGlideBanner
+            }
+            Spacer()
+            if isGTN && !glide.isActive {
+                let speed = values[.groundSpeed] ?? 0
+                gtnCornerField("GS", String(format: "%.0f kt", speed))
+            }
         }
-        .task {
-            runways = await Task.detached { RunwayDatabase.load() }.value
+        .padding(6)
+    }
+
+    private var smartGlideBanner: some View {
+        let isAlert = glide.alertBanner != nil
+        let fg: Color = isAlert ? .white : .black
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(glide.alertBanner ?? "SMART GLIDE · Vg \(glide.vgKtInt) KT")
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundStyle(fg)
+            if let target = glide.activeAirport {
+                Text("GLIDE: \(target.airport.ident)  \(String(format: "%.1fnm", target.distanceNM))  \(String(format: "%+.0fft", target.marginFt))")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(fg)
+            }
         }
-        .onAppear {
-            updateTerrainOverlay()
-            if metarsShown, let ship = panned ?? navigator.position { weather.ensureMetars(around: ship, rangeNM: activeRange) }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(isAlert ? Color.red : Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var topRightHud: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if glide.isActive {
+                // Pilot's Guide §6 (p. 6-15): Top-right AGL field during Smart Glide.
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("AGL").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                    Text(String(format: "%.0f FT", glide.ownshipAGL))
+                        .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                }
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
+            } else if isGTN {
+                gtnCornerField("DIS", navigator.guidance.map { String(format: "%.1f nm", $0.distance) } ?? "___ nm")
+            }
+            if !isGTN {
+                key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 82)
+                    .padding(.top, 22)
+            }
+            if panned != nil {
+                key("Back") { panned = nil }.frame(width: 72)
+            }
+            Spacer()
+            HStack(spacing: 6) {
+                key("Out") { autoZoom = false; step(1) }.frame(width: isGTN ? 54 : 70)
+                key("In") { autoZoom = false; step(-1) }.frame(width: isGTN ? 54 : 70)
+            }
         }
-        .onChange(of: metarsShown) { _, on in
-            if on, let ship = panned ?? navigator.position { weather.ensureMetars(around: ship, rangeNM: activeRange) }
-        }
-        .onChange(of: terrainShown) { _, _ in updateTerrainOverlay(force: true) }
-        .onChange(of: terrain.revision) { _, _ in updateTerrainOverlay(force: true) }
-        .onChange(of: activeRange) { _, _ in updateTerrainOverlay(force: true) }
-        .onChange(of: effective) { _, _ in updateTerrainOverlay(force: true) }
-        .onChange(of: Int((values[.altitude] ?? 0) / 100)) { _, _ in
-            updateTerrainOverlay()
-            if glide.isActive { glide.update(navigator: navigator, book: book, runways: runways, values: values) }
-        }
-        .onChange(of: Int((values[.trueHeading] ?? 0) / 8)) { _, _ in updateTerrainOverlay() }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .padding(6)
     }
 
     private func updateTerrainOverlay(force: Bool = false) {
@@ -890,5 +919,30 @@ struct MFDMap: View {
             context.stroke(circle(reserve * map.scale), with: .color(.green),
                            style: StrokeStyle(lineWidth: 2, dash: [6, 6]))
         }
+    }
+}
+
+private struct TerrainRefreshModifier: ViewModifier {
+    let metarsShown: Bool
+    let terrainShown: Bool
+    let terrainRevision: Int
+    let activeRange: Double
+    let effectiveKey: String
+    let altBucket: Int
+    let hdgBucket: Int
+    let onMetarToggle: (Bool) -> Void
+    let onForceTerrain: () -> Void
+    let onAltTick: () -> Void
+    let onHdgTick: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: metarsShown) { _, on in onMetarToggle(on) }
+            .onChange(of: terrainShown) { _, _ in onForceTerrain() }
+            .onChange(of: terrainRevision) { _, _ in onForceTerrain() }
+            .onChange(of: activeRange) { _, _ in onForceTerrain() }
+            .onChange(of: effectiveKey) { _, _ in onForceTerrain() }
+            .onChange(of: altBucket) { _, _ in onAltTick() }
+            .onChange(of: hdgBucket) { _, _ in onHdgTick() }
     }
 }
