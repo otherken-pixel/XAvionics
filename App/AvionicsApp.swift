@@ -11,10 +11,36 @@ final class Cockpit: ObservableObject {
     let midi = MIDIKnobController()
     let rsgGfc500 = RealSimGearGFC500()
     let tracker = ApproachTracker()
+    let simulator = FlightSimulator()
+    let atc = ATCEngine()
     private var tick: Timer?
 
     init() {
         navigator.attach(link)
+        simulator.attach(link: link, navigator: navigator)
+        atc.attach(link: link, navigator: navigator, simulator: simulator)
+        link.onBenchStateChange = { [weak self] active in
+            guard let self else { return }
+            if active {
+                Task { @MainActor in
+                    // Wait briefly if NavDatabase is still finishing initial background load
+                    var tries = 0
+                    while self.navigator.isLoading && tries < 30 {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        tries += 1
+                    }
+                    guard self.link.isBench else { return }
+                    if self.atc.activeScenario == nil {
+                        self.atc.ensureDefaultScenarioLoaded()
+                    } else {
+                        self.simulator.startLoop()
+                    }
+                }
+            } else {
+                self.simulator.stopLoop()
+                self.atc.stopAll()
+            }
+        }
         link.benchNavGuidance = { [weak navigator] in
             guard let g = navigator?.guidance else { return (nil, nil) }
             let intercept = max(-45.0, min(45.0, -g.cross * 30.0))
@@ -53,6 +79,8 @@ struct AvionicsApp: App {
                 .environmentObject(cockpit.midi)
                 .environmentObject(cockpit.rsgGfc500)
                 .environmentObject(cockpit.tracker)
+                .environmentObject(cockpit.simulator)
+                .environmentObject(cockpit.atc)
                 .onOpenURL { url in
                     cockpit.connext.handleIncomingFile(url)
                 }
@@ -63,7 +91,7 @@ struct AvionicsApp: App {
             }
             return ProcessInfo.processInfo.isiOSAppOnMac ? .quad : .pfd
         }
-        .commands { CockpitCommands(link: cockpit.link, navigator: cockpit.navigator) }
+        .commands { CockpitCommands(link: cockpit.link, navigator: cockpit.navigator, simulator: cockpit.simulator, atc: cockpit.atc) }
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:

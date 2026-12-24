@@ -95,7 +95,7 @@ final class PanelSync: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch state {
-                case .ready: self.status = "Master ready (waiting for iPad…)"
+                case .ready: self.status = "Master ready (waiting for iPhone Duo / iPad…)"
                 case .failed(let err): self.status = "Master error: \(err.localizedDescription)"
                 default: break
                 }

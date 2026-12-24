@@ -348,4 +348,240 @@ final class XAvionicsTests: XCTestCase {
         }
         XCTAssertGreaterThan(seen.count, 35, "Expected to audit all CockpitCommands shortcuts")
     }
+
+    // MARK: - iPhone Duo Posture, Hinge & Occlusion Geometry
+
+    func testDuoPostureClassification() {
+        // Unfolded landscape iPhone Duo (890 x 626 pt, regular x regular)
+        let unfoldedLandscape = CockpitLayoutMetrics(
+            size: CGSize(width: 890, height: 626),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: false,
+            verticalCompact: false,
+            division: HingeDivision(axis: .vertical, frame: CGRect(x: 445, y: 0, width: 0, height: 626), isActive: false),
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertEqual(unfoldedLandscape.posture, .duoLandscape)
+        XCTAssertTrue(unfoldedLandscape.isDuoUnfolded)
+        XCTAssertEqual(unfoldedLandscape.verticalSplitDivision.leadingExtent(in: unfoldedLandscape.size), 443, accuracy: 1.0)
+        XCTAssertEqual(unfoldedLandscape.verticalSplitDivision.trailingExtent(in: unfoldedLandscape.size), 443, accuracy: 1.0)
+
+        // Folded outer cover display (466 x 678 pt, compact x regular)
+        let coverPortrait = CockpitLayoutMetrics(
+            size: CGSize(width: 466, height: 678),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: true,
+            verticalCompact: false,
+            division: nil,
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertEqual(coverPortrait.posture, .compactCover)
+        XCTAssertFalse(coverPortrait.isDuoUnfolded)
+
+        // Desk-stand / Laptop flex pose (active horizontal hinge across 626 x 890 pt)
+        let flexPose = CockpitLayoutMetrics(
+            size: CGSize(width: 626, height: 890),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: false,
+            verticalCompact: false,
+            division: HingeDivision(axis: .horizontal, frame: CGRect(x: 0, y: 440, width: 626, height: 10), isActive: true),
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertEqual(flexPose.posture, .flexTabletop)
+        XCTAssertEqual(flexPose.horizontalSplitDivision.leadingExtent(in: flexPose.size), 440, accuracy: 1.0)
+        XCTAssertEqual(flexPose.horizontalSplitDivision.trailingExtent(in: flexPose.size), 440, accuracy: 1.0)
+
+        // Full-size iPad Pro 13" (1366 x 1024 pt) stays tabletOrDesktop
+        let ipad = CockpitLayoutMetrics(
+            size: CGSize(width: 1366, height: 1024),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: false,
+            verticalCompact: false,
+            division: nil,
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertEqual(ipad.posture, .tabletOrDesktop)
+        XCTAssertFalse(ipad.isDuoUnfolded)
+    }
+
+    func testDuoOcclusionShiftsTopTrailingToolbar() {
+        let withCameraCutout = CockpitLayoutMetrics(
+            size: CGSize(width: 890, height: 626),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: false,
+            verticalCompact: false,
+            division: nil,
+            occlusions: [CGRect(x: 846, y: 8, width: 32, height: 32)],
+            isMac: false
+        )
+        XCTAssertGreaterThanOrEqual(withCameraCutout.topTrailingOcclusionPadding.trailing, 48)
+    }
+
+    func testCoverSwitcherStartsWithGI275AndIncludesDuoLayouts() {
+        XCTAssertEqual(CoverTab.allCases.first, .gi275)
+        XCTAssertTrue(Screen.layouts.contains(.duoStack))
+        XCTAssertTrue(Screen.layouts.contains(.duoSplit))
+    }
+
+    // MARK: - Standalone Offline Flight Trainer, 22 Scenarios & Virtual ATC
+
+    func testAll22PracticeScenariosAreValidAndCoverAllCategories() {
+        let all = FlightScenario.all
+        XCTAssertEqual(all.count, 22)
+        XCTAssertEqual(Set(all.map(\.id)).count, 22, "Scenario IDs must be unique")
+        XCTAssertEqual(Set(all.map(\.category)), Set(ScenarioCategory.allCases), "All 6 categories should be represented")
+
+        let db = NavDatabase.load()
+        let book = AirportBook.load()
+        let runways = RunwayDatabase.load()
+
+        // When NavData bundle is available in the host app, validate every scenario against real FAA data.
+        if !db.isEmpty {
+            for s in all {
+                XCTAssertNotNil(db.find(s.departure, near: nil).first(where: { $0.type == "A" }),
+                                "Missing departure airport \(s.departure) for scenario \(s.id)")
+                XCTAssertNotNil(db.find(s.destination, near: nil).first(where: { $0.type == "A" }),
+                                "Missing destination airport \(s.destination) for scenario \(s.id)")
+                XCTAssertNotNil(book.entries[s.departure], "Missing AirportBook entry for \(s.departure)")
+                XCTAssertNotNil(book.entries[s.destination], "Missing AirportBook entry for \(s.destination)")
+                XCTAssertNotNil(runways.elevations[s.departure], "Missing runway elevation for \(s.departure)")
+                let built = s.buildWaypoints(database: db, includeApproach: true)
+                XCTAssertFalse(built.waypoints.isEmpty, "Scenario \(s.id) resolved zero waypoints")
+            }
+        }
+    }
+
+    @MainActor
+    func testFlightSimulatorLifecycleAndMagneticVariation() {
+        // West coast (Seattle) is easterly (+), East coast (Boston) is westerly (-)
+        XCTAssertGreaterThan(FlightSimulator.magneticVariation(lat: 47.4, lon: -122.3), 8.0)
+        XCTAssertLessThan(FlightSimulator.magneticVariation(lat: 42.4, lon: -71.0), -6.0)
+
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        let nav = Navigator()
+        let sim = FlightSimulator()
+        defer { sim.stopLoop(); link.stop() }
+        nav.attach(link)
+        sim.attach(link: link, navigator: nav)
+        link.start(host: "")
+
+        sim.configureFlight(departure: "KUZA", destination: "KGSP", depRunway: "02", destRunway: "04",
+                            cruiseAltFt: 6000, weather: SimWeather(), startPoint: .ramp)
+        XCTAssertEqual(sim.phase, .ramp)
+        XCTAssertEqual(link.values[.airspeed] ?? -1, 0, accuracy: 0.1)
+
+        // Takeoff roll accelerates and rotates into climb
+        sim.beginTakeoffRoll()
+        XCTAssertEqual(sim.phase, .takeoffRoll)
+        for _ in 0..<240 { sim.step(dt: 0.1) } // 24 seconds
+        XCTAssertEqual(sim.phase, .climb)
+        XCTAssertGreaterThan(link.values[.airspeed] ?? 0, 75)
+        XCTAssertGreaterThan(link.values[.radioAltitude] ?? 0, 50)
+
+        // Reposition to enroute cruise & verify pause freezes movement
+        sim.reposition(to: .enroute)
+        XCTAssertEqual(sim.phase, .cruise)
+        let latBefore = link.values[.latitude] ?? 0
+        sim.isPaused = true
+        sim.step(dt: 1.0)
+        XCTAssertEqual(link.values[.latitude] ?? 0, latBefore, accuracy: 1e-9)
+
+        // Engine failure initiates power-off glide descent
+        sim.isPaused = false
+        sim.setEngineFailure(true)
+        for _ in 0..<40 { sim.step(dt: 0.1) }
+        XCTAssertLessThan(link.values[.verticalSpeed] ?? 0, -200)
+        XCTAssertEqual(link.values[.fuelFlow] ?? -1, 0, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testFlightSimulatorLeanAssistPeaksSequentially() {
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        let nav = Navigator()
+        let sim = FlightSimulator()
+        let computer = EngineComputer()
+        defer { sim.stopLoop(); link.stop() }
+        nav.attach(link)
+        sim.attach(link: link, navigator: nav)
+        link.start(host: "")
+
+        sim.configureFlight(departure: "KSDL", destination: "KSEZ", depRunway: "03", destRunway: "03",
+                            cruiseAltFt: 9500, weather: SimWeather(), startPoint: .enroute)
+        computer.lean(.lop)
+
+        // Slowly lean mixture from 1.00 down to 0.56; all 6 IO-550 cylinders should peak!
+        var mix = 1.0
+        while mix >= 0.56 {
+            sim.mixture = mix
+            for _ in 0..<6 { sim.step(dt: 0.1) }
+            computer.updateLeanPeaks(egt: EngineComputer.egt(link.values), mode: .lop)
+            mix -= 0.02
+        }
+        XCTAssertEqual(computer.peaked.count, 6, "All 6 cylinders should detect EGT peak during offline mixture leaning")
+    }
+
+    @MainActor
+    func testATCEngineReadbackNormalizationAndFrequencyGating() {
+        let eval = ATCEngine.evaluateReadback(
+            spoken: "Climb and maintain three thousand, expect six thousand, squawk four five one two, Cirrus two two four sierra romeo",
+            requiredKeywords: ["3000", "6000", "4512"]
+        )
+        XCTAssertEqual(eval.matched.count, 3)
+        XCTAssertTrue(eval.missed.isEmpty)
+
+        let partial = ATCEngine.evaluateReadback(
+            spoken: "Runway zero four cleared to land",
+            requiredKeywords: ["04", "land", "hold short"]
+        )
+        XCTAssertEqual(partial.matched, ["04", "land"])
+        XCTAssertEqual(partial.missed, ["hold short"])
+
+        // Test live frequency gating on PTT
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        let nav = Navigator()
+        let sim = FlightSimulator()
+        let atc = ATCEngine()
+        defer { sim.stopLoop(); atc.stopAll(); link.stop() }
+        nav.attach(link)
+        sim.attach(link: link, navigator: nav)
+        atc.attach(link: link, navigator: nav, simulator: sim)
+        link.start(host: "")
+
+        atc.voiceRecognitionEnabled = false
+        let scenario = FlightScenario.all.first(where: { $0.id == "ifr-05-kuza-kgsp" })!
+        atc.loadScenario(scenario, startPoint: .holdShort, preloadPlan: false)
+
+        // Tune an intentionally wrong frequency -> must warn and not advance
+        let stepBefore = atc.currentStepIndex
+        link.set(.com1Active, to: 118000)
+        atc.handlePTTPress()
+        XCTAssertNotNil(atc.frequencyWarning)
+        XCTAssertEqual(atc.currentStepIndex, stepBefore)
+
+        // Tune the exact required frequency -> transmits cleanly without warning
+        if let requiredKhz = atc.currentStep?.frequencyKhz {
+            link.set(.com1Active, to: Double(requiredKhz))
+            atc.handlePTTPress()
+            XCTAssertNil(atc.frequencyWarning)
+        }
+    }
 }

@@ -7,13 +7,16 @@ enum Screen: String, CaseIterable, Codable, Hashable {
     case controls = "Controls"
     case gtn = "GTN"
     case dual = "2 GTN"
+    case atcCoach = "ATC Coach"
+    case duoStack = "Duo Stack (GTN + AP)"
+    case duoSplit = "Duo Split (PFD | MFD)"
     case pfdMfd = "PFD + MFD"
     case pfdGtn = "PFD + GTN"
     case quad = "Quad cockpit"
     case panel = "Full panel"
 
-    static let instruments: [Screen] = [.pfd, .mfd, .gi275, .gtn, .dual, .controls]
-    static let layouts: [Screen] = [.quad, .pfdMfd, .pfdGtn, .panel]
+    static let instruments: [Screen] = [.pfd, .mfd, .gi275, .gtn, .dual, .controls, .atcCoach]
+    static let layouts: [Screen] = [.duoStack, .duoSplit, .quad, .pfdMfd, .pfdGtn, .panel]
 }
 
 /// Lays a view out at iPad size and shrinks it to fit a smaller space.
@@ -34,16 +37,35 @@ struct Fitted<Content: View>: View {
 struct RootView: View {
     @AppStorage("host") private var host = ""
     @AppStorage("bench") private var bench = false
-    /// What this window shows.
+    @AppStorage("coverTab") private var coverTabRaw = CoverTab.gi275.rawValue
+    @AppStorage("autoFlexPose") private var autoFlexPose = true
+    /// What this window shows when unfolded / full-screen.
     @Binding var screen: Screen
     @EnvironmentObject private var link: XPlaneLink
     @EnvironmentObject private var navigator: Navigator
     @EnvironmentObject private var computer: EngineComputer
     @EnvironmentObject private var tracker: ApproachTracker
+    @EnvironmentObject private var panelSync: PanelSync
+    @EnvironmentObject private var connext: ConnextBridge
+    @EnvironmentObject private var simulator: FlightSimulator
+    @EnvironmentObject private var atc: ATCEngine
     @State private var showSettings = false
     @State private var showInstructor = false
+    @State private var showScenarios = false
+    @State private var showATC = true
+    @State private var showSimControls = false
+    @State private var didApplyDefaultDuoScreen = false
     @Environment(\.openWindow) private var openWindow
     @Environment(\.supportsMultipleWindows) private var supportsWindows
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var coverTabBinding: Binding<CoverTab> {
+        Binding(
+            get: { CoverTab(rawValue: coverTabRaw) ?? .gi275 },
+            set: { coverTabRaw = $0.rawValue }
+        )
+    }
 
     /// GTN number 2 works the second radios and toggles GPS <-> VLOC2 independently.
     private func navigatorUnit(_ unit: Int, topPadding: CGFloat = 44) -> some View {
@@ -55,9 +77,17 @@ struct RootView: View {
         PFDPanelSlot(link: link, navigator: navigator, computer: computer)
     }
 
-    private var mfd: some View {
+    private var portraitPfd: some View {
+        PortraitPFDPanelSlot(link: link, navigator: navigator)
+    }
+
+    private func mfd(fitted: Bool = true, compact: Bool = false, topTrailingReserve: CGFloat = 160) -> some View {
         MFDPanelSlot(link: link, telemetry: link.panelTelemetry, navigator: navigator,
-                     computer: computer, showGTNKey: screen != .quad && screen != .panel,
+                     computer: computer,
+                     showGTNKey: screen != .quad && screen != .panel && screen != .duoSplit,
+                     fitted: fitted,
+                     forceCompact: compact,
+                     topTrailingReserve: topTrailingReserve,
                      showFlightPlan: { if screen == .mfd { screen = .gtn } })
     }
 
@@ -65,9 +95,13 @@ struct RootView: View {
         GI275PanelSlot(link: link, navigator: navigator)
     }
 
-    private func controls(topPadding: CGFloat = 0) -> some View {
+    private func controls(topPadding: CGFloat = 0, fitted: Bool = true) -> some View {
         ControlsPanelSlot(link: link, telemetry: link.panelTelemetry, navigator: navigator,
-                          topPadding: topPadding)
+                          topPadding: topPadding, fitted: fitted)
+    }
+
+    private var compactGFC: some View {
+        CompactGFCPanelSlot(link: link, telemetry: link.panelTelemetry, navigator: navigator)
     }
 
     /// Stacked as in the SR22 G1 panel: GTN 650Xi #1 on top, #2 below.
@@ -79,24 +113,54 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private var instruments: some View {
+    private func instruments(metrics: CockpitLayoutMetrics) -> some View {
+        let trailingReserve = max(124, 124 + metrics.topTrailingOcclusionPadding.trailing)
         switch screen {
         case .pfd: pfd
-        case .mfd: mfd
+        case .mfd: mfd(fitted: false, compact: false, topTrailingReserve: trailingReserve)
         case .gi275: gi275
         case .controls:
-            controls()
-        case .gtn: navigatorUnit(1)
+            controls(topPadding: metrics.isDuoUnfolded ? 36 : 44, fitted: false)
+        case .gtn: navigatorUnit(1, topPadding: metrics.isDuoUnfolded ? 10 : 44)
         case .dual: bothNavigators
+        case .atcCoach:
+            CommsCoachView(onOpenScenarios: { showScenarios = true })
+                .padding(.top, 42)
+        case .duoStack:
+            DuoStackView(link: link, telemetry: link.panelTelemetry, navigator: navigator) {
+                navigatorUnit(1, topPadding: 0)
+            }
+        case .duoSplit:
+            DuoSplitView(
+                division: metrics.verticalSplitDivision,
+                leftPFD: { portraitPfd },
+                rightMFD: { mfd(fitted: false, compact: true, topTrailingReserve: 8) },
+                rightGTN: { navigatorUnit(1, topPadding: 0) },
+                rightAP: { compactGFC.padding(6) }
+            )
         case .pfdMfd:
-            HStack(spacing: 4) {
-                pfd
-                mfd
+            if metrics.isDuoUnfolded {
+                DuoSplitView(
+                    division: metrics.verticalSplitDivision,
+                    leftPFD: { portraitPfd },
+                    rightMFD: { mfd(fitted: false, compact: true, topTrailingReserve: 8) },
+                    rightGTN: { navigatorUnit(1, topPadding: 0) },
+                    rightAP: { compactGFC.padding(6) }
+                )
+            } else {
+                HStack(spacing: 4) {
+                    pfd
+                    mfd()
+                }
             }
         case .pfdGtn:
             HStack(spacing: 4) {
-                pfd
-                navigatorUnit(1)
+                if metrics.isDuoUnfolded {
+                    portraitPfd
+                } else {
+                    pfd
+                }
+                navigatorUnit(1, topPadding: metrics.isDuoUnfolded ? 10 : 44)
             }
         case .quad:
             GeometryReader { space in
@@ -107,7 +171,7 @@ struct RootView: View {
                         pfd
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
-                        mfd
+                        mfd()
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
                     }
@@ -133,78 +197,214 @@ struct RootView: View {
                         bothNavigators
                         gi275.frame(height: space.size.height * 0.24)
                     }
-                    mfd.frame(width: space.size.width * 0.36)
+                    mfd().frame(width: space.size.width * 0.36)
                 }
             }
         }
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
+        GeometryReader { proxy in
+            let metrics = CockpitLayoutMetrics.from(
+                proxy: proxy,
+                horizontalSizeClass: horizontalSizeClass,
+                verticalSizeClass: verticalSizeClass
+            )
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
 
-            instruments
-
-            if link.isBench {
-                HStack(spacing: 10) {
-                    Text(link.isBenchFlying ? "BENCH AUTO-FLY · 20 Hz Sim" : "BENCH MODE · Parked at KUZA")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.yellow)
-                    Button(link.isBenchFlying ? "PARK" : "AUTO-FLY") {
-                        link.setBenchFlying(!link.isBenchFlying)
+                Group {
+                    if metrics.posture == .flexTabletop && autoFlexPose {
+                        FlexTabletopView(
+                            division: metrics.horizontalSplitDivision,
+                            pfd: { pfd },
+                            mfd: { mfd(fitted: false, compact: true, topTrailingReserve: 8) },
+                            gtn: { navigatorUnit(1, topPadding: 0) },
+                            ap: { compactGFC.padding(6) }
+                        )
+                    } else if metrics.posture == .compactCover {
+                        CoverQuickSwitcherView(
+                            selectedTab: coverTabBinding,
+                            link: link,
+                            navigator: navigator,
+                            panelSync: panelSync,
+                            connext: connext,
+                            gi275: { gi275 },
+                            gfc: { compactGFC },
+                            pfd: { portraitPfd },
+                            mfd: { mfd(fitted: false, compact: true, topTrailingReserve: 8) }
+                        )
+                    } else {
+                        instruments(metrics: metrics)
                     }
-                    .font(.caption.bold())
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(link.isBenchFlying ? Color.orange : Color.green, in: Capsule())
-                    .foregroundStyle(.black)
                 }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Color.black.opacity(0.75), in: Capsule())
-                .padding(.top, 8)
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-
-            HStack(spacing: 4) {
-                if screen == .pfd || screen == .mfd {
-                    Button { screen = screen == .pfd ? .mfd : .pfd } label: {
-                        Text(screen == .pfd ? "MFD" : "PFD")
-                            .font(.subheadline.bold())
-                            .padding(.horizontal, 8).padding(.vertical, 6)
-                    }
+                .onChange(of: metrics.isDuoUnfolded, initial: true) { _, isDuo in
+                    applyDefaultDuoScreenIfNeeded(isDuo: isDuo)
                 }
-                Menu {
-                    Picker("This window shows", selection: $screen) {
-                        ForEach(Screen.instruments + Screen.layouts, id: \.self) { Text($0.rawValue) }
+
+                if link.isBench {
+                    HStack(spacing: 6) {
+                        Button {
+                            showScenarios = true
+                            CockpitHaptics.softkeyTap()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "map.fill").font(.caption2)
+                                Text(atc.activeScenario?.routeBadge ?? "OFFLINE TRAINER")
+                                    .font(.caption.bold().monospaced())
+                                    .lineLimit(1).minimumScaleFactor(0.75)
+                                Text("· \(simulator.phase.rawValue)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(Color.cyan.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.cyan)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            simulator.togglePause()
+                            CockpitHaptics.modeEngage()
+                        } label: {
+                            Image(systemName: simulator.isPaused ? "play.fill" : "pause.fill")
+                                .font(.caption.bold())
+                                .frame(width: 26, height: 24)
+                                .background(simulator.isPaused ? Color.green : Color(white: 0.25), in: Capsule())
+                                .foregroundStyle(simulator.isPaused ? .black : .white)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            simulator.cycleSimRate()
+                            CockpitHaptics.softkeyTap()
+                        } label: {
+                            Text("\(Int(simulator.simRate))×")
+                                .font(.caption2.bold().monospacedDigit())
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(simulator.simRate > 1 ? Color.orange : Color(white: 0.25), in: Capsule())
+                                .foregroundStyle(simulator.simRate > 1 ? .black : .white)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            showSimControls.toggle()
+                            CockpitHaptics.softkeyTap()
+                        } label: {
+                            Label("Sim", systemImage: "slider.horizontal.3")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(showSimControls ? Color.cyan : Color(white: 0.25), in: Capsule())
+                                .foregroundStyle(showSimControls ? .black : .white)
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showSimControls) {
+                            SimControlsPopover()
+                                .environmentObject(simulator)
+                                .environmentObject(link)
+                        }
+
+                        if screen != .atcCoach {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
+                                CockpitHaptics.softkeyTap()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: atc.isListeningMic ? "mic.fill" : "waveform.and.mic")
+                                    Text("ATC")
+                                }
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(atc.isListeningMic ? Color.red : (showATC ? Color.green : Color(white: 0.25)), in: Capsule())
+                                .foregroundStyle(atc.isListeningMic ? .white : (showATC ? .black : .white))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    if supportsWindows {
-                        Menu("Open in a new window") {
-                            ForEach(Screen.instruments, id: \.self) { choice in
-                                Button(choice.rawValue) { openWindow(value: choice) }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color.black.opacity(0.82), in: Capsule())
+                    .overlay(Capsule().stroke(Color.cyan.opacity(0.35), lineWidth: 1))
+                    .padding(.top, max(8, metrics.topTrailingOcclusionPadding.top))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+
+                if link.isBench && showATC && screen != .atcCoach {
+                    let drawerWidth = min(390, max(300, proxy.size.width * 0.42))
+                    let drawerHeight = min(560, max(320, proxy.size.height - 72))
+                    HStack {
+                        Spacer()
+                        CommsCoachView(
+                            onClose: { withAnimation(.easeInOut(duration: 0.2)) { showATC = false } },
+                            onOpenScenarios: { showScenarios = true }
+                        )
+                        .frame(width: drawerWidth)
+                        .frame(maxHeight: drawerHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.6), radius: 14)
+                        .padding(.top, max(48, metrics.topTrailingOcclusionPadding.top + 40))
+                        .padding(.trailing, 10)
+                    }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                HStack(spacing: 4) {
+                    if metrics.posture != .compactCover && !(metrics.posture == .flexTabletop && autoFlexPose) {
+                        if screen == .duoStack || screen == .duoSplit {
+                            Button {
+                                screen = screen == .duoStack ? .duoSplit : .duoStack
+                                CockpitHaptics.softkeyTap()
+                            } label: {
+                                Text(screen == .duoStack ? "Split" : "Stack")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8).padding(.vertical, 6)
+                            }
+                        } else if screen == .pfd || screen == .mfd {
+                            Button {
+                                screen = screen == .pfd ? .mfd : .pfd
+                                CockpitHaptics.softkeyTap()
+                            } label: {
+                                Text(screen == .pfd ? "MFD" : "PFD")
+                                    .font(.subheadline.bold())
+                                    .padding(.horizontal, 8).padding(.vertical, 6)
                             }
                         }
                     }
-                } label: {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.body)
-                        .padding(6)
+                    Menu {
+                        Picker("This window shows", selection: $screen) {
+                            ForEach(Screen.instruments + Screen.layouts, id: \.self) { Text($0.rawValue) }
+                        }
+                        if supportsWindows {
+                            Menu("Open in a new window") {
+                                ForEach(Screen.instruments, id: \.self) { choice in
+                                    Button(choice.rawValue) { openWindow(value: choice) }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.body)
+                            .padding(6)
+                    }
+                    Button { showInstructor = true; CockpitHaptics.softkeyTap() } label: {
+                        Image(systemName: tracker.isRecording ? "record.circle.fill" : "graduationcap.fill")
+                            .font(.body)
+                            .foregroundStyle(tracker.isRecording ? .red : .gray)
+                            .padding(6)
+                    }
+                    .accessibilityLabel("Instructor, Debrief & MIDI")
+                    Button { showSettings = true; CockpitHaptics.softkeyTap() } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.body)
+                            .padding(6)
+                    }
+                    .accessibilityLabel("Settings")
                 }
-                Button { showInstructor = true } label: {
-                    Image(systemName: tracker.isRecording ? "record.circle.fill" : "graduationcap.fill")
-                        .font(.body)
-                        .foregroundStyle(tracker.isRecording ? .red : .gray)
-                        .padding(6)
-                }
-                .accessibilityLabel("Instructor, Debrief & MIDI")
-                Button { showSettings = true } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.body)
-                        .padding(6)
-                }
-                .accessibilityLabel("Settings")
+                .foregroundStyle(.gray)
+                .background(Color.black.opacity(0.65), in: Capsule())
+                .padding(metrics.topTrailingOcclusionPadding)
             }
-            .foregroundStyle(.gray)
-            .background(Color.black.opacity(0.65), in: Capsule())
-            .padding(4)
         }
         .alert("Missed approach point", isPresented: $navigator.missedPrompt) {
             Button("Remain Suspended", role: .cancel) {}
@@ -221,6 +421,9 @@ struct RootView: View {
         .sheet(isPresented: $showInstructor) {
             InstructorView()
         }
+        .sheet(isPresented: $showScenarios) {
+            ScenarioPickerView()
+        }
         .sheet(isPresented: $showSettings) {
             SettingsView(host: host, screen: screen, bench: bench, discoveredHost: link.discoveredHost) { newHost, newScreen, newBench in
                 bench = newBench
@@ -236,6 +439,14 @@ struct RootView: View {
         }
         .onChange(of: screen) { _, new in UserDefaults.standard.set(new.rawValue, forKey: "screen") }
     }
+
+    private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
+        guard isDuo, !didApplyDefaultDuoScreen else { return }
+        didApplyDefaultDuoScreen = true
+        if UserDefaults.standard.string(forKey: "screen") == nil {
+            screen = .duoStack
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -245,12 +456,16 @@ struct SettingsView: View {
     let discoveredHost: String?
     let save: (String, Screen, Bool) -> Void
     @EnvironmentObject private var computer: EngineComputer
+    @EnvironmentObject private var atc: ATCEngine
     @AppStorage("aircraftProfile") private var profileID = AircraftProfile.sr22G1.id
     @AppStorage("vr") private var vr = 70
     @AppStorage("vx") private var vx = 78
     @AppStorage("vy") private var vy = 101
     @AppStorage("vg") private var vg = 88
     @AppStorage("vref") private var vref = 80
+    @AppStorage("cockpitHaptics") private var cockpitHaptics = true
+    @AppStorage("pfdSvt60Fps") private var svt60Fps = false
+    @AppStorage("autoFlexPose") private var autoFlexPose = true
     @Environment(\.dismiss) private var dismiss
 
     private var activeProfile: AircraftProfile { AircraftProfile.forID(profileID) }
@@ -267,8 +482,25 @@ struct SettingsView: View {
                             .foregroundStyle(.cyan)
                     }
                 }
-                Section("Offline Practice (No X-Plane needed)") {
-                    Toggle("Bench mode (\(activeProfile.name) at KUZA)", isOn: $bench)
+                Section("Standalone Offline Flight Trainer (No X-Plane needed)") {
+                    Toggle("Offline Flight Trainer Mode (22 Scenarios + ATC)", isOn: $bench)
+                    Text("Run every instrument (PFD/SVT, MFD/EIS, GTN 650Xi, GFC 500, Radios, GI 275) offline with 22 real FAA flight plans, live ATIS, virtual ATC, and radio-call coaching.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if bench {
+                        LabeledContent("Tail Number") {
+                            TextField("N224SR", text: $atc.tailNumber)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                                .multilineTextAlignment(.trailing)
+                        }
+                        Picker("Radio Coach Mode", selection: $atc.coachMode) {
+                            ForEach(RadioCoachMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        Toggle("Voice Mic Readback Check (On-Device)", isOn: $atc.voiceRecognitionEnabled)
+                    }
                 }
                 Section("Aircraft Profile (V-speeds, Smart Glide & Fuel)") {
                     Picker("Aircraft", selection: $profileID) {
@@ -299,6 +531,11 @@ struct SettingsView: View {
                     Picker("Screen", selection: $screen) {
                         ForEach(Screen.instruments + Screen.layouts, id: \.self) { Text($0.rawValue) }
                     }
+                }
+                Section("iPhone Duo & Display Ergonomics") {
+                    Toggle("Cockpit Haptic Detents (Knobs & Keys)", isOn: $cockpitHaptics)
+                    Toggle("ProMotion 60 FPS Synthetic Vision", isOn: $svt60Fps)
+                    Toggle("Auto Desk-Stand Flex Pose (Horizontal Hinge)", isOn: $autoFlexPose)
                 }
                 Section("Keyboard or hardware knob box") {
                     Text("Every shortcut uses Option. Arrows set HDG/ALT; with Shift, CRS/OBS and Pitch Wheel. -/= Baro, [/] COM, Option+C CDI, Option+U OBS/UNSUSP, Option+Shift+A AP DISC.")
@@ -331,6 +568,18 @@ private struct PFDPanelSlot: View {
     }
 }
 
+private struct PortraitPFDPanelSlot: View {
+    @ObservedObject var link: XPlaneLink
+    let navigator: Navigator
+
+    var body: some View {
+        PortraitPFDView(navigator: navigator, gfc: link.gfcStatus,
+                        apDisconnected: link.apDisconnected,
+                        values: link.values, isLive: link.isLive, traffic: link.traffic,
+                        set: { link.set($0, to: $1) })
+    }
+}
+
 private struct GI275PanelSlot: View {
     @ObservedObject var link: XPlaneLink
     let navigator: Navigator
@@ -347,13 +596,22 @@ private struct MFDPanelSlot: View {
     let navigator: Navigator
     let computer: EngineComputer
     let showGTNKey: Bool
+    var fitted: Bool = true
+    var forceCompact: Bool = false
+    var topTrailingReserve: CGFloat = 160
     let showFlightPlan: () -> Void
 
+    @ViewBuilder
     var body: some View {
-        Fitted {
-            MFDView(navigator: navigator, computer: computer, values: telemetry.values, isLive: telemetry.isLive,
-                    showFlightPlan: showFlightPlan, showGTNKey: showGTNKey, traffic: telemetry.traffic,
-                    set: { link.set($0, to: $1) })
+        let view = MFDView(navigator: navigator, computer: computer, values: telemetry.values,
+                           isLive: telemetry.isLive, showFlightPlan: showFlightPlan,
+                           showGTNKey: showGTNKey, topTrailingReserve: topTrailingReserve,
+                           forceCompact: forceCompact, traffic: telemetry.traffic,
+                           set: { link.set($0, to: $1) })
+        if fitted {
+            Fitted { view }
+        } else {
+            view
         }
     }
 }
@@ -363,16 +621,34 @@ private struct ControlsPanelSlot: View {
     @ObservedObject var telemetry: PanelTelemetry
     let navigator: Navigator
     let topPadding: CGFloat
+    var fitted: Bool = true
+
+    @ViewBuilder
+    var body: some View {
+        let view = ControlsView(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
+                                gfc: telemetry.gfcStatus, toggleTrack: { link.toggleTrackMode() },
+                                toggleESP: { link.toggleESP() }, setESPInterrupted: { link.espInterrupted = $0 },
+                                values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
+                                topPadding: topPadding,
+                                set: { link.set($0, to: $1) }, press: { link.press($0) })
+        if fitted {
+            Fitted { view }
+        } else {
+            view
+        }
+    }
+}
+
+private struct CompactGFCPanelSlot: View {
+    let link: XPlaneLink
+    @ObservedObject var telemetry: PanelTelemetry
+    let navigator: Navigator
 
     var body: some View {
-        Fitted {
-            ControlsView(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
-                         gfc: telemetry.gfcStatus, toggleTrack: { link.toggleTrackMode() },
-                         toggleESP: { link.toggleESP() }, setESPInterrupted: { link.espInterrupted = $0 },
-                         values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
-                         topPadding: topPadding,
+        CompactGFC500Bar(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
+                         values: telemetry.values, isLive: telemetry.isLive,
+                         identUntil: telemetry.identUntil,
                          set: { link.set($0, to: $1) }, press: { link.press($0) })
-        }
     }
 }
 

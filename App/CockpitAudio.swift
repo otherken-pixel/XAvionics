@@ -19,6 +19,7 @@ final class CockpitAudio: ObservableObject {
     private let player = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
     private let speech = AVSpeechSynthesizer()
+    private let radioSpeech = AVSpeechSynthesizer()
     private var engineReady = false
 
     private var lastCallout: [String: Date] = [:]
@@ -73,6 +74,54 @@ final class CockpitAudio: ObservableObject {
     func playChime() {
         guard ensureRunning() else { return }
         playChord(frequencies: [880.0, 1318.5], duration: 0.18, gain: 0.22)
+    }
+
+    /// Crisp VHF radio mic-key click / squelch tail for realistic ATC audio.
+    func playRadioSquelch(keyDown: Bool = false) {
+        guard ensureRunning() else { return }
+        let sr = format.sampleRate
+        let dur = keyDown ? 0.055 : 0.095
+        let frames = Int(dur * sr)
+        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
+        buf.frameLength = AVAudioFrameCount(frames)
+        guard let ch = buf.floatChannelData?[0] else { return }
+        var state: UInt32 = keyDown ? 0x13579BDF : 0x2468ACE1
+        var lp: Double = 0
+        for i in 0..<frames {
+            state = state &* 1664525 &+ 1013904223
+            let white = (Double(state & 0xFFFF) / 32768.0) - 1.0
+            // Simple 1-pole low-pass to approximate VHF radio band noise
+            lp += (white - lp) * 0.22
+            let env = keyDown ? (1.0 - Double(i) / Double(frames)) : sin(Double(i) / Double(frames) * .pi)
+            let click = i < 120 ? sin(Double(i) * 0.45) * 0.35 : 0
+            ch[i] = Float((lp * 0.16 + click) * env)
+        }
+        player.stop()
+        player.scheduleBuffer(buf, at: nil, options: [])
+        player.play()
+    }
+
+    /// Speaks an ATC controller transmission or ATIS broadcast on the dedicated radio voice channel.
+    func speakRadio(_ text: String, pitch: Float = 1.0, rate: Float = 0.53, interrupt: Bool = true) {
+        guard enabled, voiceEnabled else { return }
+        if interrupt && radioSpeech.isSpeaking {
+            radioSpeech.stopSpeaking(at: .immediate)
+        }
+        playRadioSquelch(keyDown: false)
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        utterance.rate = rate
+        utterance.pitchMultiplier = pitch
+        utterance.volume = 0.90
+        radioSpeech.speak(utterance)
+    }
+
+    var isRadioSpeaking: Bool { radioSpeech.isSpeaking }
+
+    func stopRadioSpeech() {
+        if radioSpeech.isSpeaking {
+            radioSpeech.stopSpeaking(at: .immediate)
+        }
     }
 
     // MARK: - Garmin Voice Callouts

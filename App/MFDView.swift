@@ -9,6 +9,8 @@ struct MFDView: View {
     let isLive: Bool
     let showFlightPlan: () -> Void
     var showGTNKey: Bool = true
+    var topTrailingReserve: CGFloat = 160
+    var forceCompact: Bool = false
     var traffic: [Int: Target] = [:]
     var set: ((DataRef, Double) -> Void)? = nil
 
@@ -64,23 +66,32 @@ struct MFDView: View {
     private let magenta = Color(red: 1, green: 0.2, blue: 1)
 
     var body: some View {
-        VStack(spacing: 0) {
-            data
-            HStack(spacing: 0) {
-                engine
-                ZStack {
-                    content.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if !isLive {
-                        Text("NO DATA FROM X-PLANE").font(.headline).padding(6).background(.red)
-                            .allowsHitTesting(false)
-                    } else if navigator.isLoading {
-                        Text("Loading map data…").font(.headline).padding(6).background(.black)
-                    } else if navigator.database.isEmpty {
-                        Text("NO MAP DATA IN THIS BUILD").font(.headline).padding(6).background(.red)
+        GeometryReader { geo in
+            let compact = forceCompact || geo.size.width < 640
+            let eisWidth: CGFloat = geo.size.width < 960 ? 118 : 140
+            VStack(spacing: 0) {
+                data(compact: compact)
+                if compact {
+                    compactEngineBar
+                }
+                HStack(spacing: 0) {
+                    if !compact {
+                        engine(width: eisWidth)
+                    }
+                    ZStack {
+                        content(compact: compact).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if !isLive {
+                            Text("NO DATA FROM X-PLANE").font(.headline).padding(6).background(.red)
+                                .allowsHitTesting(false)
+                        } else if navigator.isLoading {
+                            Text("Loading map data…").font(.headline).padding(6).background(.black)
+                        } else if navigator.database.isEmpty {
+                            Text("NO MAP DATA IN THIS BUILD").font(.headline).padding(6).background(.red)
+                        }
                     }
                 }
+                pageBar(compact: compact)
             }
-            pageBar
         }
         .foregroundStyle(.white)
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
@@ -91,9 +102,9 @@ struct MFDView: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(compact: Bool) -> some View {
         switch page {
-        case .home: home
+        case .home: home(compact: compact)
         case .map:
             MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive,
                    data: mapData, traffic: traffic, book: book, set: set) { open($0) }
@@ -194,16 +205,18 @@ struct MFDView: View {
         binding.wrappedValue = all[(idx + 1) % all.count]
     }
 
-    private var data: some View {
-        HStack {
+    private func data(compact: Bool) -> some View {
+        HStack(spacing: compact ? 4 : 8) {
             barSlot($bar0)
             barSlot($bar1)
             barSlot($bar2)
             barSlot($bar3)
-            barSlot($bar4)
-            barSlot($bar5)
+            if !compact {
+                barSlot($bar4)
+                barSlot($bar5)
+            }
             if !navigator.advisories.isEmpty {
-                Button { page = .system } label: {
+                Button { page = .system; CockpitHaptics.softkeyTap() } label: {
                     Text("MSG").font(.caption.bold()).foregroundStyle(.black)
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(navigator.unread ? Color.yellow : Color.gray, in: RoundedRectangle(cornerRadius: 4))
@@ -211,9 +224,53 @@ struct MFDView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.vertical, 6)
-        .padding(.trailing, 160)
+        .padding(.horizontal, compact ? 6 : 8)
+        .padding(.vertical, compact ? 4 : 6)
+        .padding(.trailing, compact ? min(topTrailingReserve, 108) : topTrailingReserve)
         .background(Color(white: 0.11))
+    }
+
+    /// Sleek 1-row EIS summary bar used in Portrait / Split MFD mode (443 pt wide)
+    /// so 100% of the pane width stays open for Map, FliteCharts, Traffic, and Terrain.
+    private var compactEngineBar: some View {
+        func val(_ ref: DataRef) -> Double? { isLive ? values[ref] : nil }
+        let rpm = val(.rpm).map { "\(Int($0.rounded()))" } ?? "---"
+        let man = val(.manifold).map { String(format: "%.1f", $0) } ?? "--.-"
+        let gph = isLive ? EngineComputer.gph(values).map { String(format: "%.1f", $0) } ?? "--.-" : "--.-"
+        let chtVal = isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil
+        let cht = chtVal.map { "\(Int($0.rounded()))°" } ?? "---"
+        let fuelGal = val(.fuelLeft).flatMap { l in val(.fuelRight).map { (l + $0) / 2.72 } }
+        let fuel = fuelGal.map { String(format: "%.0fg", $0) } ?? "--"
+        let volts = val(.volts).map { String(format: "%.1fV", $0) } ?? "--"
+
+        return Button {
+            page = page == .engine ? .map : .engine
+            CockpitHaptics.softkeyTap()
+        } label: {
+            HStack(spacing: 6) {
+                compactEisCell("RPM", rpm, warn: (val(.rpm) ?? 0) > 2710)
+                compactEisCell("MAN", man)
+                compactEisCell("GPH", gph)
+                compactEisCell("CHT", cht, warn: (chtVal ?? 0) > 420)
+                compactEisCell("FUEL", fuel)
+                compactEisCell("BUS", volts, warn: (val(.volts) ?? 28) < 24 || (val(.volts) ?? 28) > 30)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color(white: 0.08))
+            .overlay(alignment: .bottom) { Rectangle().fill(Color(white: 0.2)).frame(height: 1) }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func compactEisCell(_ label: String, _ value: String, warn: Bool = false) -> some View {
+        VStack(spacing: 0) {
+            Text(label).font(.system(size: 9, weight: .semibold)).foregroundStyle(.gray)
+            Text(value).font(.system(size: 12, weight: .bold).monospacedDigit())
+                .foregroundStyle(warn ? .yellow : .green)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func barSlot(_ binding: Binding<DataBarField>) -> some View {
@@ -238,47 +295,92 @@ struct MFDView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var pageBar: some View {
-        HStack(spacing: 4) {
-            ForEach([Page.home, .map, .traffic, .engine, .weather, .charts,
-                     .flightPlan, .waypoints, .nearest, .checklists], id: \.self) { item in
-                Button { page = item } label: {
-                    Text(item.rawValue).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.5)
-                        .foregroundStyle(page == item ? .cyan : .white)
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 6))
+    private func pageBar(compact: Bool) -> some View {
+        let pages: [Page] = [.home, .map, .charts, .terrain, .traffic, .engine,
+                             .weather, .flightPlan, .waypoints, .nearest, .checklists]
+        return Group {
+            if compact {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pages, id: \.self) { item in
+                            Button {
+                                page = item
+                                CockpitHaptics.softkeyTap()
+                            } label: {
+                                Text(item.rawValue)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(page == item ? .cyan : .white)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(page == item ? Color.cyan.opacity(0.18) : Color(white: 0.2),
+                                                in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7)
+                                        .stroke(page == item ? Color.cyan : Color.clear, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if showGTNKey {
+                            key("GTN", action: showFlightPlan).frame(width: 64)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.plain)
-            }
-            if showGTNKey {
-                key("GTN", action: showFlightPlan).frame(width: 70)
+                .background(Color(white: 0.11))
+            } else {
+                HStack(spacing: 4) {
+                    ForEach([Page.home, .map, .traffic, .engine, .weather, .charts,
+                             .flightPlan, .waypoints, .nearest, .checklists], id: \.self) { item in
+                        Button {
+                            page = item
+                            CockpitHaptics.softkeyTap()
+                        } label: {
+                            Text(item.rawValue).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.5)
+                                .foregroundStyle(page == item ? .cyan : .white)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if showGTNKey {
+                        key("GTN", action: showFlightPlan).frame(width: 70)
+                    }
+                }
+                .padding(8)
+                .background(Color(white: 0.11))
             }
         }
-        .padding(8)
-        .background(Color(white: 0.11))
     }
 
-    private var home: some View {
+    private func home(compact: Bool) -> some View {
         let apps: [(Page, String)] = [
             (.map, "globe.americas.fill"), (.traffic, "airplane.circle"), (.terrain, "mountain.2.fill"),
             (.weather, "cloud.bolt.rain.fill"), (.charts, "doc.text"), (.engine, "gauge"),
             (.flightPlan, "point.topleft.down.to.point.bottomright.curvepath"),
             (.waypoints, "info.circle"), (.nearest, "location.circle"), (.checklists, "checklist"),
             (.system, "gearshape.2.fill")]
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-            ForEach(apps, id: \.0) { app, symbol in
-                Button { page = app } label: {
-                    VStack(spacing: 8) {
-                        Image(systemName: symbol).font(.largeTitle).foregroundStyle(.cyan)
-                        Text(app.rawValue).font(.headline)
+        let cols = compact ? 3 : 4
+        return ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: compact ? 8 : 12), count: cols),
+                      spacing: compact ? 8 : 12) {
+                ForEach(apps, id: \.0) { app, symbol in
+                    Button {
+                        page = app
+                        CockpitHaptics.softkeyTap()
+                    } label: {
+                        VStack(spacing: compact ? 4 : 8) {
+                            Image(systemName: symbol).font(compact ? .title2 : .largeTitle).foregroundStyle(.cyan)
+                            Text(app.rawValue).font(compact ? .caption.bold() : .headline).lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: compact ? 78 : 112)
+                        .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 10))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 112)
-                    .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 10))
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .padding(compact ? 10 : 16)
         }
-        .padding(16)
     }
 
     private func key(_ title: String, lit: Bool = false, enabled: Bool = true,
@@ -298,7 +400,7 @@ struct MFDView: View {
 
     // MARK: - SR22 G1 Engine Strip (Fixed °F Oil Temp & 40.5 gal/side Fuel)
 
-    private var engine: some View {
+    private func engine(width: CGFloat) -> some View {
         func value(_ ref: DataRef) -> Double? { isLive ? values[ref] : nil }
         let percent = value(.power).flatMap { power in
             value(.maxPower).flatMap { $0 > 0 ? power / $0 * 100 : nil }
@@ -322,7 +424,7 @@ struct MFDView: View {
             GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
         }
         .padding(8)
-        .frame(width: 140)
+        .frame(width: width)
         .frame(maxHeight: .infinity)
         .background(Color(white: 0.08))
     }

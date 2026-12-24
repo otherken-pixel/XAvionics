@@ -10,6 +10,10 @@
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>XAVIONICS uses the microphone only when you opt into Voice Readback Check in Offline Training Mode to grade your ATC radio calls.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>XAVIONICS uses on-device Speech Recognition when you opt into Voice Readback Check to verify your ATC radio readbacks offline.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>

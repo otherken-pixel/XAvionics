@@ -102,6 +102,8 @@ final class XPlaneLink: ObservableObject {
     var onPitchWheel: (() -> Void)?
     /// Optional callback supplying lateral steering bank/heading & glidepath target for Bench Auto-Fly.
     var benchNavGuidance: (() -> (desiredHeadingMag: Double?, glidepathFpm: Double?))?
+    /// Optional callback fired when Offline / Bench Mode starts or stops so FlightSimulator can take over.
+    var onBenchStateChange: ((Bool) -> Void)?
 
     private var socketFD: Int32 = -1
     private var reader: DispatchSourceRead?
@@ -219,12 +221,16 @@ final class XPlaneLink: ObservableObject {
         }
     }
 
-    /// Cirrus SR22 G1 bench state (IO-550-N 6-cyl, 81 gal usable, 28V, parked at KUZA).
+    /// Cirrus SR22 G1 offline trainer state (hands off to FlightSimulator when attached).
     private func startBench() {
         isBench = true
         isLive = true
         pftUntil = Date().addingTimeInterval(3.0)
         espEnabled = true
+        if let onBenchStateChange {
+            onBenchStateChange(true)
+            return
+        }
         values = [
             .latitude: 34.9878, .longitude: -81.0572, .elevation: 203.0, .altitude: 666, .altitudeHoldFt: 3000,
             .radioAltitude: 0, .turnRate: 0,
@@ -252,6 +258,41 @@ final class XPlaneLink: ObservableObject {
         if UserDefaults.standard.bool(forKey: "benchFly") {
             setBenchFlying(true)
         }
+    }
+
+    // MARK: - Offline Simulator Bridge (used by FlightSimulator & Navigator loopback)
+
+    func seedOfflineValues(_ initial: [DataRef: Double]) {
+        guard isBench else { return }
+        values = initial
+        syncPanelTelemetry(force: true)
+    }
+
+    func setOfflineValue(_ ref: DataRef, _ value: Double) {
+        guard isBench else { return }
+        values[ref] = value
+    }
+
+    func setOfflineTraffic(_ targets: [Int: Target]) {
+        guard isBench else { return }
+        if traffic != targets { traffic = targets }
+    }
+
+    func evaluateOfflineProtections() {
+        guard isBench else { return }
+        let now = Date()
+        if let until = identUntil, now > until { identUntil = nil }
+        evaluateGFC500Protections(now: now)
+    }
+
+    func syncOfflineThrottled() {
+        guard isBench else { return }
+        syncPanelTelemetry(force: false)
+    }
+
+    func syncOfflineNow() {
+        guard isBench else { return }
+        syncPanelTelemetry(force: true)
     }
 
     /// Toggles interactive 20 Hz kinematic flight in Bench Mode (for offline IFR / SVT / VNAV practice).
@@ -428,6 +469,7 @@ final class XPlaneLink: ObservableObject {
         benchTimer = nil
         isBenchFlying = false
         if isBench {
+            onBenchStateChange?(false)
             isBench = false
             isLive = false
             values = [:]
@@ -788,17 +830,35 @@ final class XPlaneLink: ObservableObject {
             values[.director] = max(values[.director] ?? 0, 1)
         case .nav:
             let was = (values[.navMode] ?? 0) >= 1
-            clearLateral()
-            if was { values[.rollMode] = 2 } else { values[.navMode] = 2 }
+            if was {
+                clearLateral()
+                values[.rollMode] = 2
+            } else {
+                let hasLat = (values[.hasLateral] ?? 0) >= 1
+                let offCourse = abs(values[.lateralDots] ?? 0) > 1.3
+                if hasLat && offCourse && (values[.headingMode] ?? 0) >= 2 {
+                    // Keep HDG active while NAV is armed (white NAV on FMA) until intercept!
+                    values[.navMode] = 1
+                } else {
+                    clearLateral()
+                    values[.navMode] = 2
+                }
+            }
             values[.director] = max(values[.director] ?? 0, 1)
         case .approach:
             let was = (values[.approachMode] ?? 0) >= 1
-            clearLateral()
             if was {
+                clearLateral()
                 values[.rollMode] = 2
                 values[.glideslopeMode] = 0
             } else {
-                values[.approachMode] = 1
+                let offCourse = abs(values[.lateralDots] ?? 0) > 1.3
+                if offCourse && (values[.headingMode] ?? 0) >= 2 {
+                    values[.approachMode] = 1
+                } else {
+                    clearLateral()
+                    values[.approachMode] = 1
+                }
                 values[.glideslopeMode] = 1
             }
             values[.director] = max(values[.director] ?? 0, 1)

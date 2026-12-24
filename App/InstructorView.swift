@@ -9,6 +9,8 @@ struct InstructorView: View {
     @EnvironmentObject private var midi: MIDIKnobController
     @EnvironmentObject private var rsg: RealSimGearGFC500
     @EnvironmentObject private var panelSync: PanelSync
+    @EnvironmentObject private var simulator: FlightSimulator
+    @EnvironmentObject private var atc: ATCEngine
     @ObservedObject private var audio = CockpitAudio.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -69,12 +71,20 @@ struct InstructorView: View {
     private var drillsTab: some View {
         Form {
             Section("Quick Actions") {
-                Button("Clear All X-Plane Failures", role: .cancel) {
+                Button("Clear All Failures", role: .cancel) {
                     surpriseTask?.cancel()
                     surpriseStatus = ""
+                    simulator.setEngineFailure(false)
                     for f in failures { link.set(f.ref, to: 0) }
                 }
                 .foregroundStyle(.green)
+
+                if link.isBench {
+                    Button(simulator.engineFailureActive ? "Restore Engine Power (Offline Sim)" : "Trigger Engine Failure (Smart Glide Drill)") {
+                        simulator.setEngineFailure(!simulator.engineFailureActive)
+                    }
+                    .foregroundStyle(simulator.engineFailureActive ? .green : .red)
+                }
 
                 Button(surpriseTask == nil ? "Arm Surprise Timed Failure (2–5 min)" : "Cancel Armed Surprise Drill") {
                     if let t = surpriseTask {
@@ -147,11 +157,22 @@ struct InstructorView: View {
                     .background(Color.red.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
                 }
 
-                if tracker.reports.isEmpty {
+                if !atc.debriefReports.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Offline Mission & Radio Comms Scorecards")
+                            .font(.headline)
+                            .padding(.top, 4)
+                        ForEach(atc.debriefReports) { m in
+                            missionReportCard(m)
+                        }
+                    }
+                }
+
+                if tracker.reports.isEmpty && atc.debriefReports.isEmpty {
                     ContentUnavailableView(
-                        "No Approaches Recorded Yet",
+                        "No Approaches or Missions Recorded Yet",
                         systemImage: "airplane.arrival",
-                        description: Text("Fly any ILS, LOC, RNAV/LPV, or Visual approach from FAF to minimums — XAVIONICS automatically records and grades your lateral & vertical tracking.")
+                        description: Text("Fly any ILS, LOC, RNAV/LPV, or Visual approach from FAF to minimums — or complete an Offline Trainer mission — to see your combined Radio & FAA ACS Debrief.")
                     )
                     .padding(.top, 40)
                 } else {
@@ -232,6 +253,36 @@ struct InstructorView: View {
             }
 
             ForEach(report.notes, id: \.self) { note in
+                Text("• \(note)").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func missionReportCard(_ m: MissionDebriefReport) -> some View {
+        let pass = m.grade.contains("SHARP")
+        let good = m.grade.contains("GOOD")
+        let badgeColor: Color = pass ? .green : good ? .orange : .red
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(m.route) · \(m.scenarioTitle)").font(.headline)
+                    Text(m.completedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(m.grade).font(.caption.bold())
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(badgeColor.opacity(0.22), in: Capsule())
+                    .foregroundStyle(badgeColor)
+            }
+            HStack(spacing: 16) {
+                metric("Steps", "\(m.stepsCompleted)/\(m.totalSteps)")
+                metric("Readback", "\(m.readbackScorePct)%")
+                metric("Freq Errors", "\(m.wrongFreqAttempts)")
+            }
+            ForEach(m.highlights, id: \.self) { note in
                 Text("• \(note)").font(.caption).foregroundStyle(.secondary)
             }
         }

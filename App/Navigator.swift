@@ -236,6 +236,19 @@ final class Navigator: ObservableObject {
         save()
     }
 
+    /// Replaces the active flight plan (used by Offline Training Scenarios).
+    func loadScenarioPlan(_ waypoints: [Waypoint], destination: String?) {
+        stop()
+        plan = waypoints
+        if let destination, !destination.isEmpty {
+            UserDefaults.standard.set(destination, forKey: "destination")
+        }
+        save()
+        if plan.count > 1 {
+            activateLeg(1)
+        }
+    }
+
     func directTo(_ waypoint: Waypoint, course: Double? = nil) {
         noteRecent(waypoint)
         guard let position else { return }
@@ -923,9 +936,18 @@ final class Navigator: ObservableObject {
     /// CDI half left, glideslope half up, TO flag, course as selected.
     private func driveSelfTest() {
         guard let link else { return }
+        let course = link.values[.course] ?? 0
+        if link.isBench {
+            link.setOfflineValue(.hasLateral, 1)
+            link.setOfflineValue(.lateralDots, -1.25)
+            link.setOfflineValue(.fromTo, 1)
+            link.setOfflineValue(.hasVertical, 1)
+            link.setOfflineValue(.verticalDots, -1.25)
+            link.syncOfflineNow()
+            return
+        }
         link.write("sim/operation/override/override_gps", 1)
         overriding = true
-        let course = link.values[.course] ?? 0
         for (name, value) in [("gps_course_degtm", course), ("gps_hdef_dot", -1.25), ("gps_fromto", 1),
                               ("gps_has_glideslope", 1), ("gps_vdef_dot", -1.25)] {
             link.write("sim/cockpit/radios/" + name, value)
@@ -934,7 +956,7 @@ final class Navigator: ObservableObject {
 
     private func drive(_ g: Guidance, speed: Double) {
         guard !isCompanionSlave, let link else { return }
-        if !overriding {
+        if !overriding && !link.isBench {
             link.write("sim/operation/override/override_gps", 1)
             overriding = true
         }
@@ -952,6 +974,23 @@ final class Navigator: ObservableObject {
         let toward = cos((g.bearing - (link.values[.magHeading] ?? g.bearing)).radians)
         let closing = max(speed * toward, 0)
         let heading = link.values[.magHeading] ?? 0
+        let minutes = closing > 30 ? g.distance / closing * 60 : 0
+
+        if link.isBench {
+            link.setOfflineValue(.gpsBearing, g.bearing)
+            if Int(link.values[.source] ?? 2) == 2 {
+                link.setOfflineValue(.hasLateral, 1)
+                link.setOfflineValue(.lateralDots, dots)
+                link.setOfflineValue(.fromTo, g.isFrom ? 2 : 1)
+                link.setOfflineValue(.hasVertical, g.glide == nil ? 0 : 1)
+                link.setOfflineValue(.verticalDots, g.glide ?? 0)
+                link.setOfflineValue(.hasDistance, 1)
+                link.setOfflineValue(.distance, g.distance)
+                link.setOfflineValue(.minutes, minutes)
+            }
+            return
+        }
+
         let radios: [(String, Double)] = [
             ("gps_course_degtm", g.course),
             ("gps_course_degtm2", g.course),
@@ -967,7 +1006,7 @@ final class Navigator: ObservableObject {
             ("gps_has_dme", 1),
             ("gps_dme_dist_m", g.distance),  // nautical miles, despite the name
             ("gps_dme_speed_kts", closing),
-            ("gps_dme_time_secs", closing > 30 ? g.distance / closing * 60 : 0),  // minutes
+            ("gps_dme_time_secs", minutes),  // minutes
             ("gps_dir_degt", normalized(g.bearing - heading)),
         ]
         for (name, value) in radios {

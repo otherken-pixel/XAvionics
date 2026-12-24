@@ -101,6 +101,8 @@ struct CockpitCommands: Commands {
 
     let link: XPlaneLink
     let navigator: Navigator
+    var simulator: FlightSimulator? = nil
+    var atc: ATCEngine? = nil
 
     var shortcuts: [Shortcut] {
         [
@@ -178,6 +180,11 @@ struct CockpitCommands: Commands {
             Shortcut(menu: "Autopilot", title: "VNAV", key: "b", keyLabel: "b", shift: false) { navigator.toggleVNAV() },
             Shortcut(menu: "Autopilot", title: "TO/GA (Go-Around)", key: "o", keyLabel: "o", shift: false) { link.press(.goAround) },
             Shortcut(menu: "Autopilot", title: "Ident", key: "d", keyLabel: "d", shift: false) { link.press(.ident) },
+            // Offline Trainer
+            Shortcut(menu: "Trainer", title: "Push-to-Talk (PTT)", key: .space, keyLabel: "space", shift: false) { atc?.handlePTTPress() },
+            Shortcut(menu: "Trainer", title: "Pause / Resume Offline Sim", key: "p", keyLabel: "p", shift: true) { simulator?.togglePause() },
+            Shortcut(menu: "Trainer", title: "Cycle Sim Rate (1×–8×)", key: "r", keyLabel: "r", shift: false) { simulator?.cycleSimRate() },
+            Shortcut(menu: "Trainer", title: "ATC Say Again", key: "r", keyLabel: "r", shift: true) { atc?.sayAgain() },
         ]
     }
 
@@ -190,6 +197,12 @@ struct CockpitCommands: Commands {
         }
         CommandMenu("Autopilot") {
             ForEach(shortcuts.filter { $0.menu == "Autopilot" }) { s in
+                Button(s.title, action: s.action)
+                    .keyboardShortcut(s.key, modifiers: s.shift ? [.option, .shift] : .option)
+            }
+        }
+        CommandMenu("Trainer") {
+            ForEach(shortcuts.filter { $0.menu == "Trainer" }) { s in
                 Button(s.title, action: s.action)
                     .keyboardShortcut(s.key, modifiers: s.shift ? [.option, .shift] : .option)
             }
