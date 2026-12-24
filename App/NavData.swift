@@ -102,6 +102,8 @@ struct NavDatabase: Sendable {
     private let squares: [Int: [Waypoint]]
     /// Fixes are far denser, so they are kept apart from what the map draws.
     private let fixSquares: [Int: [Waypoint]]
+    /// Localizers indexed by frequency (tens of kHz, e.g. 11090) for O(1) offline ILS simulation.
+    private let localizersByFreq: [Int: [Waypoint]]
     /// "KUZA,R02" to "LPV" or "LP".
     private var sbas: [String: String] = [:]
     /// The AIRAC cycle of the data, such as "2406".
@@ -119,7 +121,7 @@ struct NavDatabase: Sendable {
 
     var isEmpty: Bool { byIdent.isEmpty }
 
-    static let none = NavDatabase(byIdent: [:], squares: [:], fixSquares: [:])
+    static let none = NavDatabase(byIdent: [:], squares: [:], fixSquares: [:], localizersByFreq: [:])
 
     static func load() -> NavDatabase {
         guard let url = Bundle.main.url(forResource: "navpoints", withExtension: "txt"),
@@ -127,6 +129,7 @@ struct NavDatabase: Sendable {
         var index: [String: [Waypoint]] = [:]
         var squares: [Int: [Waypoint]] = [:]
         var fixSquares: [Int: [Waypoint]] = [:]
+        var locByFreq: [Int: [Waypoint]] = [:]
         for line in text.split(separator: "\n") {
             let f = line.split(separator: ",", omittingEmptySubsequences: false)
             guard f.count >= 5, let lat = Double(f[2]), let lon = Double(f[3]) else { continue }
@@ -138,9 +141,11 @@ struct NavDatabase: Sendable {
                 squares[square(Int(floor(lat)), Int(floor(lon))), default: []].append(waypoint)
             } else if waypoint.type == "F" {
                 fixSquares[square(Int(floor(lat)), Int(floor(lon))), default: []].append(waypoint)
+            } else if waypoint.type == "L", let freq = waypoint.runway {
+                locByFreq[freq, default: []].append(waypoint)
             }
         }
-        var database = NavDatabase(byIdent: index, squares: squares, fixSquares: fixSquares)
+        var database = NavDatabase(byIdent: index, squares: squares, fixSquares: fixSquares, localizersByFreq: locByFreq)
         for line in lines("sbas") {
             let f = line.split(separator: ",")
             if f.count == 3 { database.sbas["\(f[0]),\(f[1])"] = String(f[2]) }
@@ -177,6 +182,13 @@ struct NavDatabase: Sendable {
     func localizerFrequency(_ ident: String, near: GeoPoint) -> Int? {
         (byIdent[ident] ?? []).filter { $0.type == "L" }
             .min { near.distance(to: $0.point) < near.distance(to: $1.point) }?.runway
+    }
+
+    /// Nearest localizer matching a tuned NAV frequency (in tens of kHz, e.g. 11090) within `radius` NM.
+    func nearestLocalizer(frequency: Int, near: GeoPoint, radius: Double = 28.0) -> Waypoint? {
+        (localizersByFreq[frequency] ?? [])
+            .filter { near.distance(to: $0.point) <= radius }
+            .min { near.distance(to: $0.point) < near.distance(to: $1.point) }
     }
 
     /// Nearest VOR or Localizer matching a tuned NAV frequency (in tens of kHz, e.g. 11500 = 115.00 MHz).
