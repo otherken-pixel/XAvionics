@@ -11,11 +11,9 @@ struct Chart: Identifiable, Equatable {
 
 /// US terminal charts from the FAA's free d-TPP, kept on the iPad once downloaded.
 enum ChartLibrary {
-    /// The 28-day cycle in effect, and the one before it.
     static func cycles(at now: Date = Date()) -> [String] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
-        // Cycle 2601 took effect at 0901Z on 22 January 2026.
         let epoch = calendar.date(from: DateComponents(year: 2026, month: 1, day: 22, hour: 9, minute: 1))!
         let period: TimeInterval = 28 * 86400
         let current = (now.timeIntervalSince(epoch) / period).rounded(.down)
@@ -34,7 +32,6 @@ enum ChartLibrary {
         return url
     }
 
-    /// The file from the iPad if it is there, otherwise from the FAA.
     private static func fetch(_ path: String) async throws -> URL {
         let local = folder.appendingPathComponent(path.replacingOccurrences(of: "/", with: "-"))
         if FileManager.default.fileExists(atPath: local.path) { return local }
@@ -106,7 +103,6 @@ private final class MetafileReader: NSObject, XMLParserDelegate {
             func value(_ key: String) -> String {
                 (fields[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            // "D" marks a chart deleted in this cycle.
             if value("useraction") != "D", !value("pdf_name").isEmpty {
                 charts.append(Chart(code: value("chart_code"), name: value("chart_name"), file: value("pdf_name")))
             }
@@ -114,17 +110,44 @@ private final class MetafileReader: NSObject, XMLParserDelegate {
     }
 }
 
-/// Airport, chart list and the chart itself.
+/// Garmin FliteCharts-style chart browser with category tabs (APD/DP/STAR/IAP/MIN),
+/// auto-matching of loaded approach or Airport Diagram on ground, and Night Mode.
 struct ChartsView: View {
     let airports: [String]
+    var preferredProcedure: String? = nil
+    var groundSpeed: Double = 0
+
+    private static let categories = ["ALL", "APD", "DP", "STAR", "IAP", "MIN"]
 
     @State private var airport = ""
     @State private var typed = ""
+    @State private var category = "ALL"
     @State private var charts: [Chart] = []
     @State private var cycle = ""
     @State private var chosen: Chart?
     @State private var document: PDFDocument?
     @State private var status = ""
+    @AppStorage("chartsNightMode") private var nightMode = false
+
+    private var filtered: [Chart] {
+        category == "ALL" ? charts : charts.filter { $0.code == category }
+    }
+
+    private var suggestedChart: Chart? {
+        if groundSpeed < 35, let apd = charts.first(where: { $0.code == "APD" }) {
+            return apd
+        }
+        if let proc = preferredProcedure?.uppercased() {
+            let tokens = proc.split(separator: " ").map(String.init)
+            if let hit = charts.first(where: { c in
+                let upper = c.name.uppercased()
+                return tokens.allSatisfy { upper.contains($0) }
+            }) {
+                return hit
+            }
+        }
+        return nil
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -136,6 +159,7 @@ struct ChartsView: View {
                     }
                     Text("\(airport)  \(chosen?.name ?? "")").lineLimit(1).minimumScaleFactor(0.6)
                     Spacer()
+                    Button(nightMode ? "Day" : "Night") { nightMode.toggle() }
                 } else {
                     ForEach(airports, id: \.self) { ident in
                         Button(ident) { airport = ident }
@@ -152,18 +176,41 @@ struct ChartsView: View {
             .font(.headline)
             .buttonStyle(.bordered)
 
+            if chosen == nil && !charts.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(Self.categories, id: \.self) { cat in
+                        Button(cat) { category = cat }
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(category == cat ? Color.cyan : Color(white: 0.2), in: RoundedRectangle(cornerRadius: 6))
+                            .foregroundStyle(category == cat ? .black : .white)
+                    }
+                    Spacer()
+                    if let suggested = suggestedChart {
+                        Button("Auto: \(suggested.name)") { open(suggested) }
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.green.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+                            .foregroundStyle(.green)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
             if !status.isEmpty {
                 Text(status).foregroundStyle(.yellow).multilineTextAlignment(.center)
             }
             if let document {
                 ChartPage(document: document)
+                    .colorInvert(enabled: nightMode)
             } else {
                 ScrollView {
                     VStack(spacing: 5) {
-                        ForEach(charts) { chart in
+                        ForEach(filtered) { chart in
                             Button { open(chart) } label: {
                                 HStack {
-                                    Text(chart.code).font(.caption.bold()).frame(width: 44)
+                                    Text(chart.code).font(.caption.bold()).foregroundStyle(.cyan).frame(width: 48)
                                     Text(chart.name)
                                     Spacer()
                                 }
@@ -213,6 +260,13 @@ struct ChartsView: View {
                 status = "Could not download the chart"
             }
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func colorInvert(enabled: Bool) -> some View {
+        if enabled { self.colorInvert() } else { self }
     }
 }
 

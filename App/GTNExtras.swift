@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// The Default Nav, map, VNAV, utilities and system pages.
+/// The Default Nav, map, VNAV, utilities, checklists, user waypoint creator, and system pages.
 extension GTNView {
     var mapPage: some View {
-        MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive, data: map) {
+        MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive,
+               data: map, traffic: traffic) {
             show(.info($0))
         }
     }
@@ -31,8 +32,8 @@ extension GTNView {
                     }
                 }
                 HStack(spacing: 2) {
-                    key("CDI " + (values[.source] == 2 ? "GPS" : "VLOC")) {
-                        set(.source, values[.source] == 2 ? 0 : 2)
+                    key("CDI " + (Int(values[.source] ?? 2) == 2 ? "GPS" : "VLOC")) {
+                        navigator.toggleCDI(unit: unit)
                     }
                     key(navigator.suspended ? "UNSUSP" : "OBS", lit: navigator.obsCourse != nil) {
                         if navigator.suspended { navigator.unsuspend() } else { navigator.toggleOBS() }
@@ -67,7 +68,7 @@ extension GTNView {
             Spacer()
             Text(value).monospacedDigit()
         }
-        .font(.system(size: 19))
+        .font(.system(size: 18))
         .padding(.horizontal, 12)
     }
 
@@ -75,21 +76,24 @@ extension GTNView {
 
     var vnavPage: some View {
         let vertical = navigator.vertical
-        return VStack(spacing: 8) {
+        return VStack(spacing: 7) {
             line("Target", vertical.map { "\(Int($0.altitude)) ft at \($0.ident)" } ?? "No altitude ahead")
             line("Distance", vertical.map { String(format: "%.1f nm", $0.distance) } ?? "___")
-            line("Time to top of descent", vertical?.toTop.map { clock($0) } ?? "___")
+            line("Time to TOD", vertical?.toTop.map { clock($0) } ?? "___")
             line("Vertical deviation", vertical?.deviation.map { String(format: "%+.0f ft", $0) } ?? "___")
-            line("Vertical speed required", vertical.map { String(format: "%.0f fpm", $0.required) } ?? "___")
-            line("On the set angle", vertical.map { String(format: "%.0f fpm", $0.target) } ?? "___")
+            line("VS required", vertical.map { String(format: "%.0f fpm", $0.required) } ?? "___")
+            line("Target VS", vertical.map { String(format: "%.0f fpm", $0.target) } ?? "___")
             HStack(spacing: 6) {
-                key("Angle −") { navigator.vnavAngle = max(navigator.vnavAngle - 0.5, 1.5) }
-                Text(String(format: "-%.1f°", navigator.vnavAngle)).font(.system(size: 22).monospacedDigit())
-                    .foregroundStyle(.cyan).frame(width: 80)
-                key("Angle +") { navigator.vnavAngle = min(navigator.vnavAngle + 0.5, 6) }
+                key("Angle −") { navigator.vnavAngle = max(navigator.vnavAngle - 0.1, 1.5) }
+                Text(String(format: "-%.1f°", navigator.vnavAngle)).font(.system(size: 20).monospacedDigit())
+                    .foregroundStyle(.cyan).frame(width: 76)
+                key("Angle +") { navigator.vnavAngle = min(navigator.vnavAngle + 0.1, 6.0) }
             }
             HStack(spacing: 6) {
                 key("VNAV Enable", lit: navigator.vnavOn) { navigator.vnavOn.toggle() }
+                key("VNAV Direct", enabled: vertical != nil) {
+                    if let v = vertical { navigator.vnavDirect(to: v.waypointIndex) }
+                }
                 key("VCALC") { show(.vcalc) }
             }
         }
@@ -113,6 +117,10 @@ extension GTNView {
             HStack(spacing: 8) {
                 key("Winds Aloft") { show(.winds) }
                 key("User Waypoints") { show(.userPoints) }
+            }
+            HStack(spacing: 8) {
+                key("Checklists") { show(.checklists) }
+                key("Temp COMP", lit: navigator.tempCompEnabled) { show(.tempComp) }
             }
         }
     }
@@ -156,7 +164,10 @@ extension GTNView {
 
     var userPointsPage: some View {
         VStack(spacing: 6) {
-            key("Mark Present Position", enabled: navigator.position != nil) { navigator.markPosition() }
+            HStack(spacing: 8) {
+                key("Mark Present Pos", enabled: navigator.position != nil) { navigator.markPosition() }
+                key("Create Radial/Dist") { show(.createUserPoint) }
+            }
             ForEach(navigator.userWaypoints, id: \.ident) { waypoint in
                 HStack(spacing: 6) {
                     Text(waypoint.ident).font(.system(size: 20, weight: .bold)).foregroundStyle(.cyan)
@@ -179,16 +190,205 @@ extension GTNView {
         let dates = airacDates(cycle)
         let expired = dates.map { Date() >= $0.expires } ?? true
         let style = Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt)
-        return VStack(spacing: 10) {
+        return VStack(spacing: 8) {
             line("Database cycle", cycle.isEmpty ? "Unknown" : cycle)
             line("Effective", dates?.effective.formatted(style) ?? "___")
             line("Expires", dates?.expires.formatted(style) ?? "___")
             if expired {
-                Text("Database out of date: not for actual IFR navigation")
-                    .font(.system(size: 17)).foregroundStyle(.yellow)
+                Text("Database out of date: practice only")
+                    .font(.system(size: 15)).foregroundStyle(.yellow)
             }
-            key("Instrument Self-Test") { show(.selfTest) }
+            HStack(spacing: 8) {
+                key("CDI Auto-Switch", lit: navigator.cdiAutoSwitch) {
+                    navigator.cdiAutoSwitch.toggle()
+                }
+                key("COM: \(com833 ? "8.33 kHz" : "25 kHz")", lit: com833) {
+                    com833.toggle()
+                }
+            }
+            HStack(spacing: 8) {
+                key("Backlight −") { brightness = max(0.25, brightness - 0.15) }
+                Text("\(Int(brightness * 100))%").font(.headline.monospacedDigit()).frame(width: 60)
+                key("Backlight +") { brightness = min(1.0, brightness + 0.15) }
+            }
+            HStack(spacing: 8) {
+                key("Connext / Flight Stream", lit: connext.isListening) { show(.connextSetup) }
+                key("Instrument Self-Test") { show(.selfTest) }
+            }
         }
+    }
+
+    // MARK: - Connext / Flight Stream 510
+
+    var connextSetupPage: some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Flight Stream 510 Bridge").font(.headline).foregroundStyle(.cyan)
+                        Text(connext.isListening ? "Wi-Fi Bridge Active" : "Starting Bridge…")
+                            .font(.subheadline).foregroundStyle(connext.isListening ? .green : .yellow)
+                        if let url = connext.bridgeURLString {
+                            Text(url).font(.system(size: 14, design: .monospaced)).foregroundStyle(.white)
+                            Text("Scan QR with iPhone camera to push ForeFlight routes or .fpl/.gpx files.")
+                                .font(.caption).foregroundStyle(.gray)
+                        }
+                        if let received = connext.lastReceivedAt {
+                            Text("Last import: \(received.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption).foregroundStyle(.green)
+                        }
+                    }
+                    Spacer()
+                    if let url = connext.bridgeURLString, let qr = QRCodeHelper.image(for: url) {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 96, height: 96)
+                            .padding(4)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(8)
+                .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
+
+                HStack(spacing: 8) {
+                    key("Auto-Clipboard", lit: connext.watchClipboard) {
+                        connext.watchClipboard.toggle()
+                    }
+                    key("Paste Route Now") {
+                        if connext.importFromClipboardNow(strict: false),
+                           let first = navigator.pendingImports.first {
+                            show(.connextPreview(first.id))
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    key("GDL90 -> ForeFlight", lit: connext.gdl90Enabled) {
+                        connext.gdl90Enabled.toggle()
+                    }
+                    key("Test Import (KUZA-RDU)") {
+                        if let imported = navigator.receiveImportedText("KUZA CLT V20 RDU", source: "Flight Stream Test") {
+                            show(.connextPreview(imported.id))
+                        }
+                    }
+                }
+                if connext.gdl90Enabled {
+                    Text("Broadcasting GDL90 + AHRS + Traffic on UDP :4000 (\(connext.gdl90PacketsSent) pkts) — enable ForeFlight Devices.")
+                        .font(.caption).foregroundStyle(.green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("Tip: On Mac + iPhone (same Apple ID), just tap FPL -> Send To -> Copy in ForeFlight and Universal Clipboard delivers it automatically.")
+                    .font(.caption).foregroundStyle(.gray)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(4)
+        }
+    }
+
+    @ViewBuilder
+    func connextPreviewPage(id: UUID) -> some View {
+        if let imported = navigator.pendingImports.first(where: { $0.id == id }) {
+            VStack(spacing: 6) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(imported.name).font(.headline).foregroundStyle(.cyan)
+                        Text("\(imported.source) · \(imported.waypoints.count) wpts · \(String(format: "%.1f nm", imported.totalDistanceNM))")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.gray)
+                    }
+                    Spacer()
+                }
+                if !imported.warnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(imported.warnings, id: \.self) { w in
+                            Text("⚠ \(w)").font(.caption).foregroundStyle(.yellow)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                    .background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                }
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(Array(imported.waypoints.enumerated()), id: \.offset) { idx, wp in
+                            HStack {
+                                Text("\(idx + 1).").font(.caption.monospacedDigit()).foregroundStyle(.gray).frame(width: 24, alignment: .leading)
+                                Text(wp.ident).font(.system(size: 18, weight: .bold)).foregroundStyle(.cyan).frame(width: 72, alignment: .leading)
+                                Text(wp.airway ?? wp.leg?.name ?? wp.kind).font(.caption).foregroundStyle(.gray)
+                                Spacer()
+                                if let alt = wp.target {
+                                    Text("\(Int(alt)) ft").font(.caption.monospacedDigit()).foregroundStyle(.cyan)
+                                }
+                                if idx > 0 {
+                                    let legNm = imported.waypoints[idx - 1].point.distance(to: wp.point)
+                                    Text(String(format: "%.1f nm", legNm)).font(.caption.monospacedDigit()).foregroundStyle(.white)
+                                        .frame(width: 58, alignment: .trailing)
+                                }
+                            }
+                            .padding(.horizontal, 8).frame(height: 32)
+                            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    key("Activate", lit: true) {
+                        navigator.activateImport(imported.id)
+                        stack = [.flightPlan]
+                    }
+                    key("Store in Catalog") {
+                        navigator.storeImport(imported.id)
+                        back()
+                    }
+                    key("Delete") {
+                        navigator.discardImport(imported.id)
+                        back()
+                    }
+                }
+            }
+            .padding(4)
+        } else {
+            Text("Imported flight plan no longer pending.").foregroundStyle(.gray)
+        }
+    }
+
+    var sendToForeFlightPage: some View {
+        let route = FlightPlanImport.foreflightRouteString(from: navigator.plan)
+        let url = FlightPlanImport.foreflightURL(from: navigator.plan) ?? ""
+        return VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Panel -> ForeFlight").font(.headline).foregroundStyle(.cyan)
+                    Text(route.isEmpty ? "No active flight plan" : route)
+                        .font(.system(size: 14, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                    Text("Point your iPhone camera at the QR code to open this route directly inside ForeFlight.")
+                        .font(.caption).foregroundStyle(.gray)
+                }
+                if !url.isEmpty, let qr = QRCodeHelper.image(for: url) {
+                    Image(uiImage: qr)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 130, height: 130)
+                        .padding(6)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            HStack(spacing: 8) {
+                key("Copy Route String", enabled: !route.isEmpty) {
+                    UIPasteboard.general.string = route
+                    connext.ignoreOwnClipboardCopy(route)
+                }
+                key("Copy ForeFlight Link", enabled: !url.isEmpty) {
+                    UIPasteboard.general.string = url
+                    connext.ignoreOwnClipboardCopy(url)
+                }
+            }
+        }
+        .padding(8)
     }
 
     var selfTestPage: some View {
@@ -208,7 +408,6 @@ extension GTNView {
               number > 0 else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
-        // Cycle 2401 took effect on 25 January 2024.
         guard let epoch = calendar.date(from: DateComponents(year: 2024, month: 1, day: 25)) else { return nil }
         let period: TimeInterval = 28 * 86400
         var found = 0
@@ -219,6 +418,170 @@ extension GTNView {
             if found == number { return (date, date.addingTimeInterval(period)) }
         }
         return nil
+    }
+}
+
+/// Create a Garmin User Waypoint by Reference Waypoint + Magnetic Radial + Distance (NM).
+struct CreateUserWaypointPage: View {
+    @ObservedObject var navigator: Navigator
+    let done: () -> Void
+
+    @State private var name = ""
+    @State private var refIdent = ""
+    @State private var radial = 360.0
+    @State private var distance = 10.0
+
+    private var refWaypoint: Waypoint? {
+        navigator.find(refIdent).first
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Name").foregroundStyle(.gray).frame(width: 70, alignment: .leading)
+                TextField("Optional (e.g. HOLD1)", text: $name)
+                    .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                    .padding(6).background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+            }
+            HStack {
+                Text("Ref WPT").foregroundStyle(.gray).frame(width: 70, alignment: .leading)
+                TextField("VOR/FIX/APT (e.g. CLT)", text: $refIdent)
+                    .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                    .padding(6).background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                if let wp = refWaypoint {
+                    Text("✓ \(wp.kind)").font(.caption).foregroundStyle(.green)
+                }
+            }
+            HStack(spacing: 6) {
+                Text("Radial").foregroundStyle(.gray).frame(width: 60, alignment: .leading)
+                PageKey(title: "−10") { radial = normalized(radial - 10) }
+                PageKey(title: "−1") { radial = normalized(radial - 1) }
+                Text(String(format: "%03.0f°", radial == 0 ? 360 : radial))
+                    .font(.title3.monospacedDigit()).foregroundStyle(.cyan).frame(width: 60)
+                PageKey(title: "+1") { radial = normalized(radial + 1) }
+                PageKey(title: "+10") { radial = normalized(radial + 10) }
+            }
+            HStack(spacing: 6) {
+                Text("Dist").foregroundStyle(.gray).frame(width: 60, alignment: .leading)
+                PageKey(title: "−5") { distance = max(0.5, distance - 5) }
+                PageKey(title: "−1") { distance = max(0.5, distance - 1) }
+                Text(String(format: "%.1f nm", distance))
+                    .font(.title3.monospacedDigit()).foregroundStyle(.cyan).frame(width: 72)
+                PageKey(title: "+1") { distance += 1 }
+                PageKey(title: "+5") { distance += 5 }
+            }
+            PageKey(title: "Create User Waypoint", lit: refWaypoint != nil) {
+                guard let wp = refWaypoint else { return }
+                let pt = wp.point.moved(distance, course: normalized(radial + navigator.variation))
+                navigator.addUserWaypoint(name: name.isEmpty ? nil : name, point: pt)
+                done()
+            }
+            .disabled(refWaypoint == nil)
+            .opacity(refWaypoint == nil ? 0.35 : 1)
+        }
+        .padding(8)
+    }
+}
+
+/// SR22 G1 Normal & IFR Checklists (accessible from GTN and MFD).
+struct ChecklistsPage: View {
+    struct ListGroup: Identifiable {
+        let id: String
+        let items: [(String, String)]
+    }
+
+    static let groups: [ListGroup] = [
+        ListGroup(id: "IFR Cockpit", items: [
+            ("Avionics / Navdata", "Current & Self-Test Checked"),
+            ("COM 1 / COM 2", "ATIS & Clearance Tuned"),
+            ("NAV 1 / NAV 2", "Dep / Backup VOR Checked"),
+            ("Altimeter / GI 275", "Set & Within ±75 ft"),
+            ("GFC 500 Preflight", "AP / FD / Trim / AP DISC Test"),
+            ("Transponder", "Squawk & ALT Mode"),
+            ("Flight Plan", "Verified vs Clearance"),
+        ]),
+        ListGroup(id: "Before Takeoff", items: [
+            ("Flaps", "50% (Normal) / 0%"),
+            ("Fuel Selector", "Fullest Tank"),
+            ("Fuel Pump", "BOOST"),
+            ("Mixture", "Full Rich (or Best Power)"),
+            ("GFC 500 HDG / ALT", "Runway Hdg & Initial Alt"),
+            ("CDI Source", "GPS / VLOC Verified"),
+            ("Transponder", "ALT"),
+        ]),
+        ListGroup(id: "Approach Brief", items: [
+            ("ATIS / Altimeter", "Set G500 TXi & GI 275"),
+            ("Approach Loaded", "Fixes & Constraints Verified"),
+            ("NAV 1 Freq / Course", "Active / Preview Verified"),
+            ("Minimums Bug", "Set DA / MDA on PFD"),
+            ("Missed Approach", "Alt, Hdg/Fix, TO/GA Briefed"),
+            ("Fuel Selector", "Fullest Tank, Pump BOOST"),
+            ("Airspeed / Flaps", "90–100 kt FAF / 80 kt Final"),
+        ]),
+        ListGroup(id: "Missed Approach", items: [
+            ("TO/GA Button", "PRESS (Pitch +7.5°, GPS Active)"),
+            ("Power", "Full Forward (2700 RPM)"),
+            ("Flaps", "50% → 0% (> 80 KIAS)"),
+            ("CDI / GTN", "Verify GPS & Missed Active"),
+            ("GFC 500", "IAS 101 kt (Vy) + NAV/HDG"),
+            ("Report", "Advise ATC Missed"),
+        ]),
+        ListGroup(id: "Lost Comms (IFR)", items: [
+            ("Squawk", "7600"),
+            ("Audio Panel", "Check MIC / VOL / Headset / Fail-Safe"),
+            ("COM 2 / Guard", "Try COM 2 & 121.500"),
+            ("Route (AVE-F)", "Assigned, Vectored, Expected, Filed"),
+            ("Altitude (MEA)", "Highest of Min, Expected, Assigned"),
+        ]),
+    ]
+
+    @State private var selectedGroup = 0
+    @State private var checked: Set<String> = []
+
+    var body: some View {
+        let group = Self.groups[selectedGroup]
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(Self.groups.enumerated()), id: \.offset) { idx, g in
+                        PageKey(title: g.id, lit: selectedGroup == idx) { selectedGroup = idx }
+                            .frame(width: 120)
+                    }
+                }
+            }
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(Array(group.items.enumerated()), id: \.offset) { idx, item in
+                        let keyId = "\(group.id)-\(idx)"
+                        let done = checked.contains(keyId)
+                        Button {
+                            if done { checked.remove(keyId) } else { checked.insert(keyId) }
+                        } label: {
+                            HStack {
+                                Image(systemName: done ? "checkmark.square.fill" : "square")
+                                    .foregroundStyle(done ? .green : .cyan)
+                                Text(item.0).bold()
+                                Spacer()
+                                Text(item.1).foregroundStyle(done ? .green : .gray)
+                            }
+                            .font(.subheadline)
+                            .padding(.horizontal, 10).frame(minHeight: 36)
+                            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                PageKey(title: "Reset List") {
+                    for idx in group.items.indices { checked.remove("\(group.id)-\(idx)") }
+                }
+                PageKey(title: "Next List") {
+                    selectedGroup = (selectedGroup + 1) % Self.groups.count
+                }
+            }
+        }
+        .padding(6)
     }
 }
 
@@ -236,7 +599,6 @@ struct VCalcPage: View {
         let ground = values[.groundSpeed] ?? 0
         let distance = navigator.guidance.map { $0.distance - offset }
         let change = now - altitude
-        // Seconds until the climb or descent has to start.
         let start = distance.flatMap { distance -> Double? in
             guard ground > 40 else { return nil }
             return (distance - abs(change) / speed / 60 * ground) / ground * 3600
@@ -275,7 +637,6 @@ struct VCalcPage: View {
 struct WindsPage: View {
     let values: [DataRef: Double]
 
-    /// nil follows the aircraft.
     @State private var indicated: Double?
     @State private var heading: Double?
 
@@ -284,13 +645,11 @@ struct WindsPage: View {
         let nose = heading ?? (values[.heading] ?? 0).rounded()
         let altitude = values[.altitude] ?? 0
         let temperature = (values[.airTemp] ?? 15) + 273.15
-        // Density ratio from pressure altitude and the outside temperature.
         let pressure = pow(1 - 6.8756e-6 * altitude, 5.2559)
         let density = pressure / (temperature / 288.15)
         let trueSpeed = airspeed / max(density, 0.3).squareRoot()
         let ground = values[.groundSpeed] ?? 0
         let track = values[.groundTrack] ?? nose
-        // Wind is the ground vector less the air vector, named for where it comes from.
         let east = ground * sin(track.radians) - trueSpeed * sin(nose.radians)
         let north = ground * cos(track.radians) - trueSpeed * cos(nose.radians)
         let speed = (east * east + north * north).squareRoot()
@@ -407,7 +766,7 @@ struct PageKey: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 17)).lineLimit(1).minimumScaleFactor(0.5)
+            Text(title).font(.system(size: 16)).lineLimit(1).minimumScaleFactor(0.5)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6)

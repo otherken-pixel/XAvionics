@@ -35,7 +35,7 @@ struct GeoPoint: Codable, Equatable {
         let distance = to.distance(to: self) / Self.radius
         // Angle at the waypoint between the way back along the line and the way to us.
         let angle = (to.bearing(to: self) - (inbound + 180)).radians
-        var cross = -asin(sin(distance) * sin(angle))
+        let cross = -asin(sin(distance) * sin(angle))
         let along = atan2(sin(distance) * cos(angle), cos(distance))
         let abeam = to.moved(abs(along) * Self.radius, course: along >= 0 ? inbound + 180 : inbound)
         let course = abs(along) * Self.radius < 0.05 ? inbound

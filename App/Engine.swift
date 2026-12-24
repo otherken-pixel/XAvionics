@@ -4,7 +4,7 @@ import SwiftUI
 /// the fuel computer, Lean Assist peaks and how fast each cylinder is cooling.
 @MainActor
 final class EngineComputer: ObservableObject {
-    enum LeanMode: String { case rop = "ROP LEAN", lop = "LOP LEAN" }
+    enum LeanMode: String { case rop = "ROP LEAN", lop = "LOP LEAN", egt = "EGT LEAN" }
 
     static let cylinders = 6
 
@@ -31,11 +31,16 @@ final class EngineComputer: ObservableObject {
         let stored = UserDefaults.standard
         remaining = stored.object(forKey: "fuelRemaining") as? Double
         used = stored.double(forKey: "fuelUsed")
-        full = stored.object(forKey: "fuelFull") as? Double ?? 92
-        tabs = stored.object(forKey: "fuelTabs") as? Double ?? 60
+        // SR22 G1 POH defaults: 81 gal usable (40.5/side), tabs 56 gal.
+        full = stored.object(forKey: "fuelFull") as? Double ?? 81
+        tabs = stored.object(forKey: "fuelTabs") as? Double ?? 56
     }
 
     static func fahrenheit(_ celsius: Double) -> Double { celsius * 9 / 5 + 32 }
+
+    static func oilTempF(_ values: [DataRef: Double]) -> Double? {
+        values[.oilTemp].map(fahrenheit)
+    }
 
     /// Avgas weighs about 2.72 kg a US gallon.
     static func gph(_ values: [DataRef: Double]) -> Double? {
@@ -209,7 +214,8 @@ struct EnginePage: View {
                         key("Lean") { flyout = flyout == .lean ? .none : .lean }
                         key("Menu") { flyout = flyout == .menu ? .none : .menu }
                     } else {
-                        // The engine menu is hidden while leaning.
+                        // The engine menu is hidden while leaning; Garmin EIS provides Reset Peak & Monitor.
+                        key("Reset Peak") { computer.lean(computer.leanMode) }
                         key("Monitor", lit: true) {
                             computer.lean(nil)
                             flyout = .none
@@ -232,9 +238,15 @@ struct EnginePage: View {
         let hottestEGT = egt.indices.max { (egt[$0] ?? 0) < (egt[$1] ?? 0) } ?? 0
         let shownCHT = computer.selected ?? hottestCHT, shownEGT = computer.selected ?? hottestEGT
 
+        let egtVals = egt.compactMap { $0 }
+        let egtSpread: Double? = (egtVals.count >= 2) ? ((egtVals.max() ?? 0) - (egtVals.min() ?? 0)) : nil
+
         return VStack(spacing: 4) {
             HStack {
                 Text("EGT °F  \(egt[shownEGT].map { String(format: "%.0f", $0) } ?? "---")  #\(shownEGT + 1)")
+                if let spread = egtSpread {
+                    Text(String(format: "Δ%.0f", spread)).font(.subheadline.monospacedDigit()).foregroundStyle(.gray)
+                }
                 Spacer()
                 if let text = leanText(egt) { Text(text).foregroundStyle(.cyan).bold() }
                 Spacer()
@@ -243,20 +255,31 @@ struct EnginePage: View {
             .font(.headline.monospacedDigit())
             HStack(alignment: .bottom, spacing: 16) {
                 ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
-                    let color: Color = computer.selected == index ? .cyan
+                    let isFirstPeak = computer.peaked.first == index
+                    let color: Color = isFirstPeak ? Color(red: 1, green: 0.24, blue: 0.94)
+                        : computer.selected == index ? .cyan
                         : hottestCHT == index && isLive ? .orange : .white
                     VStack(spacing: 2) {
-                        Text(arrows(index)).font(.caption.bold()).foregroundStyle(.cyan).frame(height: 14)
+                        if computer.leanMode != nil, computer.peaked.contains(index), let nowEgt = egt[index] {
+                            let diff = nowEgt - computer.peaks[index]
+                            Text(String(format: "%+.0f", diff))
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .foregroundStyle(isFirstPeak ? Color(red: 1, green: 0.24, blue: 0.94) : .cyan)
+                                .frame(height: 14)
+                        } else {
+                            Text(arrows(index)).font(.caption.bold()).foregroundStyle(.cyan).frame(height: 14)
+                        }
                         GeometryReader { space in
                             HStack(alignment: .bottom, spacing: 3) {
                                 bar(egt[index], 800...1700, space.size.height,
-                                    computer.peaked.contains(index) ? .cyan : Color(white: 0.55))
+                                    isFirstPeak ? Color(red: 1, green: 0.24, blue: 0.94)
+                                    : computer.peaked.contains(index) ? .cyan : Color(white: 0.55))
                                 bar(cht[index], 100...500, space.size.height,
                                     (cht[index] ?? 0) >= 460 ? .red : (cht[index] ?? 0) >= 420 ? .orange : .green)
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         }
-                        Text("\(index + 1)").font(.headline).foregroundStyle(color)
+                        Text(isFirstPeak ? "\(index + 1)★" : "\(index + 1)").font(.headline).foregroundStyle(color)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { computer.select(index) }
@@ -287,6 +310,12 @@ struct EnginePage: View {
         switch mode {
         case .rop: index = computer.peaked.first
         case .lop: index = computer.peaked.count == EngineComputer.cylinders ? computer.peaked.last : nil
+        case .egt:
+            let target = computer.selected ?? (egt.indices.max { (egt[$0] ?? 0) < (egt[$1] ?? 0) } ?? 0)
+            if let now = egt[target] {
+                return String(format: "EGT LEAN  #%d  %.0f°F", target + 1, now)
+            }
+            return "EGT LEAN"
         }
         guard let index, let now = egt[index] else {
             return "\(mode.rawValue): \(computer.peaked.count) of 6 peaked"
@@ -298,10 +327,10 @@ struct EnginePage: View {
 
     private var engineData: some View {
         VStack(spacing: 8) {
-            GaugeBar(name: "OIL °", value: value(.oilTemp), range: 0...250, limit: 240)
+            GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil, range: 0...250, caution: 220, limit: 240)
             GaugeBar(name: "OIL PSI", value: value(.oilPressure), range: 0...100)
-            GaugeBar(name: "ALT 1 AMPS", value: value(.amps1), range: 0...100)
-            GaugeBar(name: "ALT 2 AMPS", value: value(.amps2), range: 0...40)
+            GaugeBar(name: "ALT 1 AMPS", value: value(.amps1), range: 0...60, limit: 60)
+            GaugeBar(name: "ALT 2 AMPS", value: value(.amps2), range: 0...20, limit: 20)
             GaugeBar(name: "BAT AMPS", value: value(.batteryAmps), range: -60...60)
             GaugeBar(name: "BUS VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
         }
@@ -321,8 +350,8 @@ struct EnginePage: View {
         }
 
         return VStack(spacing: 6) {
-            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...46)
-            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...46)
+            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
+            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
             row("EST Fuel Remaining", remaining.map { String(format: "%.1f gal", $0) })
             row("Fuel Used", String(format: "%.1f gal", computer.used))
             row("Endurance", hours.map(clock))
@@ -368,13 +397,12 @@ struct EnginePage: View {
                 switch flyout {
                 case .lean:
                     Text("Lean Mode").font(.headline)
-                    ForEach([EngineComputer.LeanMode.rop, .lop], id: \.self) { mode in
+                    ForEach([EngineComputer.LeanMode.rop, .lop, .egt], id: \.self) { mode in
                         key(mode.rawValue) {
                             computer.lean(mode)
                             flyout = .none
                         }
                     }
-                    key("EGT LEAN", enabled: false) {}
                 case .advisories:
                     Text("Engine Advisories").font(.headline)
                     if advisories.isEmpty { Text("None").foregroundStyle(.gray) }
@@ -401,7 +429,8 @@ struct EnginePage: View {
         var list: [String] = []
         if EngineComputer.cht(values).contains(where: { ($0 ?? 0) >= 460 }) { list.append("High CHT") }
         if computer.rates.contains(where: { $0 < -60 }) { list.append("CHT Cooling Rate") }
-        if (values[.oilTemp] ?? 0) >= 240 { list.append("High Oil Temperature") }
+        if (EngineComputer.oilTempF(values) ?? 0) >= 240 { list.append("High Oil Temperature") }
+        if (values[.rpm] ?? 0) > 800, let psi = values[.oilPressure], psi < 30 { list.append("Low Oil Pressure") }
         if let volts = values[.volts] {
             if volts >= 30 { list.append("High Bus Voltage") }
             if volts < 24.5 { list.append("Low Bus Voltage") }

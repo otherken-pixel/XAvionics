@@ -1,15 +1,25 @@
 import Foundation
 
-/// Airport names and frequencies, made by tools/build_airports.py.
+/// Airport names, frequencies, and runways, made by tools/build_airports.py.
+/// Backwards-compatible with both 3-column (ident|name|radios) and 4-column (+|runways) files.
 struct AirportBook: Sendable {
     struct Radio: Hashable, Sendable {
-        let code: String   // TWR, GND, ATIS...
+        let code: String   // TWR, GND, ATIS, CLNC, APP, DEP, UNICOM...
         let khz: Int
+    }
+
+    struct Runway: Hashable, Sendable {
+        let ends: String     // e.g. "02/20"
+        let lengthFt: Int
+        let widthFt: Int
+        let surface: String  // "Asphalt", "Concrete", "Turf", etc.
+        let lighted: Bool
     }
 
     struct Entry: Sendable {
         let name: String
         let radios: [Radio]
+        let runways: [Runway]
     }
 
     var entries: [String: Entry] = [:]
@@ -20,13 +30,23 @@ struct AirportBook: Sendable {
               let text = try? String(contentsOf: url, encoding: .utf8) else { return book }
         for line in text.split(separator: "\n") {
             let f = line.split(separator: "|", omittingEmptySubsequences: false)
-            guard f.count == 3 else { continue }
+            guard f.count >= 3 else { continue }
             let radios = f[2].split(separator: ",").compactMap { pair -> Radio? in
                 let p = pair.split(separator: ":")
                 guard p.count == 2, let khz = Int(p[1]) else { return nil }
                 return Radio(code: String(p[0]), khz: khz)
             }
-            book.entries[String(f[0])] = Entry(name: String(f[1]), radios: radios)
+            var runways: [Runway] = []
+            if f.count >= 4 {
+                for item in f[3].split(separator: ",") {
+                    let r = item.split(separator: ":")
+                    guard r.count >= 4, let len = Int(r[1]), let wid = Int(r[2]) else { continue }
+                    let lighted = r.count >= 5 ? r[4] == "1" : false
+                    runways.append(Runway(ends: String(r[0]), lengthFt: len, widthFt: wid,
+                                          surface: String(r[3]), lighted: lighted))
+                }
+            }
+            book.entries[String(f[0])] = Entry(name: String(f[1]), radios: radios, runways: runways)
         }
         return book
     }
@@ -40,5 +60,89 @@ struct AirportBook: Sendable {
             }
         }
         return ""
+    }
+
+    /// Search airports by name substring (for GTN/MFD Search Name).
+    func searchName(_ query: String, limit: Int = 20) -> [(ident: String, name: String)] {
+        let q = query.trimmingCharacters(in: .whitespaces).uppercased()
+        guard q.count >= 2 else { return [] }
+        var found: [(String, String)] = []
+        for (ident, entry) in entries where entry.name.uppercased().contains(q) {
+            found.append((ident, entry.name))
+            if found.count >= limit { break }
+        }
+        return found.sorted { $0.0 < $1.0 }
+    }
+}
+
+/// Exact 3D runway threshold geometry for PFD Synthetic Vision (SVT), loaded from App/NavData/runways.txt.
+struct RunwayGeo: Sendable {
+    let airport: String
+    let elevationFt: Double
+    let end1: String
+    let p1: GeoPoint
+    let end2: String
+    let p2: GeoPoint
+    let widthFt: Double
+
+    var midpoint: GeoPoint {
+        GeoPoint(lat: (p1.lat + p2.lat) * 0.5, lon: (p1.lon + p2.lon) * 0.5)
+    }
+}
+
+struct RunwayDatabase: Sendable {
+    private let squares: [Int: [RunwayGeo]]
+    let byAirport: [String: [RunwayGeo]]
+    let elevations: [String: Double]
+
+    static let empty = RunwayDatabase(squares: [:], byAirport: [:], elevations: [:])
+
+    static func load() -> RunwayDatabase {
+        guard let url = Bundle.main.url(forResource: "runways", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return .empty }
+        var sq: [Int: [RunwayGeo]] = [:]
+        var byApt: [String: [RunwayGeo]] = [:]
+        var elevs: [String: Double] = [:]
+        for line in text.split(separator: "\n") {
+            let f = line.split(separator: "|", omittingEmptySubsequences: false)
+            guard f.count >= 3, let elev = Double(f[1]) else { continue }
+            let ident = String(f[0])
+            elevs[ident] = elev
+            var list: [RunwayGeo] = []
+            for item in f[2].split(separator: ",") {
+                let r = item.split(separator: ":")
+                guard r.count >= 7,
+                      let lat1 = Double(r[1]), let lon1 = Double(r[2]),
+                      let lat2 = Double(r[4]), let lon2 = Double(r[5]),
+                      let wid = Double(r[6]) else { continue }
+                let geo = RunwayGeo(airport: ident, elevationFt: elev,
+                                    end1: String(r[0]), p1: GeoPoint(lat: lat1, lon: lon1),
+                                    end2: String(r[3]), p2: GeoPoint(lat: lat2, lon: lon2),
+                                    widthFt: max(wid, 40))
+                list.append(geo)
+                let mid = geo.midpoint
+                sq[square(Int(floor(mid.lat)), Int(floor(mid.lon))), default: []].append(geo)
+            }
+            if !list.isEmpty { byApt[ident] = list }
+        }
+        return RunwayDatabase(squares: sq, byAirport: byApt, elevations: elevs)
+    }
+
+    private static func square(_ lat: Int, _ lon: Int) -> Int {
+        lat * 1000 + (lon + 540) % 360
+    }
+
+    func nearby(_ center: GeoPoint, radiusNM: Double = 15) -> [RunwayGeo] {
+        let dLat = radiusNM / 60
+        let dLon = dLat / max(cos(center.lat.radians), 0.2)
+        var out: [RunwayGeo] = []
+        for lat in Int(floor(center.lat - dLat))...Int(floor(center.lat + dLat)) {
+            for lon in Int(floor(center.lon - dLon))...Int(floor(center.lon + dLon)) {
+                for r in squares[Self.square(lat, lon)] ?? [] {
+                    if center.distance(to: r.midpoint) <= radiusNM { out.append(r) }
+                }
+            }
+        }
+        return out
     }
 }

@@ -3,7 +3,8 @@ import Darwin
 import AudioToolbox
 
 /// Talks to X-Plane over an unconnected UDP socket, so replies are accepted
-/// whatever source port X-Plane sends them from.
+/// whatever source port X-Plane sends them from. Also listens for X-Plane's
+/// BECN multicast beacon so the host IP can be discovered automatically.
 @MainActor
 final class XPlaneLink: ObservableObject {
     @Published private(set) var values: [DataRef: Double] = [:]
@@ -11,29 +12,50 @@ final class XPlaneLink: ObservableObject {
     /// Other aircraft, by X-Plane's TCAS slot.
     @Published private(set) var traffic: [Int: Target] = [:]
     private var heard: [Int: Target] = [:]
-    /// When the autopilot last disconnected; cleared by the next AP press.
+    /// When the autopilot last disconnected; cleared by the next AP press or second AP DISC.
     @Published var apDisconnected: Date?
-    /// No X-Plane: made-up values for an aircraft parked at KUZA, to try the buttons.
+    /// Active transponder IDENT window (18 seconds).
+    @Published var identUntil: Date?
+    /// No X-Plane: made-up SR22 G1 values parked at KUZA, to practice controls offline.
     @Published private(set) var isBench = false
+    /// Auto-discovered X-Plane host IP from the BECN multicast beacon.
+    @Published private(set) var discoveredHost: String?
+
+    /// Optional callback fired whenever TO/GA is pressed so Navigator can activate missed approach.
+    var onGoAround: (() -> Void)?
+    /// Optional callback fired when pitch wheel is moved so VNAV can hand off to VS cleanly.
+    var onPitchWheel: (() -> Void)?
 
     private var socketFD: Int32 = -1
     private var reader: DispatchSourceRead?
+    private var beaconFD: Int32 = -1
+    private var beaconReader: DispatchSourceRead?
     private var timer: Timer?
     private var address = sockaddr_in()
+    private var currentHost = ""
     private var lastPacket = Date.distantPast
     private var lastSubscribe = Date.distantPast
 
-    /// `host` is the Mac's IPv4 address, such as 192.168.1.20.
+    /// `host` is the X-Plane computer's IPv4 address, such as 192.168.1.20.
+    /// If empty, starts listening for X-Plane's BECN beacon and connects automatically.
     func start(host: String) {
         stop()
         if UserDefaults.standard.bool(forKey: "bench") { return startBench() }
 
+        startBeaconListener()
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        currentHost = trimmed
+        let chosen = trimmed.isEmpty ? (discoveredHost ?? "") : trimmed
+        connectSocket(to: chosen)
+    }
+
+    private func connectSocket(to ip: String) {
+        guard !ip.isEmpty else { return }
         var target = sockaddr_in()
         target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         target.sin_family = sa_family_t(AF_INET)
         target.sin_port = in_port_t(49000).bigEndian
-        let trimmed = host.trimmingCharacters(in: .whitespaces)
-        guard inet_pton(AF_INET, trimmed, &target.sin_addr) == 1 else { return }
+        guard inet_pton(AF_INET, ip, &target.sin_addr) == 1 else { return }
         address = target
 
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -49,28 +71,103 @@ final class XPlaneLink: ObservableObject {
         source.resume()
         reader = source
 
-        subscribe(hertz: 30)
+        subscribe(active: true)
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
     }
 
+    /// Listens on X-Plane's standard BECN multicast group 239.255.1.1:49707.
+    private func startBeaconListener() {
+        guard beaconFD < 0 else { return }
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(49707).bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            close(fd)
+            return
+        }
+
+        var mreq = ip_mreq()
+        inet_pton(AF_INET, "239.255.1.1", &mreq.imr_multiaddr)
+        mreq.imr_interface.s_addr = INADDR_ANY.bigEndian
+        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, socklen_t(MemoryLayout<ip_mreq>.size))
+
+        beaconFD = fd
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.receiveBeacon() }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        beaconReader = source
+    }
+
+    private func receiveBeacon() {
+        var buffer = [UInt8](repeating: 0, count: 256)
+        var sender = sockaddr_in()
+        var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        while beaconFD >= 0 {
+            let count = withUnsafeMutablePointer(to: &sender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(beaconFD, &buffer, buffer.count, 0, $0, &senderLen)
+                }
+            }
+            if count <= 0 { break }
+            guard count >= 5, buffer.starts(with: Array("BECN".utf8)) else { continue }
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sinAddr = sender.sin_addr
+            if inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let ip = String(cString: ipBuf)
+                if discoveredHost != ip { discoveredHost = ip }
+                if currentHost.isEmpty && socketFD < 0 && !isBench {
+                    connectSocket(to: ip)
+                }
+            }
+        }
+    }
+
+    /// Cirrus SR22 G1 bench state (IO-550-N 6-cyl, 81 gal usable, 28V, parked at KUZA).
     private func startBench() {
         isBench = true
         isLive = true
         values = [
-            .latitude: 34.9878, .longitude: -81.0572, .altitude: 666,
+            .latitude: 34.9878, .longitude: -81.0572, .elevation: 203.0, .altitude: 666, .altitudeHoldFt: 3000,
+            .radioAltitude: 0, .turnRate: 0,
             .trueHeading: 12, .magHeading: 20, .heading: 20, .course: 20, .headingBug: 20,
-            .airspeed: 0, .groundSpeed: 0, .baro: 29.92, .airTemp: 15, .selectedAltitude: 3000,
-            .com1Active: 123050, .com1Standby: 120100, .nav1Active: 11090, .nav1Standby: 11180,
+            .airspeed: 0, .trueAirspeed: 0, .groundSpeed: 0, .verticalSpeed: 0, .slip: 0,
+            .baro: 29.92, .airTemp: 15, .windFrom: 220, .windSpeed: 8,
+            .selectedAltitude: 3000, .selectedVerticalSpeed: 0, .selectedAirspeed: 101,
+            .vso: 59, .vs1: 70, .vfe: 119, .vno: 178, .vne: 204,
+            .com1Active: 123050, .com1Standby: 120125, .nav1Active: 11090, .nav1Standby: 11180,
+            .com2Active: 121500, .com2Standby: 118125, .nav2Active: 11080, .nav2Standby: 11330,
             .squawk: 1200, .transponderMode: 1, .source: 2,
-            .fuelLeft: 120, .fuelRight: 120, .volts: 28,
-            .com2Active: 121500, .com2Standby: 118100, .nav2Active: 11080, .nav2Standby: 11330,
-            .micSelect: 6, .listenCom1: 1, .autopilot: 0,
+            // SR22 G1: 81 gal usable (40.5 gal/side * 2.72 kg/gal = 110.16 kg/side)
+            .fuelLeft: 110.16, .fuelRight: 110.16, .volts: 28.0, .amps1: 22, .amps2: 6, .batteryAmps: 0,
+            .rpm: 1000, .manifold: 14.2, .fuelFlow: 0.0022, .oilTemp: 82, .oilPressure: 55,
+            .cht1: 168, .cht2: 171, .cht3: 174, .cht4: 172, .cht5: 176, .cht6: 169,
+            .egt1: 680, .egt2: 695, .egt3: 705, .egt4: 690, .egt5: 710, .egt6: 685,
+            .power: 45000, .maxPower: 231167, .hobbs: 1422 * 3600,
+            .micSelect: 6, .listenCom1: 1, .autopilot: 0, .director: 0,
         ]
-        // Two aircraft to show on the traffic page.
-        traffic = [1: Target(lat: 35.035, lon: -81.0572, elevation: 355),
-                   2: Target(lat: 34.985, lon: -80.985, elevation: 900)]
+        traffic = [
+            1: Target(lat: 35.035, lon: -81.0572, elevation: 355, verticalSpeed: -400, track: 185),
+            2: Target(lat: 34.985, lon: -80.985, elevation: 900, verticalSpeed: 650, track: 310),
+        ]
     }
 
     func stop() {
@@ -80,8 +177,11 @@ final class XPlaneLink: ObservableObject {
             values = [:]
             traffic = [:]
         }
+        beaconReader?.cancel()
+        beaconReader = nil
+        beaconFD = -1
         guard socketFD >= 0 else { return }
-        subscribe(hertz: 0)
+        subscribe(active: false)
         timer?.invalidate()
         timer = nil
         reader?.cancel()
@@ -99,10 +199,9 @@ final class XPlaneLink: ObservableObject {
         isLive = now.timeIntervalSince(lastPacket) < 1
         let present = heard.filter { $0.value.isThere }
         if present != traffic { traffic = present }
-        // Ask again while silent: X-Plane may have restarted, or iOS may not
-        // yet have been granted local network access.
+        if let until = identUntil, now > until { identUntil = nil }
         if !isLive && now.timeIntervalSince(lastSubscribe) > 2 {
-            subscribe(hertz: 30)
+            subscribe(active: true)
         }
     }
 
@@ -121,29 +220,146 @@ final class XPlaneLink: ObservableObject {
 
     func press(_ command: XCommand) {
         guard isLive else { return }
-        if isBench {
-            switch command {
-            case .swapCom1: exchange(.com1Active, .com1Standby)
-            case .swapNav1: exchange(.nav1Active, .nav1Standby)
-            case .swapCom2: exchange(.com2Active, .com2Standby)
-            case .swapNav2: exchange(.nav2Active, .nav2Standby)
-            case .autopilot:
-                let engaged = (values[.autopilot] ?? 0) >= 1
-                noteAutopilot(engaged ? 0 : 1)
-                values[.autopilot] = engaged ? 0 : 1
-            default: break
+        if command == .ident { identUntil = Date().addingTimeInterval(18) }
+        if command == .goAround { onGoAround?() }
+        if command == .apDisconnect {
+            if (values[.autopilot] ?? 0) < 1 && apDisconnected != nil {
+                // Second press of red AP DISC silences the disconnect alert, as on GFC 500.
+                apDisconnected = nil
             }
+        }
+        if isBench {
+            handleBenchCommand(command)
             return
         }
         if command == .autopilot { apDisconnected = nil }
         send(command.packet)
     }
 
+    private func handleBenchCommand(_ command: XCommand) {
+        func clearLateral() {
+            for r: DataRef in [.rollMode, .headingMode, .navMode, .gpsMode, .approachMode, .backCourseMode, .togaStatus] {
+                values[r] = 0
+            }
+        }
+        func clearVertical() {
+            for r: DataRef in [.pitchMode, .altitudeMode, .vsMode, .speedMode, .glideslopeMode, .togaStatus] {
+                values[r] = 0
+            }
+        }
+        switch command {
+        case .swapCom1: exchange(.com1Active, .com1Standby)
+        case .swapNav1: exchange(.nav1Active, .nav1Standby)
+        case .swapCom2: exchange(.com2Active, .com2Standby)
+        case .swapNav2: exchange(.nav2Active, .nav2Standby)
+        case .autopilot:
+            let engaged = (values[.autopilot] ?? 0) >= 1
+            noteAutopilot(engaged ? 0 : 1)
+            values[.autopilot] = engaged ? 0 : 1
+            if !engaged {
+                values[.director] = 2
+                if (values[.rollMode] ?? 0) == 0 && (values[.headingMode] ?? 0) == 0 && (values[.navMode] ?? 0) == 0 {
+                    values[.rollMode] = 2
+                }
+                if (values[.pitchMode] ?? 0) == 0 && (values[.altitudeMode] ?? 0) == 0 && (values[.vsMode] ?? 0) == 0 && (values[.speedMode] ?? 0) == 0 {
+                    values[.pitchMode] = 2
+                }
+            }
+        case .apDisconnect:
+            if (values[.autopilot] ?? 0) >= 1 {
+                noteAutopilot(0)
+                values[.autopilot] = 0
+            } else {
+                apDisconnected = nil
+            }
+        case .flightDirector:
+            if (values[.autopilot] ?? 0) < 1 {
+                let on = (values[.director] ?? 0) >= 1
+                values[.director] = on ? 0 : 1
+                if !on {
+                    values[.rollMode] = 2
+                    values[.pitchMode] = 2
+                } else {
+                    clearLateral()
+                    clearVertical()
+                }
+            }
+        case .yawDamper:
+            values[.yawDamper] = (values[.yawDamper] ?? 0) >= 1 ? 0 : 1
+        case .level:
+            clearLateral()
+            values[.rollMode] = 2
+            values[.director] = 2
+        case .heading:
+            let was = (values[.headingMode] ?? 0) == 2
+            clearLateral()
+            values[was ? .rollMode : .headingMode] = 2
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .nav:
+            let was = (values[.navMode] ?? 0) >= 1
+            clearLateral()
+            if was { values[.rollMode] = 2 } else { values[.navMode] = 2 }
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .approach:
+            let was = (values[.approachMode] ?? 0) >= 1
+            clearLateral()
+            if was {
+                values[.rollMode] = 2
+                values[.glideslopeMode] = 0
+            } else {
+                values[.approachMode] = 1
+                values[.glideslopeMode] = 1
+            }
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .backCourse:
+            let was = (values[.backCourseMode] ?? 0) >= 1
+            clearLateral()
+            values[was ? .rollMode : .backCourseMode] = 2
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .altitude:
+            let was = (values[.altitudeMode] ?? 0) == 2
+            clearVertical()
+            if was {
+                values[.pitchMode] = 2
+            } else {
+                values[.altitudeHoldFt] = ((values[.altitude] ?? 0) / 10).rounded() * 10
+                values[.altitudeMode] = 2
+            }
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .verticalSpeed:
+            let was = (values[.vsMode] ?? 0) == 2
+            clearVertical()
+            if was {
+                values[.pitchMode] = 2
+            } else {
+                values[.selectedVerticalSpeed] = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+                values[.vsMode] = 2
+            }
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .indicatedAirspeed:
+            let was = (values[.speedMode] ?? 0) == 2
+            clearVertical()
+            if was {
+                values[.pitchMode] = 2
+            } else {
+                values[.selectedAirspeed] = max((values[.airspeed] ?? 101).rounded(), 75)
+                values[.speedMode] = 2
+            }
+            values[.director] = max(values[.director] ?? 0, 1)
+        case .goAround:
+            clearLateral()
+            clearVertical()
+            values[.togaStatus] = 2
+            values[.director] = max(values[.director] ?? 0, 1)
+        default: break
+        }
+    }
+
     /// Sounds and flags the autopilot coming off, however it was disconnected.
     private func noteAutopilot(_ new: Double) {
         if (values[.autopilot] ?? 0) >= 1 && new < 1 {
             apDisconnected = Date()
-            AudioServicesPlayAlertSound(1005)
+            CockpitAudio.shared.playAutopilotDisconnect()
         } else if new >= 1 {
             apDisconnected = nil
         }
@@ -155,13 +371,13 @@ final class XPlaneLink: ObservableObject {
         values[other] = first
     }
 
-    private func subscribe(hertz: Int32) {
+    private func subscribe(active: Bool) {
         lastSubscribe = Date()
         for ref in DataRef.allCases {
-            send(RREF.request(ref, hertz: hertz))
+            send(RREF.request(ref, hertz: active ? ref.hertz : 0))
         }
         for (index, path) in Target.requests {
-            send(RREF.request(path, index: index, hertz: min(hertz, 2)))
+            send(RREF.request(path, index: index, hertz: active ? 2 : 0))
         }
     }
 
@@ -179,13 +395,14 @@ final class XPlaneLink: ObservableObject {
     }
 
     private func receive() {
-        var buffer = [UInt8](repeating: 0, count: 2048)
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let now = Date().timeIntervalSinceReferenceDate
         while socketFD >= 0 {
             let count = recv(socketFD, &buffer, buffer.count, 0)
             if count <= 0 { break }
             let data = Data(buffer[0..<count])
             for (index, value) in RREF.pairs(data) where index >= Target.base {
-                Target.store(value, index: index, in: &heard)
+                Target.store(value, index: index, in: &heard, now: now)
             }
             let update = RREF.parse(data)
             if update.isEmpty { continue }

@@ -65,6 +65,7 @@ enum DataRef: Int32, CaseIterable {
     case innerMarker
     case latitude
     case longitude
+    case elevation
     case trueHeading
     case magHeading
     case rpm
@@ -84,6 +85,37 @@ enum DataRef: Int32, CaseIterable {
     case togaStatus, gpsFailure
     case com2Active, com2Standby, nav2Active, nav2Standby
     case micSelect, listenCom1, listenCom2, listenNav1, listenNav2, listenDME, listenMarker
+
+    // Extended IFR / Garmin G500 TXi / GFC 500 / GTX 345 / Failure datarefs
+    case altitudeHoldFt
+    case backCourseMode
+    case radioAltitude
+    case turnRate
+    case transponderLight
+    case transponderIdent
+    case nav1Hdef
+    case nav1Vdef
+    case nav1HasGs
+    case nav1HasDme
+    case nav2HasDme
+    case nav1DmeDist
+    case nav2DmeDist
+    case nav1Obs
+    case nav2Obs
+    case markerSens
+    case failPitot
+    case failStatic
+    case failAhars
+    case failHeading
+    case failNav1
+    case failNav2
+    case failCom1
+    case failCom2
+    case failXpndr
+    case failBus1
+    case failServo
+    case elevatorTrim
+    case elevatorTrimDir
 
     var path: String {
         switch self {
@@ -150,6 +182,7 @@ enum DataRef: Int32, CaseIterable {
         case .innerMarker: return "sim/cockpit2/radios/indicators/over_inner_marker"
         case .latitude: return "sim/flightmodel/position/latitude"
         case .longitude: return "sim/flightmodel/position/longitude"
+        case .elevation: return "sim/flightmodel/position/elevation"
         case .trueHeading: return "sim/flightmodel/position/true_psi"
         case .magHeading: return "sim/flightmodel/position/mag_psi"
         case .rpm: return "sim/cockpit2/engine/indicators/engine_speed_rpm[0]"
@@ -192,6 +225,66 @@ enum DataRef: Int32, CaseIterable {
         case .fuelRight: return "sim/cockpit2/fuel/fuel_quantity[1]"
         case .volts: return "sim/cockpit2/electrical/bus_volts[0]"
         case .groundTrack: return "sim/cockpit2/gauges/indicators/ground_track_mag_pilot"
+        case .altitudeHoldFt: return "sim/cockpit2/autopilot/altitude_hold_ft"
+        case .backCourseMode: return "sim/cockpit2/autopilot/backcourse_status"
+        case .radioAltitude: return "sim/cockpit2/gauges/indicators/radio_altimeter_height_ft_pilot"
+        case .turnRate: return "sim/cockpit2/gauges/indicators/turn_rate_heading_deg_pilot"
+        case .transponderLight: return "sim/cockpit2/radios/indicators/transponder_light"
+        case .transponderIdent: return "sim/cockpit/radios/transponder_id"
+        case .nav1Hdef: return "sim/cockpit2/radios/indicators/nav1_hdef_dots_pilot"
+        case .nav1Vdef: return "sim/cockpit2/radios/indicators/nav1_vdef_dots_pilot"
+        case .nav1HasGs: return "sim/cockpit2/radios/indicators/nav1_display_vertical"
+        case .nav1HasDme: return "sim/cockpit2/radios/indicators/nav1_has_dme"
+        case .nav2HasDme: return "sim/cockpit2/radios/indicators/nav2_has_dme"
+        case .nav1DmeDist: return "sim/cockpit2/radios/indicators/nav1_dme_distance_nm"
+        case .nav2DmeDist: return "sim/cockpit2/radios/indicators/nav2_dme_distance_nm"
+        case .nav1Obs: return "sim/cockpit2/radios/actuators/nav1_obs_deg_mag_pilot"
+        case .nav2Obs: return "sim/cockpit2/radios/actuators/nav2_obs_deg_mag_pilot"
+        case .markerSens: return "sim/cockpit2/radios/actuators/audio_marker_sens"
+        case .failPitot: return "sim/operation/failures/rel_pitot"
+        case .failStatic: return "sim/operation/failures/rel_static"
+        case .failAhars: return "sim/operation/failures/rel_g_arhoriz"
+        case .failHeading: return "sim/operation/failures/rel_g_hdg"
+        case .failNav1: return "sim/operation/failures/rel_nav1"
+        case .failNav2: return "sim/operation/failures/rel_nav2"
+        case .failCom1: return "sim/operation/failures/rel_com1"
+        case .failCom2: return "sim/operation/failures/rel_com2"
+        case .failXpndr: return "sim/operation/failures/rel_xpndr"
+        case .failBus1: return "sim/operation/failures/rel_esys"
+        case .failServo: return "sim/operation/failures/rel_auto_servos"
+        case .elevatorTrim: return "sim/cockpit2/controls/elevator_trim"
+        case .elevatorTrimDir: return "sim/cockpit2/autopilot/pitch_trim_direction"
+        }
+    }
+
+    /// Tiered subscription rates keep flight instruments smooth without flooding UDP.
+    var hertz: Int32 {
+        switch self {
+        case .pitch, .roll, .airspeed, .altitude, .heading, .verticalSpeed, .slip, .turnRate,
+             .directorPitch, .directorRoll, .lateralDots, .verticalDots, .nav1Hdef, .nav1Vdef, .groundTrack:
+            return 30
+        case .latitude, .longitude, .elevation, .trueHeading, .magHeading, .groundSpeed, .trueAirspeed,
+             .baro, .selectedAltitude, .headingBug, .course, .source, .hasLateral, .hasVertical,
+             .fromTo, .hasDistance, .distance, .minutes, .autopilot, .director, .yawDamper,
+             .rollMode, .headingMode, .navMode, .gpsMode, .approachMode, .pitchMode, .altitudeMode,
+             .vsMode, .speedMode, .glideslopeMode, .togaStatus, .backCourseMode, .altitudeHoldFt,
+             .selectedVerticalSpeed, .selectedAirspeed, .radioAltitude, .nav1Bearing, .nav2Bearing,
+             .gpsBearing, .nav1Obs, .nav2Obs:
+            return 10
+        case .com1Active, .com1Standby, .nav1Active, .nav1Standby, .com2Active, .com2Standby,
+             .nav2Active, .nav2Standby, .squawk, .transponderMode, .transponderLight, .transponderIdent,
+             .micSelect, .listenCom1, .listenCom2, .listenNav1, .listenNav2, .listenDME, .listenMarker,
+             .markerSens, .outerMarker, .middleMarker, .innerMarker, .windFrom, .windSpeed,
+             .nav1Received, .nav2Received, .nav1HasGs, .nav1HasDme, .nav2HasDme, .nav1DmeDist, .nav2DmeDist,
+             .elevatorTrim, .elevatorTrimDir:
+            return 4
+        case .rpm, .manifold, .fuelFlow, .oilTemp, .oilPressure, .power, .fuelLeft, .fuelRight,
+             .volts, .cht1, .cht2, .cht3, .cht4, .cht5, .cht6, .egt1, .egt2, .egt3, .egt4, .egt5, .egt6,
+             .amps1, .amps2, .batteryAmps, .airTemp, .gpsFailure, .failPitot, .failStatic, .failAhars,
+             .failHeading, .failNav1, .failNav2, .failCom1, .failCom2, .failXpndr, .failBus1, .failServo:
+            return 2
+        case .vso, .vs1, .vfe, .vno, .vne, .maxPower, .hobbs:
+            return 1
         }
     }
 }
@@ -199,18 +292,21 @@ enum DataRef: Int32, CaseIterable {
 /// Buttons pressed in X-Plane with a UDP "CMND" message.
 enum XCommand: String {
     case autopilot = "sim/autopilot/servos_toggle"
+    case apDisconnect = "sim/autopilot/servos_off_any"
     case flightDirector = "sim/autopilot/fdir_toggle"
     case yawDamper = "sim/systems/yaw_damper_toggle"
     case level = "sim/autopilot/wing_leveler"
     case heading = "sim/autopilot/heading"
     case nav = "sim/autopilot/NAV"
     case approach = "sim/autopilot/approach"
+    case backCourse = "sim/autopilot/back_course"
     case indicatedAirspeed = "sim/autopilot/level_change"
     case verticalSpeed = "sim/autopilot/vertical_speed"
     case altitude = "sim/autopilot/altitude_hold"
     case noseUp = "sim/autopilot/nose_up"
     case noseDown = "sim/autopilot/nose_down"
     case goAround = "sim/autopilot/take_off_go_around"
+    case cws = "sim/autopilot/control_wheel_steer"
     case swapCom1 = "sim/radios/com1_standy_flip"
     case swapNav1 = "sim/radios/nav1_standy_flip"
     case swapCom2 = "sim/radios/com2_standy_flip"
@@ -283,6 +379,9 @@ enum RREF {
 struct Target: Equatable {
     var lat = 0.0, lon = 0.0
     var elevation = 0.0         // metres above sea level
+    var verticalSpeed = 0.0     // fpm (estimated from elevation delta)
+    var track: Double?          // degrees true (estimated from position delta)
+    var lastTime: TimeInterval = 0
 
     var isThere: Bool { lat != 0 || lon != 0 }
     var point: GeoPoint { GeoPoint(lat: lat, lon: lon) }
@@ -297,13 +396,30 @@ struct Target: Equatable {
         }
     }
 
-    static func store(_ value: Double, index: Int32, in targets: inout [Int: Target]) {
+    static func store(_ value: Double, index: Int32, in targets: inout [Int: Target], now: TimeInterval) {
         let slot = Int(index - base) / 3, field = Int(index - base) % 3
         var target = targets[slot] ?? Target()
+        let prevPoint = target.point
+        let prevEle = target.elevation
+        let prevTime = target.lastTime
         switch field {
         case 0: target.lat = value
         case 1: target.lon = value
-        default: target.elevation = value
+        default:
+            target.elevation = value
+            if prevTime > 0 && now - prevTime >= 0.4 && target.isThere {
+                let dt = now - prevTime
+                let fpm = (target.elevation - prevEle) * 3.28084 / dt * 60
+                if abs(fpm) < 12000 {
+                    target.verticalSpeed = target.verticalSpeed * 0.6 + fpm * 0.4
+                }
+                if prevPoint.distance(to: target.point) > 0.005 {
+                    target.track = prevPoint.bearing(to: target.point)
+                }
+                target.lastTime = now
+            } else if prevTime == 0 {
+                target.lastTime = now
+            }
         }
         targets[slot] = target
     }

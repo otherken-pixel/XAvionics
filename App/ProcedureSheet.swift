@@ -157,8 +157,14 @@ extension GTNView {
             let legs = procedures.legs(kind, name, transition: procTransition == "Vectors" ? nil : procTransition,
                                        runway: procRunway, database: navigator.database,
                                        variation: navigator.variation)
+            let locFreq = legs.compactMap { $0.leg?.localizer }.first
+            let locIdent = legs.compactMap { $0.leg?.localizerIdent }.first
             ScrollView {
                 VStack(spacing: 4) {
+                    if let locFreq {
+                        Text(String(format: "Localizer %@  %.2f MHz (auto-loads to NAV STBY)", locIdent ?? "", Double(locFreq) / 100))
+                            .font(.subheadline).foregroundStyle(.green).padding(.bottom, 4)
+                    }
                     ForEach(Array(legs.enumerated()), id: \.offset) { _, leg in
                         HStack {
                             Text(leg.ident).font(.system(size: 22, weight: .bold)).foregroundStyle(.cyan)

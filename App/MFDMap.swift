@@ -12,8 +12,15 @@ struct MapData: Sendable {
     struct Airspace: Sendable {
         let kind: String
         let name: String
+        let floor: String
+        let ceiling: String
         let corners: [GeoPoint]
         let south, north, west, east: Double
+
+        var altitudeSummary: String {
+            if floor.isEmpty && ceiling.isEmpty { return "" }
+            return "\(floor.isEmpty ? "SFC" : floor) – \(ceiling.isEmpty ? "UNL" : ceiling)"
+        }
     }
 
     var airways: [Airway] = []
@@ -34,16 +41,26 @@ struct MapData: Sendable {
                                        to: GeoPoint(lat: c, lon: d), name: String(f[5])))
         }
         for line in lines("airspaces") {
-            let parts = line.split(separator: ",", maxSplits: 2)
-            guard parts.count == 3 else { continue }
-            let corners = parts[2].split(separator: " ").compactMap { pair -> GeoPoint? in
+            // Backwards-compatible with both 3-field (kind,name,pts) and 5-field (kind,name,floor,ceiling,pts).
+            let parts5 = line.split(separator: ",", maxSplits: 4, omittingEmptySubsequences: false)
+            let kind: String, name: String, floor: String, ceiling: String, ptsRaw: Substring
+            if parts5.count == 5 && parts5[4].contains(":") {
+                kind = String(parts5[0]); name = String(parts5[1])
+                floor = String(parts5[2]); ceiling = String(parts5[3]); ptsRaw = parts5[4]
+            } else {
+                let parts3 = line.split(separator: ",", maxSplits: 2)
+                guard parts3.count == 3 else { continue }
+                kind = String(parts3[0]); name = String(parts3[1])
+                floor = ""; ceiling = ""; ptsRaw = parts3[2]
+            }
+            let corners = ptsRaw.split(separator: " ").compactMap { pair -> GeoPoint? in
                 let p = pair.split(separator: ":")
                 guard p.count == 2, let lat = Double(p[0]), let lon = Double(p[1]) else { return nil }
                 return GeoPoint(lat: lat, lon: lon)
             }
             guard let first = corners.first else { continue }
             let lats = corners.map(\.lat), lons = corners.map(\.lon)
-            data.airspaces.append(Airspace(kind: String(parts[0]), name: String(parts[1]), corners: corners,
+            data.airspaces.append(Airspace(kind: kind, name: name, floor: floor, ceiling: ceiling, corners: corners,
                                            south: lats.min() ?? first.lat, north: lats.max() ?? first.lat,
                                            west: lons.min() ?? first.lon, east: lons.max() ?? first.lon))
         }
@@ -86,30 +103,45 @@ struct Projection {
     }
 }
 
-/// The moving map page.
+/// The moving map page (shared by G500 TXi MFD and GTN 650Xi).
 struct MFDMap: View {
     @ObservedObject var navigator: Navigator
     @ObservedObject var computer: EngineComputer
     let values: [DataRef: Double]
     let isLive: Bool
     let data: MapData
+    var traffic: [Int: Target] = [:]
+    var book: AirportBook = AirportBook()
+    var set: ((DataRef, Double) -> Void)? = nil
     let openInfo: (Waypoint) -> Void
 
     @AppStorage("mapRange") private var range = 20.0
     @AppStorage("mapOrientation") private var orientation = Orientation.heading
     @AppStorage("mapNorthUpAbove") private var northUpAbove = 0.0   // nm; 0 is off
+    @AppStorage("mapAutoZoom") private var autoZoom = false
     @AppStorage("mapDetail") private var detail = 4
     @AppStorage("mapAirways") private var airwaysShown = AirwayShown.off
     @AppStorage("mapAirspaces") private var airspacesShown = true
+    @AppStorage("mapTraffic") private var trafficShown = true
     @AppStorage("mapTrackVector") private var trackVector = false
     @AppStorage("mapAltitudeArc") private var altitudeArc = true
     @AppStorage("mapFuelRing") private var fuelRing = false
     @AppStorage("mapConstraints") private var constraints = true
+    @AppStorage("mapRunwayExt") private var runwayExt = true
     @AppStorage("mapTopo") private var topo = true
+    @AppStorage("mapTerrain") private var terrainShown = false
+    @AppStorage("mapNexrad") private var nexradShown = false
+    @AppStorage("mapMetars") private var metarsShown = true
+
+    @ObservedObject private var terrain = TerrainStore.shared
+    @ObservedObject private var weather = WeatherOverlayStore.shared
+    @ObservedObject private var glide = SmartGlide.shared
+    @State private var runways = RunwayDatabase.empty
+    @State private var terrainOverlay: UIImage?
+    @State private var lastTerrainKey = ""
 
     private enum Flyout { case none, menu, setup }
     @State private var flyout = Flyout.none
-    /// Set while the map is panned away from the aircraft.
     @State private var panned: GeoPoint?
     @State private var dragFrom: GeoPoint?
     @State private var pinchFrom: Double?
@@ -121,23 +153,28 @@ struct MFDMap: View {
 
     private var heading: Double { values[.trueHeading] ?? 0 }
     private var track: Double {
-        // The dataref is magnetic; the map is drawn in true degrees.
         guard (values[.groundSpeed] ?? 0) > 5, let magnetic = values[.groundTrack] else { return heading }
         return normalized(magnetic + navigator.variation)
     }
 
+    /// Auto Zoom dynamically picks a sensible range to keep the active waypoint in view.
+    private var activeRange: Double {
+        guard autoZoom, panned == nil, let dist = navigator.guidance?.distance else { return range }
+        let wanted = max(2.0, min(80.0, dist * 1.4))
+        return Self.ranges.first { $0 >= wanted } ?? range
+    }
+
     private var effective: Orientation {
-        northUpAbove > 0 && range >= northUpAbove ? .north : orientation
+        northUpAbove > 0 && activeRange >= northUpAbove ? .north : orientation
     }
 
     private func projection(_ size: CGSize) -> Projection? {
         guard let ship = panned ?? navigator.position else { return nil }
         let rotation = effective == .north ? 0 : effective == .heading ? heading : track
-        // Track and heading up put the aircraft low, to show what is ahead.
         let low = effective != .north && panned == nil
         return Projection(middle: ship,
                           anchor: CGPoint(x: size.width / 2, y: size.height * (low ? 0.7 : 0.5)),
-                          scale: size.height / 2 / range, rotation: rotation)
+                          scale: size.height / 2 / activeRange, rotation: rotation)
     }
 
     var body: some View {
@@ -150,21 +187,55 @@ struct MFDMap: View {
                     } else {
                         Color.black
                     }
+                    if terrainShown, let img = terrainOverlay {
+                        Image(uiImage: img)
+                            .interpolation(.medium)
+                            .resizable()
+                            .frame(width: space.size.width, height: space.size.height)
+                            .allowsHitTesting(false)
+                    }
                     canvas
                         .gesture(pan(space.size))
                         .simultaneousGesture(pinch)
                         .onTapGesture { tap($0, space.size) }
-                    Text(effective.rawValue).font(.caption.bold()).padding(6)
-                        .background(.black.opacity(0.7)).padding(8)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(effective.rawValue + (autoZoom ? " · AUTO" : "")).font(.caption.bold()).padding(6)
+                            .background(.black.opacity(0.75))
+                        if nexradShown {
+                            HStack(spacing: 4) {
+                                Text(weather.radarAgeText()).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                                ForEach([Color.green, .yellow, .red, magenta], id: \.self) { c in
+                                    Rectangle().fill(c).frame(width: 8, height: 8)
+                                }
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        if glide.isActive {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("SMART GLIDE · Vg 88 KT").font(.system(size: 11, weight: .bold)).foregroundStyle(.black)
+                                if let best = glide.bestAirport {
+                                    Text("BEST: \(best.airport.ident)  \(String(format: "%.1fnm", best.distanceNM))  +\(Int(best.marginFt))ft")
+                                        .font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(.black)
+                                } else {
+                                    Text("No reachable runway within glide").font(.system(size: 11)).foregroundStyle(.black)
+                                }
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(Color.green, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    .padding(8)
                     VStack(alignment: .trailing) {
-                        key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 90)
+                        key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 82)
+                            .padding(.top, 28)
                         if panned != nil {
-                            key("Back") { panned = nil }.frame(width: 90)
+                            key("Back") { panned = nil }.frame(width: 82)
                         }
                         Spacer()
                         HStack(spacing: 6) {
-                            key("Out") { step(1) }.frame(width: 70)
-                            key("In") { step(-1) }.frame(width: 70)
+                            key("Out") { autoZoom = false; step(1) }.frame(width: 70)
+                            key("In") { autoZoom = false; step(-1) }.frame(width: 70)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
@@ -175,6 +246,48 @@ struct MFDMap: View {
             if flyout == .menu { menu }
             if flyout == .setup { setup }
         }
+        .task {
+            runways = await Task.detached { RunwayDatabase.load() }.value
+        }
+        .onAppear {
+            updateTerrainOverlay()
+            if metarsShown, let ship = panned ?? navigator.position { weather.ensureMetars(around: ship, rangeNM: activeRange) }
+        }
+        .onChange(of: metarsShown) { _, on in
+            if on, let ship = panned ?? navigator.position { weather.ensureMetars(around: ship, rangeNM: activeRange) }
+        }
+        .onChange(of: terrainShown) { _, _ in updateTerrainOverlay(force: true) }
+        .onChange(of: terrain.revision) { _, _ in updateTerrainOverlay(force: true) }
+        .onChange(of: activeRange) { _, _ in updateTerrainOverlay(force: true) }
+        .onChange(of: effective) { _, _ in updateTerrainOverlay(force: true) }
+        .onChange(of: Int((values[.altitude] ?? 0) / 100)) { _, _ in
+            updateTerrainOverlay()
+            if glide.isActive { glide.update(navigator: navigator, book: book, runways: runways, values: values) }
+        }
+        .onChange(of: Int((values[.trueHeading] ?? 0) / 8)) { _, _ in updateTerrainOverlay() }
+    }
+
+    private func updateTerrainOverlay(force: Bool = false) {
+        guard terrainShown, let ship = panned ?? navigator.position else {
+            if !terrainShown { terrainOverlay = nil }
+            return
+        }
+        terrain.ensureRegion(around: ship, radiusNM: max(25, activeRange * 1.1))
+        let altFt = values[.elevation].map { $0 * 3.28084 } ?? (values[.altitude] ?? 0)
+        let rot = effective == .north ? 0 : effective == .heading ? heading : track
+        let anchorY = (effective != .north && panned == nil) ? 0.7 : 0.5
+        let key = "\(Int(ship.lat * 100))_\(Int(ship.lon * 100))_\(Int(altFt / 100))_\(Int(rot / 8))_\(Int(activeRange))_\(terrain.revision)"
+        guard force || key != lastTerrainKey else { return }
+        lastTerrainKey = key
+        let rng = activeRange
+        Task.detached(priority: .utility) {
+            let res = TerrainStore.shared.renderTAWSRaster(
+                center: ship, aircraftAltFt: altFt, rangeNM: rng,
+                rotationDegTrue: rot, anchorYFraction: anchorY,
+                pixelSize: 140, overlayMode: true
+            )
+            await MainActor.run { self.terrainOverlay = res.image }
+        }
     }
 
     // MARK: - Gestures
@@ -184,7 +297,6 @@ struct MFDMap: View {
             .onChanged { drag in
                 guard let now = projection(size) else { return }
                 if dragFrom == nil {
-                    // Start from what is in the middle of the screen.
                     dragFrom = now.point(CGPoint(x: size.width / 2, y: size.height / 2))
                 }
                 guard let from = dragFrom else { return }
@@ -199,6 +311,7 @@ struct MFDMap: View {
     private var pinch: some Gesture {
         MagnifyGesture()
             .onChanged { value in
+                autoZoom = false
                 let start = pinchFrom ?? range
                 pinchFrom = start
                 let wanted = start / Double(value.magnification)
@@ -233,32 +346,27 @@ struct MFDMap: View {
     private var banner: some View {
         let waypoint = tapped[choice % tapped.count]
         let ship = navigator.position
-        let speed = values[.groundSpeed] ?? 0
-        HStack(spacing: 14) {
-            Text(waypoint.ident).font(.title2.bold().monospaced()).foregroundStyle(.cyan)
-            Text(waypoint.kind).foregroundStyle(.gray)
+        HStack(spacing: 8) {
+            Text(waypoint.ident).font(.headline.bold().monospaced()).foregroundStyle(.cyan)
             if let ship {
                 let distance = ship.distance(to: waypoint.point)
-                Text(String(format: "BRG %03.0f°", normalized(ship.bearing(to: waypoint.point) - navigator.variation)))
-                Text(String(format: "DIS %.1f nm", distance))
-                if speed > 30 {
-                    let seconds = Int(distance / speed * 3600)
-                    Text(String(format: "ETE %d:%02d", seconds / 60, seconds % 60))
-                }
+                Text(String(format: "%03.0f° %.1fnm", normalized(ship.bearing(to: waypoint.point) - navigator.variation), distance))
+                    .font(.subheadline)
             }
-            if tapped.count > 1 { key("Next") { choice += 1 }.frame(width: 80) }
+            if tapped.count > 1 { key("Next") { choice += 1 }.frame(width: 60) }
             key("Info") {
                 openInfo(waypoint)
                 tapped = []
             }
-            .frame(width: 80)
-            key("✕") { tapped = [] }.frame(width: 50)
+            .frame(width: 64)
+            key("✕") { tapped = [] }.frame(width: 40)
         }
+        .lineLimit(1).minimumScaleFactor(0.65)
         .monospacedDigit()
-        .padding(10)
+        .padding(8)
         .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 10))
         .padding(.leading, 8)
-        .padding(.top, 40)
+        .padding(.top, 38)
     }
 
     private var menu: some View {
@@ -266,16 +374,19 @@ struct MFDMap: View {
             VStack(spacing: 6) {
                 Text("Map Menu").font(.headline)
                 key("TOPO", lit: topo) { topo.toggle() }
-                key("TERRAIN", enabled: false) {}
+                key("TRAFFIC", lit: trafficShown) { trafficShown.toggle() }
                 key("AIRWAYS: \(airwaysShown.rawValue)", lit: airwaysShown != .off) {
                     let all = AirwayShown.allCases
                     airwaysShown = all[(all.firstIndex(of: airwaysShown)! + 1) % all.count]
                 }
                 key("AIRSPACES", lit: airspacesShown) { airspacesShown.toggle() }
-                key("CHARTS", enabled: false) {}
-                key("TRAFFIC", enabled: false) {}
-                key("RADAR", enabled: false) {}
-                key("NEXRAD", enabled: false) {}
+                key("TERRAIN", lit: terrainShown) { terrainShown.toggle() }
+                key("NEXRAD", lit: nexradShown) { nexradShown.toggle() }
+                key("METAR DOTS", lit: metarsShown) { metarsShown.toggle() }
+                key("SMART GLIDE", lit: glide.isActive) {
+                    glide.toggle(navigator: navigator, book: book, runways: runways,
+                                 values: values, set: { set?($0, $1) })
+                }
                 Text("Map Detail \(detail)").font(.subheadline)
                 Slider(value: Binding(get: { Double(detail) }, set: { detail = Int($0.rounded()) }),
                        in: 1...4, step: 1)
@@ -299,18 +410,25 @@ struct MFDMap: View {
                     let choices: [Double] = [0, 20, 40, 80, 160]
                     northUpAbove = choices[((choices.firstIndex(of: northUpAbove) ?? 0) + 1) % choices.count]
                 }
-                key("Auto Zoom", enabled: false) {}
+                key("Auto Zoom", lit: autoZoom) { autoZoom.toggle() }
                 key("Track Vector", lit: trackVector) { trackVector.toggle() }
                 key("Fuel Range Ring", lit: fuelRing) { fuelRing.toggle() }
-                key("Selected ALT Range Arc", lit: altitudeArc) { altitudeArc.toggle() }
+                key("Selected ALT Arc", lit: altitudeArc) { altitudeArc.toggle() }
                 key("Altitude Constraints", lit: constraints) { constraints.toggle() }
+                key("Runway Centerline", lit: runwayExt) { runwayExt.toggle() }
                 key("Restore Defaults") {
                     orientation = .heading
                     northUpAbove = 0
+                    autoZoom = false
                     trackVector = false
                     fuelRing = false
                     altitudeArc = true
                     constraints = true
+                    runwayExt = true
+                    trafficShown = true
+                    topo = true
+                    airwaysShown = .off
+                    airspacesShown = true
                     detail = 4
                 }
                 key("Back") { flyout = .menu }
@@ -341,11 +459,58 @@ struct MFDMap: View {
     private var canvas: some View {
         Canvas { context, size in
             guard let map = projection(size), let ship = navigator.position else { return }
+            let curRange = activeRange
             let visible = CGRect(origin: .zero, size: size).insetBy(dx: -20, dy: -20)
-            let reach = range * Double(max(size.width, size.height) / size.height) * 2
+            let reach = curRange * Double(max(size.width, size.height) / size.height) * 2
             let dLat = reach / 60, dLon = dLat / max(cos(map.middle.lat.radians), 0.2)
 
-            if airspacesShown && range <= 80 {
+            // Live CONUS NEXRAD precipitation radar overlay
+            if nexradShown {
+                let _ = weather.radarRevision
+                for tile in weather.activeRadarTiles(around: map.middle, rangeNM: curRange) {
+                    let nw = map.screen(tile.nw)
+                    let ne = map.screen(GeoPoint(lat: tile.nw.lat, lon: tile.se.lon))
+                    let sw = map.screen(GeoPoint(lat: tile.se.lat, lon: tile.nw.lon))
+                    let tileW = hypot(ne.x - nw.x, ne.y - nw.y)
+                    let tileH = hypot(sw.x - nw.x, sw.y - nw.y)
+                    if tileW > 4 && tileH > 4 {
+                        let angle = atan2(ne.y - nw.y, ne.x - nw.x)
+                        var rc = context
+                        rc.translateBy(x: nw.x, y: nw.y)
+                        rc.rotate(by: .radians(angle))
+                        rc.opacity = 0.68
+                        rc.draw(Image(uiImage: tile.image), in: CGRect(x: 0, y: 0, width: tileW, height: tileH))
+                    }
+                }
+            }
+
+            // Live AviationWeather.gov METAR flight-category dots (VFR/MVFR/IFR/LIFR)
+            if metarsShown && curRange <= 160 {
+                for st in weather.metars {
+                    let pt = map.screen(st.point)
+                    guard visible.contains(pt) else { continue }
+                    let r: Double = 5.5
+                    let dot = Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2))
+                    context.fill(dot, with: .color(st.color))
+                    context.stroke(dot, with: .color(.black), lineWidth: 1.5)
+                }
+            }
+
+            // Garmin Smart Glide wind-compensated glide range ring & best airport highlight
+            if glide.isActive && glide.ringPoints.count >= 3 {
+                var ring = Path()
+                ring.addLines(glide.ringPoints.map(map.screen))
+                ring.closeSubpath()
+                context.fill(ring, with: .color(Color.green.opacity(0.10)))
+                context.stroke(ring, with: .color(Color.green), style: StrokeStyle(lineWidth: 2.2, dash: [8, 5]))
+                if let best = glide.bestAirport {
+                    let bp = map.screen(best.airport.point)
+                    let hl = Path(ellipseIn: CGRect(x: bp.x - 14, y: bp.y - 14, width: 28, height: 28))
+                    context.stroke(hl, with: .color(.green), lineWidth: 3)
+                }
+            }
+
+            if airspacesShown && curRange <= 80 {
                 for space in data.airspaces {
                     if space.south > map.middle.lat + dLat || space.north < map.middle.lat - dLat
                         || space.west > map.middle.lon + dLon || space.east < map.middle.lon - dLon { continue }
@@ -356,10 +521,18 @@ struct MFDMap: View {
                         : space.kind == "D" ? .cyan : .yellow
                     context.stroke(path, with: .color(color.opacity(0.8)),
                                    style: StrokeStyle(lineWidth: 2, dash: space.kind == "D" ? [7, 5] : []))
+                    if curRange <= 40 && !space.altitudeSummary.isEmpty {
+                        let mid = map.screen(GeoPoint(lat: (space.north + space.south) / 2,
+                                                      lon: (space.east + space.west) / 2))
+                        if visible.contains(mid) {
+                            context.draw(Text(space.altitudeSummary).font(.system(size: 10)).foregroundColor(color),
+                                         at: mid)
+                        }
+                    }
                 }
             }
 
-            if airwaysShown != .off && range <= 160 {
+            if airwaysShown != .off && curRange <= 160 {
                 for airway in data.airways {
                     if airwaysShown == .low && airway.high || airwaysShown == .high && !airway.high { continue }
                     let a = map.screen(airway.from), b = map.screen(airway.to)
@@ -370,22 +543,22 @@ struct MFDMap: View {
                     path.addLine(to: b)
                     let color: Color = airway.high ? .green : .gray
                     context.stroke(path, with: .color(color.opacity(0.7)), lineWidth: 1)
-                    if range <= 40 {
+                    if curRange <= 40 {
                         context.draw(Text(airway.name).font(.caption2).foregroundColor(color),
                                      at: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2))
                     }
                 }
             }
 
-            // Airports and navaids. Map Detail and range thin them out.
-            var shortest = range <= 10 ? 0 : range <= 40 ? 3000 : range <= 80 ? 5000 : 8000
+            // Airports and navaids.
+            var shortest = curRange <= 10 ? 0 : curRange <= 40 ? 3000 : curRange <= 80 ? 5000 : 8000
             if detail == 2 { shortest = max(shortest, 5000) }
             if detail == 1 { shortest = max(shortest, 8000) }
             for waypoint in navigator.database.nearby(map.middle, radius: reach) {
                 let isAirport = waypoint.type == "A"
                 if isAirport && (waypoint.runway ?? 0) < shortest { continue }
-                if waypoint.type == "N" && (range > 40 || detail < 4) { continue }
-                if waypoint.type == "V" && (detail == 1 || range > 160) { continue }
+                if waypoint.type == "N" && (curRange > 40 || detail < 4) { continue }
+                if waypoint.type == "V" && (detail == 1 || curRange > 160) { continue }
                 let at = map.screen(waypoint.point)
                 if !visible.contains(at) { continue }
                 let color: Color = isAirport ? .cyan : .green
@@ -397,10 +570,15 @@ struct MFDMap: View {
 
             drawPlan(context, map)
 
-            let own = map.screen(ship)
-            drawRings(context, map, own, size)
+            // Traffic Overlay on Moving Map!
+            if trafficShown && curRange <= 40 {
+                drawTraffic(context, map, ship: ship, visible: visible)
+            }
 
-            // The aircraft.
+            let own = map.screen(ship)
+            drawRings(context, map, own, size, curRange: curRange)
+
+            // Own aircraft.
             var plane = context
             plane.translateBy(x: own.x, y: own.y)
             plane.rotate(by: .degrees(heading - map.rotation))
@@ -417,16 +595,59 @@ struct MFDMap: View {
         .contentShape(Rectangle())
     }
 
-    /// Active leg magenta, legs still to fly white, legs behind gray.
+    private func drawTraffic(_ context: GraphicsContext, _ map: Projection, ship: GeoPoint, visible: CGRect) {
+        let ownAlt = values[.altitude] ?? 0
+        for target in traffic.values {
+            let miles = ship.distance(to: target.point)
+            guard miles < 25 else { continue }
+            let at = map.screen(target.point)
+            guard visible.contains(at) else { continue }
+            let feet = target.elevation * 3.28084 - ownAlt
+            let close = miles < 1.5 && abs(feet) < 800
+            let color: Color = close ? .yellow : .cyan
+            var shape = Path()
+            if close {
+                shape.addEllipse(in: CGRect(x: at.x - 6, y: at.y - 6, width: 12, height: 12))
+            } else {
+                shape.addLines([CGPoint(x: at.x, y: at.y - 6), CGPoint(x: at.x + 6, y: at.y),
+                                CGPoint(x: at.x, y: at.y + 6), CGPoint(x: at.x - 6, y: at.y)])
+                shape.closeSubpath()
+            }
+            if miles < 6 && abs(feet) < 1200 { context.fill(shape, with: .color(color)) }
+            context.stroke(shape, with: .color(color), lineWidth: 1.5)
+            let arrow = target.verticalSpeed >= 500 ? "↑" : target.verticalSpeed <= -500 ? "↓" : ""
+            context.draw(Text(String(format: "%+03.0f%@", feet / 100, arrow))
+                .font(.system(size: 10, weight: .bold)).foregroundColor(color),
+                         at: CGPoint(x: at.x, y: at.y + (feet < 0 ? 13 : -13)))
+        }
+    }
+
+    /// Active leg magenta, legs still to fly white, legs behind gray, plus TOD/BOD & extended centerline.
     private func drawPlan(_ context: GraphicsContext, _ map: Projection) {
         let plan = navigator.plan
         let active = navigator.offPlan == nil ? navigator.active : nil
+
+        // Extended runway centerline (5 NM dashed white line) for loaded approach runway!
+        if runwayExt, let mapIdx = plan.firstIndex(where: { $0.leg?.role == .map }),
+           mapIdx > 0, let course = plan[mapIdx].leg?.course {
+            let rwyPt = plan[mapIdx].point
+            let extPt = rwyPt.moved(5.0, course: normalized(course + navigator.variation + 180))
+            var extPath = Path()
+            extPath.move(to: map.screen(rwyPt))
+            extPath.addLine(to: map.screen(extPt))
+            context.stroke(extPath, with: .color(.white.opacity(0.65)),
+                           style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+        }
+
         if plan.count > 1 {
             for index in 1..<plan.count {
                 var path = Path()
                 path.move(to: map.screen(plan[index - 1].point))
                 path.addLine(to: map.screen(plan[index].point))
-                context.stroke(path, with: .color(active.map { index < $0 } == true ? .gray : .white), lineWidth: 2)
+                let missed = plan[index].leg?.missed == true
+                let color: Color = missed ? .cyan.opacity(0.75) : (active.map { index < $0 } == true ? .gray : .white)
+                context.stroke(path, with: .color(color),
+                               style: StrokeStyle(lineWidth: 2, dash: missed ? [5, 5] : []))
             }
         }
         if let pattern = navigator.pattern {
@@ -448,36 +669,52 @@ struct MFDMap: View {
             context.fill(Path(ellipseIn: CGRect(x: at.x - 4, y: at.y - 4, width: 8, height: 8)),
                          with: .color(color))
             var label = waypoint.ident
-            if constraints, let altitude = waypoint.leg?.altitude { label += " \(Int(altitude))" }
+            if constraints, let c = navigator.shownConstraint(waypoint) { label += " \(Int(c.altitude))" }
             context.draw(Text(label).font(.caption.bold()).foregroundColor(color),
                          at: CGPoint(x: at.x, y: at.y - 14))
         }
+
+        // Authentic Garmin VNAV TOD & BOD markers on the flight plan line!
+        if navigator.vnavOn, let vpath = navigator.vertical {
+            if let tod = vpath.todPoint {
+                let p = map.screen(tod)
+                context.fill(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)),
+                             with: .color(.white))
+                context.stroke(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)),
+                               with: .color(magenta), lineWidth: 2)
+                context.draw(Text("TOD").font(.caption2.bold()).foregroundColor(.white),
+                             at: CGPoint(x: p.x + 22, y: p.y))
+            }
+            if let bod = vpath.bodPoint {
+                let p = map.screen(bod)
+                context.stroke(Path(ellipseIn: CGRect(x: p.x - 7, y: p.y - 7, width: 14, height: 14)),
+                               with: .color(magenta), lineWidth: 2)
+            }
+        }
     }
 
-    private func drawRings(_ context: GraphicsContext, _ map: Projection, _ own: CGPoint, _ size: CGSize) {
+    private func drawRings(_ context: GraphicsContext, _ map: Projection, _ own: CGPoint, _ size: CGSize, curRange: Double) {
         func circle(_ radius: Double) -> Path {
             Path(ellipseIn: CGRect(x: own.x - radius, y: own.y - radius, width: radius * 2, height: radius * 2))
         }
-        // NAV range ring: the range shown is its radius.
-        let ring = range / 2 * map.scale
+        let ring = curRange / 2 * map.scale
         context.stroke(circle(ring), with: .color(.gray.opacity(0.6)), lineWidth: 1)
         let north = (-map.rotation).radians
         context.draw(Text("N").font(.headline).foregroundColor(.white),
                      at: CGPoint(x: own.x + sin(north) * ring, y: own.y - cos(north) * ring))
-        context.draw(Text(String(format: "%g nm", range / 2)).font(.caption.bold()).foregroundColor(.cyan),
+        context.draw(Text(String(format: "%g nm", curRange / 2)).font(.caption.bold()).foregroundColor(.cyan),
                      at: CGPoint(x: own.x - ring * 0.707, y: own.y - ring * 0.707))
 
         let speed = values[.groundSpeed] ?? 0
         let ahead = (track - map.rotation).radians
         if trackVector && speed > 30 {
-            let length = speed / 60 * map.scale  // one minute ahead
+            let length = speed / 60 * map.scale
             var path = Path()
             path.move(to: own)
             path.addLine(to: CGPoint(x: own.x + sin(ahead) * length, y: own.y - cos(ahead) * length))
             context.stroke(path, with: .color(.cyan), lineWidth: 2)
         }
 
-        // Where the selected altitude will be reached.
         if altitudeArc, speed > 30, let selected = values[.selectedAltitude],
            let altitude = values[.altitude], let climb = values[.verticalSpeed],
            abs(climb) > 200, (selected - altitude) / climb > 0, abs(selected - altitude) > 100 {
@@ -488,13 +725,12 @@ struct MFDMap: View {
             context.stroke(path, with: .color(.cyan), lineWidth: 3)
         }
 
-        // How far the fuel will go: the fuel computer's figure, or the tanks until one is entered.
         let tanks = values[.fuelLeft].flatMap { left in values[.fuelRight].map { (left + $0) / 2.72 } }
         if fuelRing, speed > 30, let flow = EngineComputer.gph(values), flow > 0.5,
            let gallons = computer.remaining ?? tanks {
             let miles = gallons / flow * speed
             context.stroke(circle(miles * map.scale), with: .color(.yellow), lineWidth: 2)
-            let reserve = max(miles - speed * 0.75, 0)   // 45 minutes left
+            let reserve = max(miles - speed * 0.75, 0)
             context.stroke(circle(reserve * map.scale), with: .color(.green),
                            style: StrokeStyle(lineWidth: 2, dash: [6, 6]))
         }

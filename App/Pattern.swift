@@ -1,6 +1,6 @@
 import Foundation
 
-/// A holding pattern or procedure turn, as a string of points flown in order.
+/// A holding pattern or procedure turn, as a string of smooth points flown in order.
 struct Pattern {
     /// The first and last points of each pass are the fix.
     var points: [GeoPoint]
@@ -19,7 +19,7 @@ struct Pattern {
 
     enum Entry: String { case direct = "Direct", teardrop = "Teardrop", parallel = "Parallel" }
 
-    /// The AIM sectors, from the heading on arriving at the fix. For right turns:
+    /// The AIM 5-3-8 sectors, from the heading on arriving at the fix. For right turns:
     /// parallel 70° to 180° past the inbound course, teardrop 180° to 250°,
     /// otherwise direct. Left turns mirror this.
     static func entry(heading: Double, inbound: Double, right: Bool) -> Entry {
@@ -30,40 +30,79 @@ struct Pattern {
         return .direct
     }
 
+    /// Generates smooth 180° semicircular turn points around `center`.
+    private static func halfTurn(center: GeoPoint, radius: Double, startBearing: Double, right: Bool) -> [GeoPoint] {
+        let dir = right ? 1.0 : -1.0
+        return [30.0, 60, 90, 120, 150, 180].map { step in
+            center.moved(radius, course: normalized(startBearing + dir * step))
+        }
+    }
+
     /// `inbound` and `heading` are true. `length` and `width` are nautical miles.
+    /// `windFrom` (true) and `windSpeed` (kt) optionally compensate outbound length for head/tailwind.
     static func hold(fix: GeoPoint, inbound: Double, right: Bool, length: Double, width: Double,
-                     heading: Double, once: Bool) -> Pattern {
+                     heading: Double, once: Bool, windFrom: Double? = nil, windSpeed: Double = 0,
+                     airspeed: Double = 110) -> Pattern {
         let side = right ? 90.0 : -90.0
         let outbound = normalized(inbound + 180)
-        let beside = fix.moved(width, course: normalized(inbound + side))
-        let far = beside.moved(length, course: outbound)
-        let back = fix.moved(length, course: outbound)
+        let radius = width / 2
+        // Wind-adjusted outbound distance so the inbound leg stays close to target time.
+        var adjustedLength = length
+        if let windFrom, windSpeed > 2, airspeed > 40 {
+            let headwindInbound = windSpeed * cos((windFrom - inbound).radians)
+            let ratio = max(0.6, min(1.5, (airspeed + headwindInbound) / max(airspeed - headwindInbound, 40)))
+            adjustedLength = max(1.0, length * ratio)
+        }
+
+        let outboundCenter = fix.moved(radius, course: normalized(inbound + side))
+        let farCenter = outboundCenter.moved(adjustedLength, course: outbound)
+        let back = fix.moved(adjustedLength, course: outbound)
         let entry = entry(heading: heading, inbound: inbound, right: right)
+
         var points = [fix]
         switch entry {
         case .direct:
             break
         case .teardrop:
-            // Out 30° into the holding side, then turn back to the inbound course.
-            points += [fix.moved(length * 1.15, course: normalized(outbound - (right ? 30 : -30))), back, fix]
+            // Out 30° into the holding side, then curve back onto the inbound course.
+            let tearEnd = fix.moved(adjustedLength * 1.1, course: normalized(outbound - (right ? 30 : -30)))
+            points += [tearEnd, back, fix]
         case .parallel:
-            // Out on the other side, then turn toward the holding side and come back.
-            let outside = fix.moved(width / 2, course: normalized(inbound - side))
-            points += [outside.moved(length, course: outbound), fix.moved(length / 2, course: outbound), fix]
+            // Out on the non-holding side, then turn into the holding side to intercept inbound.
+            let outside = fix.moved(radius * 0.6, course: normalized(inbound - side))
+            let parallelEnd = outside.moved(adjustedLength, course: outbound)
+            let intercept = fix.moved(adjustedLength * 0.65, course: outbound)
+            points += [parallelEnd, intercept, fix]
         }
+
         let loop = points.count - 1
-        points += [beside, far, back, fix]
+        // Smooth outbound 180° turn -> straight outbound -> smooth inbound 180° turn -> straight inbound to fix.
+        let outArc = halfTurn(center: outboundCenter, radius: radius,
+                              startBearing: normalized(inbound - side), right: right)
+        let inArc = halfTurn(center: farCenter, radius: radius,
+                             startBearing: normalized(inbound + side), right: right)
+        points += outArc + inArc + [fix]
         return Pattern(points: points, fix: fix, loop: once ? nil : loop, name: "\(entry.rawValue) entry")
     }
 
-    /// A 45°/180° procedure turn. `leg` is the published true heading of the 45° leg
-    /// flown outbound, and `right` the direction of the 180° turn that follows it.
-    static func procedureTurn(fix: GeoPoint, leg: Double, right: Bool, speed: Double) -> Pattern {
-        let outbound = normalized(leg + (right ? 45 : -45))
-        let out = fix.moved(max(speed / 40, 3), course: outbound)
-        let turn = out.moved(max(speed / 60, 1.5), course: leg)
-        // Rejoin the inbound course closer in, leaving room to get established.
-        let join = fix.moved(max(speed / 40, 3) * 0.8, course: outbound)
-        return Pattern(points: [fix, out, turn, join, fix], fix: fix, loop: nil, name: "Procedure turn")
+    /// A 45°/180° procedure turn.
+    /// Per ARINC 424 `PI`, `leg` IS the published true heading of the 45° outbound leg,
+    /// `inbound` is the published true final/inbound course, and `right` is the 180° turn direction.
+    static func procedureTurn(fix: GeoPoint, leg: Double, inbound: Double, right: Bool, speed: Double) -> Pattern {
+        let outbound = normalized(inbound + 180)
+        let outDist = max(speed / 50, 2.5)
+        let barbDist = max(speed / 60, 2.0)
+        let turnRadius = max(speed / 377.0, 0.5)  // standard-rate turn radius in NM
+
+        // Fly outbound along reciprocal of inbound, turn 45° onto `leg`, execute 180° turn, rejoin inbound.
+        let barbStart = fix.moved(outDist, course: outbound)
+        let barbEnd = barbStart.moved(barbDist, course: leg)
+        let turnSide = right ? 90.0 : -90.0
+        let turnCenter = barbEnd.moved(turnRadius, course: normalized(leg + turnSide))
+        let arc = halfTurn(center: turnCenter, radius: turnRadius,
+                           startBearing: normalized(leg - turnSide), right: right)
+        let rejoin = fix.moved(outDist * 0.85, course: outbound)
+        return Pattern(points: [fix, barbStart, barbEnd] + arc + [rejoin, fix],
+                       fix: fix, loop: nil, name: "Procedure turn")
     }
 }

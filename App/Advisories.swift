@@ -11,13 +11,30 @@ extension Navigator {
             now.append("GPS position lost. Do not use GPS for navigation.")
             if leg?.kind == .approach { now.append("Abort approach: GPS position lost.") }
         }
+        if (values[.failAhars] ?? 0) >= 6 { now.append("AHRS failure: cross-check GI 275 standby.") }
+        if (values[.failPitot] ?? 0) >= 6 || (values[.failStatic] ?? 0) >= 6 {
+            now.append("Air data failure: verify pitot/static instruments.")
+        }
+        if !pendingImports.isEmpty {
+            let latest = pendingImports[0]
+            now.append("Flight Stream: \(latest.name) imported — preview in Flight Plan or Catalog.")
+        }
+        if tempCompEnabled, let t = destTempC {
+            now.append(String(format: "Cold Temp Comp active (%.0f°C)", t))
+        }
         if let guidance {
             if let message { now.append(message) }
             let speed = values[.groundSpeed] ?? 0
             if speed > 40 && !suspended && !guidance.isFrom && guidance.distance / speed * 3600 < 15 {
                 now.append("Arriving at \(guidance.to.ident)")
             }
-            if let top = vertical?.toTop, top <= 60 { now.append("Top of descent within 1 minute") }
+            if let top = vertical?.toTop, top <= 60 {
+                now.append("Top of descent within 1 minute")
+            }
+            if vnavArmed && !vnavCoupled, let path = vertical, let selected = values[.selectedAltitude],
+               let alt = values[.altitude], path.altitude < alt - 50, selected >= alt - 75 {
+                now.append("VNAV: Lower Selected Altitude to capture path")
+            }
             if let limit = guidance.to.speed, (values[.airspeed] ?? 0) > Double(limit) + 5 {
                 now.append("Speed limit \(limit) kt at \(guidance.to.ident)")
             }
@@ -26,7 +43,7 @@ extension Navigator {
                 if values[.nav1Active] != Double(localizer) {
                     now.append(String(format: "Tune NAV 1 to %.2f for the localizer", Double(localizer) / 100))
                 } else if leg?.role == .map && values[.source] == 2 {
-                    now.append("Localizer approach: CDI is still on GPS")
+                    now.append("Localizer approach: switch CDI to VLOC")
                 }
             }
         }
@@ -48,43 +65,105 @@ extension Navigator {
         plan.compactMap { $0.leg?.localizer }.first
     }
 
-    // MARK: - VNAV coupled to the autopilot
+    // MARK: - VNAV coupled to the autopilot (GFC 500 VNAV + ALTV)
 
     /// The VNAV key. Arms the mode, or cancels it.
     func toggleVNAV() {
         vnavArmed.toggle()
-        if !vnavArmed { vnavCoupled = false }
+        if !vnavArmed {
+            vnavCoupled = false
+            vnavAltCaptured = nil
+        }
     }
 
-    /// Flies the advisory path through X-Plane's vertical speed mode.
+    /// Rolling the GFC 500 pitch wheel while VNAV is coupled hands control smoothly to VS mode.
+    func cancelVNAVForPitchWheel() {
+        if vnavCoupled || vnavAltCaptured != nil {
+            vnavCoupled = false
+            vnavArmed = false
+            vnavAltCaptured = nil
+        }
+    }
+
+    /// Flies the Garmin VNAV path through X-Plane's VS mode, honoring ALT SEL (ALTS)
+    /// and leveling off at intermediate step-down constraints (ALTV) before resuming at the next TOD.
     func flyVNAV() {
-        guard vnavArmed || vnavCoupled else { return }
+        guard vnavArmed || vnavCoupled || vnavAltCaptured != nil else { return }
         let values = liveValues
-        guard let altitude = values[.altitude] else { return }
+        guard let altitude = values[.altitude], let selected = values[.selectedAltitude] else { return }
         let inVS = (values[.vsMode] ?? 0) == 2
+        let inAlt = (values[.altitudeMode] ?? 0) == 2
+        let apOrFd = (values[.autopilot] ?? 0) >= 1 || (values[.director] ?? 0) >= 1
+
+        if !apOrFd {
+            vnavCoupled = false
+            vnavAltCaptured = nil
+            return
+        }
+
+        // If GP or GS captures, VNAV automatically hands off to approach vertical guidance.
+        if (values[.glideslopeMode] ?? 0) == 2 {
+            vnavCoupled = false
+            vnavArmed = false
+            vnavAltCaptured = nil
+            return
+        }
+
+        if let captured = vnavAltCaptured {
+            // Holding an intermediate VNAV constraint (ALTV) above ALT SEL.
+            // Wait until the next lower constraint reaches TOD, or cancel if pilot changes mode.
+            if let path = vertical, path.toTop == nil, let dev = path.deviation,
+               dev > -50, path.altitude < captured - 50, selected <= altitude - 75 {
+                vnavAltCaptured = nil
+                if !inVS { keypress(.verticalSpeed) }
+                vnavCoupled = true
+                coupledAt = Date()
+            } else if !inAlt && !inVS {
+                vnavAltCaptured = nil
+                vnavArmed = false
+            }
+            return
+        }
 
         if vnavCoupled {
             let settled = Date().timeIntervalSince(coupledAt) > 1.5
-            // Altitude capture or another mode key ends VNAV.
-            if settled && (!inVS || (values[.altitudeMode] ?? 0) == 2) {
+            // Altitude capture (ALTS) or switching to IAS/PIT ends VNAV.
+            if settled && (!inVS || inAlt) {
                 vnavCoupled = false
                 vnavArmed = false
                 return
             }
             guard settled else { return }
+            guard let path = vertical else {
+                vnavCoupled = false
+                return
+            }
+            // Garmin rule: never descend below the higher of ALT SEL and the VNAV constraint floor.
+            let floorAlt = max(selected, path.altitude)
+            if altitude <= floorAlt + 60 {
+                if path.altitude > selected + 50 {
+                    // Intermediate step-down constraint above ALT SEL -> capture ALTV!
+                    vnavCoupled = false
+                    vnavAltCaptured = path.altitude
+                    command(.selectedVerticalSpeed, 0)
+                    if !inAlt { keypress(.altitude) }
+                } else {
+                    // Reaching ALT SEL -> let X-Plane ALTS capture naturally.
+                    command(.selectedVerticalSpeed, 0)
+                }
+                return
+            }
             var rate = 0.0
-            if let path = vertical, path.toTop == nil, let deviation = path.deviation,
-               altitude > path.altitude + 30 {
-                rate = min(max(path.target - deviation * 4, -2000), 0)
+            if path.toTop == nil, let deviation = path.deviation {
+                rate = min(max(path.target - deviation * 4, -2000), -100)
             }
             let wanted = (rate / 100).rounded() * 100
             if values[.selectedVerticalSpeed] != wanted { command(.selectedVerticalSpeed, wanted) }
         } else {
-            guard let path = vertical, path.toTop == nil, let deviation = path.deviation, deviation > -50,
-                  path.altitude < altitude - 50,
-                  // As on the GFC 500, the selected altitude has to be below the aircraft.
-                  let selected = values[.selectedAltitude], selected <= altitude - 75,
-                  (values[.autopilot] ?? 0) >= 1 || (values[.director] ?? 0) >= 1 else { return }
+            // Armed (white VNAV): capture when reaching TOD and ALT SEL is set below aircraft.
+            guard let path = vertical, path.toTop == nil, let deviation = path.deviation,
+                  deviation > -60, path.altitude < altitude - 50,
+                  selected <= altitude - 75 else { return }
             if !inVS { keypress(.verticalSpeed) }
             vnavCoupled = true
             coupledAt = Date()

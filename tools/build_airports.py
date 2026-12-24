@@ -1,27 +1,46 @@
 #!/usr/bin/env python3
-"""Airport names and radio frequencies for the navigator, from X-Plane's apt.dat.
+"""Airport names, radio frequencies, and runways for the navigator, from X-Plane's apt.dat.
 
 Usage: python3 tools/build_airports.py "~/X-Plane 12/Global Scenery/Global Airports/Earth nav data/apt.dat"
 
-Writes App/NavData/airports.txt, US airports only: ident|name|CODE:kHz,CODE:kHz
+Writes App/NavData/airports.txt and App/NavData/runways.txt, US airports only:
+  airports.txt: ident|name|CODE:kHz,...|ENDS:lenFt:widFt:surface:lighted,...
+  runways.txt:  ident|elevFt|end1:lat1:lon1:end2:lat2:lon2:widFt,...
 Ignored by git like the rest of NavData. Don't publish it.
 """
+import math
 import os
 import sys
 
 source = os.path.expanduser(sys.argv[1])
 target = os.path.join(os.path.dirname(__file__), "..", "App", "NavData", "airports.txt")
+runways_target = os.path.join(os.path.dirname(__file__), "..", "App", "NavData", "runways.txt")
 CODES = {"50": "ATIS", "51": "UNICOM", "52": "CLNC", "53": "GND", "54": "TWR", "55": "APP", "56": "DEP",
          "1050": "ATIS", "1051": "UNICOM", "1052": "CLNC", "1053": "GND", "1054": "TWR",
          "1055": "APP", "1056": "DEP"}
+SURFACES = {"1": "Asphalt", "2": "Concrete", "3": "Turf", "4": "Dirt", "5": "Gravel",
+            "12": "Dry Lake", "13": "Water", "14": "Snow", "15": "Transparent"}
 airports = []
+runways_geo = []
 current = None
+
+
+def dist_ft(lat1, lon1, lat2, lon2):
+    r = 20902231.0  # earth radius in feet
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return int(round(2 * r * math.asin(min(1.0, math.sqrt(a)))))
 
 
 def keep():
     if current and current["ident"][:1] in ("K", "P"):
         radios = ",".join(dict.fromkeys(current["radios"]))
-        airports.append(f"{current['ident']}|{current['name']}|{radios}")
+        runways = ",".join(current["runways"])
+        airports.append(f"{current['ident']}|{current['name']}|{radios}|{runways}")
+        if current["runways_geo"]:
+            geo = ",".join(current["runways_geo"])
+            runways_geo.append(f"{current['ident']}|{current['elev']}|{geo}")
 
 
 with open(source, encoding="utf-8", errors="replace") as file:
@@ -31,9 +50,26 @@ with open(source, encoding="utf-8", errors="replace") as file:
             continue
         if f[0] in ("1", "16", "17") and len(f) > 5:
             keep()
-            current = {"ident": f[4], "name": " ".join(f[5:]).replace("|", " "), "radios": []}
+            try:
+                elev = int(round(float(f[1])))
+            except ValueError:
+                elev = 0
+            current = {"ident": f[4], "elev": elev, "name": " ".join(f[5:]).replace("|", " "),
+                       "radios": [], "runways": [], "runways_geo": []}
         elif current and f[0] == "1302" and len(f) > 2 and f[1] == "icao_code":
             current["ident"] = f[2]
+        elif current and f[0] == "100" and len(f) >= 20:
+            try:
+                wid_ft = int(round(float(f[1]) * 3.28084))
+                surface = SURFACES.get(f[2], "Paved" if f[2].isdigit() and int(f[2]) >= 20 else "Other")
+                lighted = "1" if (f[7] != "0" or f[14] != "0") else "0"
+                end1, lat1, lon1 = f[8], float(f[9]), float(f[10])
+                end2, lat2, lon2 = f[17], float(f[18]), float(f[19])
+                len_ft = dist_ft(lat1, lon1, lat2, lon2)
+                current["runways"].append(f"{end1}/{end2}:{len_ft}:{wid_ft}:{surface}:{lighted}")
+                current["runways_geo"].append(f"{end1}:{lat1:.6f}:{lon1:.6f}:{end2}:{lat2:.6f}:{lon2:.6f}:{wid_ft}")
+            except (ValueError, IndexError):
+                pass
         elif current and f[0] in CODES and len(f) > 1 and f[1].isdigit():
             khz = int(f[1])
             if len(f[0]) == 2:
@@ -44,4 +80,7 @@ keep()
 os.makedirs(os.path.dirname(target), exist_ok=True)
 with open(target, "w") as out:
     out.write("\n".join(airports) + "\n")
+with open(runways_target, "w") as out:
+    out.write("\n".join(runways_geo) + "\n")
 print(len(airports), "airports ->", target)
+print(len(runways_geo), "runway sets ->", runways_target)

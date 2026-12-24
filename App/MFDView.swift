@@ -1,25 +1,27 @@
 import SwiftUI
 
-/// The multi-function display, arranged like a G500 TXi MFD: data bar, engine
+/// The multi-function display, arranged like a G500 TXi MFD: data bar, SR22 G1 EIS
 /// strip, one page at a time, and the page keys along the bottom.
-/// It shows the flight plan entered on this iPad; the plan is edited on the GTN.
 struct MFDView: View {
     @ObservedObject var navigator: Navigator
     @ObservedObject var computer: EngineComputer
     let values: [DataRef: Double]
     let isLive: Bool
     let showFlightPlan: () -> Void
+    var showGTNKey: Bool = true
     var traffic: [Int: Target] = [:]
+    var set: ((DataRef, Double) -> Void)? = nil
 
     private enum Page: String {
         case home = "Home", map = "Map", traffic = "Traffic", terrain = "Terrain"
         case engine = "Engine", weather = "Weather", charts = "Charts"
-        case flightPlan = "Flight Plan", waypoints = "Waypoints", nearest = "Nearest", system = "System"
+        case flightPlan = "Flight Plan", waypoints = "Waypoints", nearest = "Nearest"
+        case checklists = "Checklists", system = "System"
     }
 
     private enum Tab: String, CaseIterable {
         case info = "Info", preview = "Preview", runway = "Runway", frequencies = "Frequencies"
-        case weather = "Weather Data", notams = "NOTAMs", directory = "Airport Directory"
+        case weather = "Weather Data"
     }
 
     private enum Column: String, CaseIterable {
@@ -32,7 +34,9 @@ struct MFDView: View {
     @AppStorage("fplColumn3") private var column3 = Column.cum
     @AppStorage("fplCollapse") private var collapse = false
     @AppStorage("nearestRunway") private var minimumRunway = 2500
+    @AppStorage("displayBrightness") private var brightness = 1.0
     @State private var mapData = MapData()
+    @State private var book = AirportBook()
     @State private var waypoint: Waypoint?
     @State private var tab = Tab.info
     @State private var group = "A"
@@ -41,6 +45,8 @@ struct MFDView: View {
     @State private var recent: [Waypoint] = []
     @State private var nearestType = "A"
     @State private var editingColumns = false
+    @State private var metarText = ""
+    @State private var metarLoading = false
 
     private let magenta = Color(red: 1, green: 0.2, blue: 1)
 
@@ -64,7 +70,11 @@ struct MFDView: View {
             pageBar
         }
         .foregroundStyle(.white)
-        .task { mapData = await Task.detached { MapData.load() }.value }
+        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .task {
+            mapData = await Task.detached { MapData.load() }.value
+            book = await Task.detached { AirportBook.load() }.value
+        }
     }
 
     @ViewBuilder
@@ -72,17 +82,63 @@ struct MFDView: View {
         switch page {
         case .home: home
         case .map:
-            MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive, data: mapData) { open($0) }
+            MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive,
+                   data: mapData, traffic: traffic, book: book, set: set) { open($0) }
         case .engine:
             EnginePage(computer: computer, navigator: navigator, values: values, isLive: isLive)
         case .flightPlan: flightPlan
         case .waypoints: waypoints
         case .nearest: nearest
+        case .checklists: ChecklistsPage()
         case .system: system
         case .charts: charts
         case .traffic: TrafficView(traffic: traffic, position: navigator.position, values: values)
-        case .terrain, .weather:
-            Text("\(page.rawValue) is not in this practice app").foregroundStyle(.gray)
+        case .weather: weatherPage
+        case .terrain:
+            TerrainView(navigator: navigator, values: values, isLive: isLive)
+        }
+    }
+
+    private var weatherPage: some View {
+        let airports = navigator.planAirports
+        return VStack(spacing: 10) {
+            Text("FAA Live METAR / TAF").font(.headline).foregroundStyle(.cyan)
+            HStack(spacing: 8) {
+                ForEach(airports, id: \.self) { ident in
+                    key(ident) { loadMetar(ident) }
+                }
+                if airports.isEmpty {
+                    Text("Load a flight plan or open Waypoint Info → Weather Data").foregroundStyle(.gray)
+                }
+            }
+            if metarLoading {
+                Text("Fetching FAA METAR/TAF…").foregroundStyle(.gray)
+            } else {
+                ScrollView {
+                    Text(metarText.isEmpty ? "Tap an airport above for live METAR/TAF." : metarText)
+                        .font(.system(size: 16, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            Spacer()
+        }
+        .padding(14)
+        .onAppear {
+            if metarText.isEmpty, let dest = airports.last { loadMetar(dest) }
+        }
+    }
+
+    private func loadMetar(_ ident: String) {
+        metarLoading = true
+        metarText = ""
+        Task {
+            let text = await WeatherService.fetchMetarTaf(ident: ident)
+            await MainActor.run {
+                metarText = text
+                metarLoading = false
+            }
         }
     }
 
@@ -91,7 +147,6 @@ struct MFDView: View {
         let speed = values[.groundSpeed]
         return HStack {
             field("GS", speed.map { String(format: "%.0f kt", $0) })
-            // Track means nothing when barely moving.
             field("TRK", (speed ?? 0) > 5 ? values[.groundTrack].map { degrees(normalized($0)) } : nil)
             field("WPT", g?.to.ident)
             field("DTK", g.map { degrees($0.course) })
@@ -102,7 +157,7 @@ struct MFDView: View {
             })
         }
         .padding(.vertical, 6)
-        .padding(.trailing, 160)  // the screen buttons sit here
+        .padding(.trailing, 160)
         .background(Color(white: 0.11))
     }
 
@@ -123,8 +178,8 @@ struct MFDView: View {
 
     private var pageBar: some View {
         HStack(spacing: 4) {
-            ForEach([Page.home, .map, .traffic, .terrain, .engine, .weather, .charts,
-                     .flightPlan, .waypoints, .nearest], id: \.self) { item in
+            ForEach([Page.home, .map, .traffic, .engine, .weather, .charts,
+                     .flightPlan, .waypoints, .nearest, .checklists], id: \.self) { item in
                 Button { page = item } label: {
                     Text(item.rawValue).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.5)
                         .foregroundStyle(page == item ? .cyan : .white)
@@ -133,8 +188,9 @@ struct MFDView: View {
                 }
                 .buttonStyle(.plain)
             }
-            // Not a TXi key: a quick way to the navigator on this iPad.
-            key("GTN", action: showFlightPlan).frame(width: 70)
+            if showGTNKey {
+                key("GTN", action: showFlightPlan).frame(width: 70)
+            }
         }
         .padding(8)
         .background(Color(white: 0.11))
@@ -145,7 +201,8 @@ struct MFDView: View {
             (.map, "globe.americas.fill"), (.traffic, "airplane.circle"), (.terrain, "mountain.2.fill"),
             (.weather, "cloud.bolt.rain.fill"), (.charts, "doc.text"), (.engine, "gauge"),
             (.flightPlan, "point.topleft.down.to.point.bottomright.curvepath"),
-            (.waypoints, "info.circle"), (.nearest, "location.circle"), (.system, "gearshape.2.fill")]
+            (.waypoints, "info.circle"), (.nearest, "location.circle"), (.checklists, "checklist"),
+            (.system, "gearshape.2.fill")]
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
             ForEach(apps, id: \.0) { app, symbol in
                 Button { page = app } label: {
@@ -153,7 +210,7 @@ struct MFDView: View {
                         Image(systemName: symbol).font(.largeTitle).foregroundStyle(.cyan)
                         Text(app.rawValue).font(.headline)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 120)
+                    .frame(maxWidth: .infinity, minHeight: 112)
                     .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
@@ -177,9 +234,8 @@ struct MFDView: View {
         .opacity(enabled ? 1 : 0.35)
     }
 
-    // MARK: - Engine strip
+    // MARK: - SR22 G1 Engine Strip (Fixed °F Oil Temp & 40.5 gal/side Fuel)
 
-    /// The gauges always down the side; the Engine page has the rest.
     private var engine: some View {
         func value(_ ref: DataRef) -> Double? { isLive ? values[ref] : nil }
         let percent = value(.power).flatMap { power in
@@ -193,13 +249,14 @@ struct MFDView: View {
             GaugeBar(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31)
             GaugeBar(name: "FFLOW GPH", value: isLive ? EngineComputer.gph(values) : nil,
                      format: "%.1f", range: 0...30)
-            GaugeBar(name: "OIL °", value: value(.oilTemp), range: 0...250, limit: 240)
+            GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil,
+                     range: 0...250, caution: 220, limit: 240)
             GaugeBar(name: "OIL PSI", value: value(.oilPressure), range: 0...100)
-            GaugeBar(name: "CHT", value: cht, range: 0...500, caution: 420, limit: 460)
-            GaugeBar(name: "EGT", value: egt, range: 0...1800)
-            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...46)
-            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...46)
-            GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f", range: 0...32)
+            GaugeBar(name: "CHT °F", value: cht, range: 0...500, caution: 420, limit: 460)
+            GaugeBar(name: "EGT °F", value: egt, range: 0...1800)
+            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
+            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
+            GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
         }
         .padding(8)
         .frame(width: 140)
@@ -209,7 +266,6 @@ struct MFDView: View {
 
     // MARK: - Active flight plan
 
-    /// Cumulative distance to each waypoint still ahead.
     private var cumulative: [Int: Double] {
         let plan = navigator.plan
         guard let active = navigator.active, navigator.offPlan == nil, plan.indices.contains(active),
@@ -247,7 +303,6 @@ struct MFDView: View {
         }
     }
 
-    /// With Collapse All Airways, only an airway's exit and the active leg show.
     private func hidden(_ index: Int) -> Bool {
         guard collapse, let name = navigator.plan[index].airway else { return false }
         if navigator.plan.indices.contains(navigator.active ?? -1),
@@ -286,9 +341,9 @@ struct MFDView: View {
                                 : active.map { index < $0 } == true ? .gray : .white
                             Button { open(waypoint) } label: {
                                 HStack {
-                                    Text(active == index ? "▶" : "").frame(width: 24)
+                                    Text(active == index ? "↳" : "").frame(width: 24)
                                     Text(waypoint.ident).font(.title3.bold().monospaced())
-                                    Text(waypoint.leg?.role?.rawValue ?? "").font(.subheadline)
+                                    Text(waypoint.leg?.role?.rawValue.uppercased() ?? "").font(.subheadline)
                                     Spacer()
                                     ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
                                         Text(value(column, index, totals[index]))
@@ -344,6 +399,7 @@ struct MFDView: View {
         group = chosen.type
         tab = .info
         typed = ""
+        metarText = ""
         recent = Array(([chosen] + recent.filter { $0.ident != chosen.ident }).prefix(20))
         page = .waypoints
     }
@@ -351,9 +407,9 @@ struct MFDView: View {
     private var waypoints: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                ForEach([("A", "Airport"), ("F", "Intersection"), ("V", "VOR"), ("R", "VRP"), ("N", "NDB")],
+                ForEach([("A", "Airport"), ("F", "Intersection"), ("V", "VOR"), ("N", "NDB")],
                         id: \.0) { code, name in
-                    key(name, lit: group == code, enabled: code != "R") {
+                    key(name, lit: group == code) {
                         group = code
                         waypoint = nil
                         typed = ""
@@ -376,7 +432,7 @@ struct MFDView: View {
     }
 
     private var selection: some View {
-        let exact = navigator.database.find(typed, near: navigator.position).filter { $0.type == group }
+        let exact = navigator.fastFind(typed, typeFilter: group, limit: 15)
         let found: [Waypoint]
         switch find {
         case "Nearest": found = closest(group, limit: 25, within: 200, runway: 0)
@@ -391,8 +447,6 @@ struct MFDView: View {
                         typed = ""
                     }
                 }
-                key("Search Name", enabled: false) {}
-                key("Search City", enabled: false) {}
             }
             ScrollView {
                 VStack(spacing: 4) {
@@ -423,7 +477,8 @@ struct MFDView: View {
         Button { open(item) } label: {
             HStack {
                 Text(item.ident).font(.title3.bold().monospaced()).foregroundStyle(.cyan)
-                Text("\(item.kind) · \(item.region)").foregroundStyle(.gray)
+                Text(book.entries[item.ident]?.name ?? "\(item.kind) · \(item.region)")
+                    .foregroundStyle(.gray).lineLimit(1)
                 Spacer()
                 if let position = navigator.position {
                     Text(degrees(normalized(position.bearing(to: item.point) - navigator.variation)))
@@ -440,12 +495,15 @@ struct MFDView: View {
     }
 
     private func information(_ waypoint: Waypoint) -> some View {
-        VStack(spacing: 10) {
+        let entry = book.entries[waypoint.ident]
+        return VStack(spacing: 10) {
             if waypoint.type == "A" {
                 HStack(spacing: 4) {
                     ForEach(Tab.allCases, id: \.self) { item in
-                        key(item.rawValue, lit: tab == item,
-                            enabled: [.info, .preview, .runway].contains(item)) { tab = item }
+                        key(item.rawValue, lit: tab == item) {
+                            tab = item
+                            if item == .weather { loadMetar(waypoint.ident) }
+                        }
                     }
                 }
             }
@@ -453,11 +511,71 @@ struct MFDView: View {
             case .preview:
                 preview(waypoint)
             case .runway:
-                Text(waypoint.runway.map { "Longest runway \($0) ft" } ?? "No runway data").font(.title2)
+                let rwys = entry?.runways ?? []
+                if rwys.isEmpty {
+                    Text(waypoint.runway.map { "Longest runway \($0) ft" } ?? "No runway data").font(.title2)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(rwys, id: \.self) { r in
+                                HStack {
+                                    Text("RWY \(r.ends)").font(.title3.bold()).foregroundStyle(.cyan)
+                                    Spacer()
+                                    Text("\(r.lengthFt) × \(r.widthFt) ft").monospacedDigit()
+                                    Text(r.surface).foregroundStyle(.gray)
+                                    if r.lighted { Image(systemName: "lightbulb.fill").foregroundStyle(.yellow) }
+                                }
+                                .padding(10)
+                                .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+            case .frequencies:
+                let radios = entry?.radios ?? []
+                if radios.isEmpty {
+                    Text("No frequencies available").foregroundStyle(.gray)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(radios, id: \.self) { radio in
+                                Button {
+                                    set?(.com1Standby, Double(radio.khz))
+                                } label: {
+                                    HStack {
+                                        Text(radio.code).font(.headline).frame(width: 90, alignment: .leading)
+                                        Spacer()
+                                        Text(String(format: "%.3f MHz", Double(radio.khz) / 1000))
+                                            .font(.title3.monospacedDigit()).foregroundStyle(.cyan)
+                                        if set != nil {
+                                            Text("Tap → COM1 STBY").font(.caption).foregroundStyle(.gray)
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            case .weather:
+                if metarLoading {
+                    Text("Loading METAR/TAF…").foregroundStyle(.gray)
+                } else {
+                    ScrollView {
+                        Text(metarText.isEmpty ? "No METAR loaded" : metarText)
+                            .font(.system(size: 16, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                    }
+                    .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
             default:
                 VStack(spacing: 8) {
                     Text(waypoint.ident).font(.largeTitle.bold().monospaced()).foregroundStyle(.cyan)
-                    Text("\(waypoint.kind) · region \(waypoint.region)")
+                    if let name = entry?.name { Text(name).font(.title3) }
+                    Text("\(waypoint.kind) · region \(waypoint.region)").foregroundStyle(.gray)
                     Text(String(format: "%.4f, %.4f", waypoint.lat, waypoint.lon)).foregroundStyle(.gray)
                     if let position = navigator.position {
                         Text(String(format: "BRG %03.0f°   DIS %.1f nm",
@@ -470,7 +588,6 @@ struct MFDView: View {
         }
     }
 
-    /// The waypoint and what is within 10 NM of it, north up.
     private func preview(_ waypoint: Waypoint) -> some View {
         Canvas { context, size in
             let map = Projection(middle: waypoint.point, anchor: CGPoint(x: size.width / 2, y: size.height / 2),
@@ -517,28 +634,34 @@ struct MFDView: View {
 
     // MARK: - Charts and system
 
-    /// No chart database, but the page picks the airport as the unit would.
     private var charts: some View {
-        ChartsView(airports: navigator.planAirports)
+        ChartsView(airports: navigator.planAirports,
+                   preferredProcedure: navigator.loadedProcedureName,
+                   groundSpeed: values[.groundSpeed] ?? 0)
             .padding(10)
     }
 
     private var system: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
+            Text("G500 TXi System Setup").font(.title3.bold()).foregroundStyle(.cyan)
             Text("Nearest Airport Criteria").font(.headline)
             HStack(spacing: 8) {
                 key("−") { minimumRunway = max(minimumRunway - 500, 0) }
                 Text("Min runway \(minimumRunway) ft").font(.title3.monospacedDigit()).frame(width: 260)
                 key("+") { minimumRunway += 500 }
             }
-            key("Runway Surface", enabled: false) {}
-            ForEach([["System Status", "External LRUs", "Setup", "Units"],
-                     ["Backlight", "Crew Profile", "Flight Stream", "Aircraft Log"],
-                     ["Exceedances", "Export Data Log"]], id: \.self) { row in
-                HStack(spacing: 8) {
-                    ForEach(row, id: \.self) { key($0, enabled: false) {} }
-                }
+            VStack(spacing: 4) {
+                Text("Display Backlight: \(Int(brightness * 100))%").font(.headline)
+                Slider(value: $brightness, in: 0.25...1.0)
             }
+            HStack(spacing: 8) {
+                key("CDI Auto-Switch: \(navigator.cdiAutoSwitch ? "ON" : "OFF")", lit: navigator.cdiAutoSwitch) {
+                    navigator.cdiAutoSwitch.toggle()
+                }
+                key("Checklists") { page = .checklists }
+            }
+            Text("Aircraft Profile: Cirrus SR22 G1 (IO-550-N · 81 gal · 28V)")
+                .font(.subheadline).foregroundStyle(.gray)
         }
         .frame(maxWidth: 640)
         .padding(16)

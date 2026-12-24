@@ -32,8 +32,10 @@ for f in rows("earth_aptmeta.dat"):
     add(f[0], "A", f[2], f[3], f[1], f[6] if len(f) > 6 else "")
 # code lat lon elevation frequency range variation ident area region name
 for f in rows("earth_nav.dat"):
-    if f[0] in ("2", "3") and len(f) > 9:
-        add(f[7], "N" if f[0] == "2" else "V", f[1], f[2], f[9])
+    if f[0] == "2" and len(f) > 9:
+        add(f[7], "N", f[1], f[2], f[9], f[4])
+    elif f[0] == "3" and len(f) > 9:  # VORs, with their frequency (tens of kHz)
+        add(f[7], "V", f[1], f[2], f[9], f[4])
     elif f[0] in ("4", "5") and len(f) > 9:  # localizers, with their frequency
         add(f[7], "L", f[1], f[2], f[9], f[4])
 # lat lon ident airport-or-ENRT region ...
@@ -70,15 +72,16 @@ def degrees(text, half):
 
 
 def airspaces():
-    """US class B, C, D, restricted and prohibited areas from the OpenAir file."""
+    """US class B, C, D, restricted and prohibited areas from the OpenAir file, with AL/AH altitudes."""
     path = os.path.join(source, "airspaces", "airspace.txt")
-    kind, label, corners = None, "", []
+    kind, label, floor, ceiling, corners = None, "", "", "", []
 
     def done():
         if kind in ("B", "C", "D", "R", "P") and len(corners) > 2:
             lat, lon = corners[0]
             if 15 < lat < 72 and -180 < lon < -60:
-                yield kind + "," + label + "," + " ".join(f"{a:.4f}:{b:.4f}" for a, b in corners)
+                pts = " ".join(f"{a:.4f}:{b:.4f}" for a, b in corners)
+                yield f"{kind},{label},{floor},{ceiling},{pts}"
 
     if not os.path.exists(path):
         return
@@ -89,9 +92,13 @@ def airspaces():
                 continue
             if f[0] == "AC":
                 yield from done()
-                kind, label, corners = f[1], "", []
+                kind, label, floor, ceiling, corners = f[1], "", "", "", []
             elif f[0] == "AN":
                 label = " ".join(f[1:]).replace(",", " ")
+            elif f[0] == "AL":
+                floor = " ".join(f[1:]).replace(",", " ")
+            elif f[0] == "AH":
+                ceiling = " ".join(f[1:]).replace(",", " ")
             elif f[0] == "DP" and len(f) >= 5:
                 corners.append((degrees(f[1], f[2]), degrees(f[3], f[4])))
     yield from done()

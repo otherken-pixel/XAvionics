@@ -179,6 +179,24 @@ struct NavDatabase: Sendable {
             .min { near.distance(to: $0.point) < near.distance(to: $1.point) }?.runway
     }
 
+    /// Nearest VOR or Localizer matching a tuned NAV frequency (in tens of kHz, e.g. 11500 = 115.00 MHz).
+    func navaidIdent(frequency: Int, near: GeoPoint?) -> String? {
+        guard let near else { return nil }
+        let candidates = (nearby(near, radius: 130).filter { $0.type == "V" && $0.runway == frequency })
+        if let vor = candidates.min(by: { near.distance(to: $0.point) < near.distance(to: $1.point) }) {
+            return vor.ident
+        }
+        return nil
+    }
+
+    /// Nearest VORs that have a published frequency, sorted by distance (for GTN NAV Find).
+    func nearestVORs(near: GeoPoint, radius: Double = 120, limit: Int = 12) -> [Waypoint] {
+        Array(nearby(near, radius: radius)
+            .filter { $0.type == "V" && ($0.runway ?? 0) >= 10800 && ($0.runway ?? 0) <= 11795 }
+            .sorted { near.distance(to: $0.point) < near.distance(to: $1.point) }
+            .prefix(limit))
+    }
+
     /// Airports and navaids within about `radius` nautical miles.
     func nearby(_ center: GeoPoint, radius: Double) -> [Waypoint] {
         search(squares, center, radius)
@@ -205,5 +223,26 @@ struct NavDatabase: Sendable {
         let found = (byIdent[ident.uppercased()] ?? []).filter { $0.type != "L" }
         guard let near else { return found }
         return found.sorted { near.distance(to: $0.point) < near.distance(to: $1.point) }
+    }
+
+    /// Garmin FastFind prefix autocomplete: exact matches first, then nearest prefix matches.
+    func findPrefix(_ prefix: String, near: GeoPoint?, typeFilter: String? = nil, limit: Int = 12) -> [Waypoint] {
+        let upper = prefix.uppercased()
+        guard !upper.isEmpty else { return [] }
+        var exact = find(upper, near: near).filter { typeFilter == nil || $0.type == typeFilter }
+        if exact.count >= limit { return Array(exact.prefix(limit)) }
+        var partial: [Waypoint] = []
+        for (ident, list) in byIdent where ident != upper && ident.hasPrefix(upper) {
+            for wp in list where wp.type != "L" && (typeFilter == nil || wp.type == typeFilter) {
+                partial.append(wp)
+            }
+        }
+        if let near {
+            partial.sort { near.distance(to: $0.point) < near.distance(to: $1.point) }
+        } else {
+            partial.sort { $0.ident < $1.ident }
+        }
+        exact.append(contentsOf: partial.prefix(max(0, limit - exact.count)))
+        return exact
     }
 }

@@ -1,65 +1,53 @@
-# xplane-ipad-avionics
+# XAVIONICS
 
-iPad flight instruments for X-Plane 12, for home practice.
+Garmin-faithful iPadOS & Apple Silicon Mac IFR avionics suite for X-Plane 12, modeled on a **Cirrus SR22 G1** panel (**G500 TXi PFD + MFD, Dual GTN 650Xi, GFC 500, PMA1000BT, GTX 345, and GI 275 standby**).
 
-**Not for flight, navigation or logging training time.** Not affiliated with or
-endorsed by Garmin or Laminar Research.
+**Not for flight, navigation, or logging training time.** Not affiliated with or endorsed by Garmin, ForeFlight, Cirrus, or Laminar Research.
 
-## Status
+## Features
 
-Built and run on an iPad. Not yet tested in flight.
+- **G500 TXi PFD + Metal Synthetic Vision (SVT)**:
+  - GPU-accelerated 3D terrain (disk-cached AWS Mapzen Terrarium DEM tiles) with hypsometric coloring, hill-shading, water, atmospheric haze, and live GPU TAWS amber/red hazard shading
+  - Conformal **Flight Path Marker (FPM)**, **3D Runways & Extended Centerline**, **3D Airport Signposts**, **3D Magenta Pathways (Highway-in-the-Sky)**, **3D TCAS Traffic Targets**, **3D FAA Obstacle Towers**, dashed zero-pitch line, and horizon heading marks
+  - Sky/Ground pointer, 1-cue/2-cue FD, 6s trend vectors, Altitude Alerter + C-chord, **Minimums Tape Bug** + voice callouts, HSI (360°/120° Arc/HSI Map), PFD Inset Mini-Map, cyan preview ghost localizer CDI, GFC 500 `TRIM UP`/`TRIM DN` & `MINSPD`/`MAXSPD` FMA badges, direct-touch keypads, dual-concentric knobs, X-Plane Red-X failure flags, and Reversionary EIS strip
+- **G500 TXi MFD**:
+  - Moving Map with live **NOAA/IEM NEXRAD precipitation radar**, **AviationWeather.gov METAR flight-category dots**, relative **TERRAIN (TAWS)** overlay, **Garmin Smart Glide** wind-compensated range ring, traffic, TOD/BOD, extended runway centerlines, Auto Zoom, and airspace altitudes
+  - Dedicated **Terrain / TAWS** page (`120° ARC` / `360° VIEW`, `TERRAIN`/`PULL UP` alerts, FAA obstacle triangles, `Cache FPL` pre-downloader)
+  - **SR22 G1 IO-550-N EIS** (81 gal usable, 6-cyl CHT/EGT, **Lean Assist Peak EGT ROP/LOP deltas** & first-to-peak `★` highlight, EGT spread, cooling arrows)
+  - FAA d-TPP **FliteCharts** (Night Mode & auto-suggest), Traffic, live METAR/TAF Weather, SR22 G1 Checklists, Flight Plan, Nearest, Waypoint Info
+- **GTN 650Xi + Flight Stream 510 / Connext**:
+  - **ForeFlight → Panel sync** via Universal Clipboard auto-detect, built-in local Wi-Fi/Bonjour Flight Stream Bridge (`:8765` with QR mobile page & iOS Shortcut POST `/fpl`), and AirDrop `.fpl`/`.gpx` files—fed into an authentic GTN `MSG` → `Preview` → `Activate` / `Store` / `Delete` workflow
+  - Reverse **Panel → ForeFlight** QR code (`foreflightmobile://maps/search?q=...`) + optional **GDL90 + ForeFlight AHRS/Traffic** UDP `:4000` broadcaster
+  - FastFind autocomplete, Direct-To, airways, wind-compensated holds with entry preview, HILPT prompts, OBS, parallel track, US SIDs/STARs/approaches, Visual approaches, angular LPV/LP scaling, VNAV/ALTV/VNAV Direct, Cold Temp Comp, auto VLOC→GPS missed approach, Radial/Distance user waypoints
+- **GFC 500, PMA1000BT, GTX 345 & GI 275 Standby**:
+  - Authentic GFC 500 layout with blue `LVL`, draggable vertical pitch wheel, yoke `AP DISC` (procedural **Cavalry Charge** audio), `TO/GA`, `CWS`
+  - PMA1000BT audio panel with live O/M/I marker lights, GTX 345 (`OFF`/`STBY`/`GND`/`ON`/`ALT` + 18s `IDENT`), and GI 275 round standby ADI/HSI with battery mode
+- **Cockpit Ergonomics & IFR Training**:
+  - Default **2×2 Quad Cockpit** on Mac (PFD top-left, MFD top-right, Controls bottom-left, GTN 650Xi bottom-right) plus standalone & multi-window layouts
+  - **Mac ↔ iPad Live Panel Sync** (`_xavionics._tcp` Master/Companion over Wi-Fi) so an iPad can run as a synced touchscreen GTN 650Xi alongside a Mac PFD+MFD
+  - **Native RealSimGear GFC 500 USB-Serial Driver** (Apple Silicon / macOS zero-plugin support with bidirectional LED feedback, GTN VNAV button integration, 1-tap Token Learn, and a **Physical GFC 500 Mode** that swaps the on-screen AP for your live GI 275 Standby)
+  - **CoreMIDI Physical Rotary Knobs** (1-tap MIDI Learn for Behringer X-Touch Mini / encoder boxes) & Option+key Mac shortcuts
+  - **IFR Instructor & Approach Debrief Console** (🎓 icon): 1-tap X-Plane failure injection, Surprise Timed Drills, and automatic FAA ACS approach grading with lateral/vertical deviation profile graphs
 
-- PFD: air data, HSI and CDI, glidepath, two bearing pointers, speed and VS bugs,
-  VNAV deviation, V-speeds, minimums, timer
-- MFD: moving map, engine gauges, flight plan, nearest airports, traffic, FAA charts
-- GFC 500-style autopilot with VNAV and annunciations, PMA1000BT-style audio panel,
-  transponder
-- Two GTNs: Direct-To, flight plan, holds, airways, OBS, parallel track, US
-  departures, arrivals and approaches, missed approach, messages, FAA charts.
-  They drive X-Plane's GPS needles
-- One window per instrument, combined layouts and keyboard control
-- Not yet: GI 275, visual approaches, checklists, weather, terrain and airspace alerts
+## Navigation, Runway & Obstacle Data
 
-The multiple windows and keyboard control have not been tried yet.
+Generate local databases into gitignored `App/NavData/` before building (do not publish):
 
-## Navigation data
+```bash
+python3 tools/build_navdata.py "/path/to/X-Plane 12/Resources/default data"
+python3 tools/build_airports.py "/path/to/X-Plane 12/Global Scenery/Global Airports/Earth nav data/apt.dat"
+# Optional: FAA Daily Digital Obstacle File (https://aeronav.faa.gov/Obst_Data/DAILY_DOF_CSV.ZIP)
+python3 tools/build_obstacles.py path/to/DOF.CSV 300
+```
 
-Make the waypoint list from your own X-Plane folder, before building:
-
-    python3 tools/build_navdata.py "/path/to/X-Plane 12/Resources/default data"
-
-For airport names and frequencies:
-
-    python3 tools/build_airports.py "/path/to/X-Plane 12/Global Scenery/Global Airports/Earth nav data/apt.dat"
-
-The output is ignored by git. Don't publish it.
-
-The GTN takes over X-Plane's GPS while it navigates. Press Stop nav to hand it
-back. If the app is force-quit while navigating, restart the flight.
-
-## Run it
+## Setup & Run (Zero X-Plane Plugins Needed)
 
 1. Open `XPlaneAvionics.xcodeproj` in Xcode 16 or later.
-2. Create `Local.xcconfig` next to `Config.xcconfig` with your own team and app ID.
-   Git ignores it. Don't set these in Xcode's Signing tab, which writes them to a tracked file.
-
-       DEVELOPMENT_TEAM = YOURTEAMID
-       PRODUCT_BUNDLE_IDENTIFIER = com.yourname.XPlaneAvionics
-
-3. Run on an iPad with iPadOS 17 or later.
-4. Put the iPad and the X-Plane computer on the same network.
-5. In the app, enter the computer's IP address. Allow local network access when asked.
-6. Start a flight.
-
-If the app shows NO DATA, check the IP address, the iPad's Local Network
-permission, X-Plane's network settings and the computer's firewall (UDP 49000).
-
-## Windows and keyboard
-
-The grid button changes what a window shows and opens more windows. On an Apple
-silicon Mac, choose "My Mac (Designed for iPad)" as the run destination.
-
-Every shortcut uses Option. The Knobs and Autopilot menus list them. A hardware
-knob box works if it can send those keystrokes.
-
-Charts come from the FAA's d-TPP and are downloaded by the app.
+2. Create `Local.xcconfig` next to `Config.xcconfig` with your own team and bundle ID (gitignored):
+   ```
+   DEVELOPMENT_TEAM = YOURTEAMID
+   PRODUCT_BUNDLE_IDENTIFIER = com.yourname.XAVIONICS
+   ```
+3. Choose **My Mac (Designed for iPad)** or an iPad (iPadOS 17+) and press **Run**.
+4. In X-Plane 12 → **Settings → Network**, leave UDP receive port at **`49000`** with incoming connections enabled. Leave Host blank in XAVIONICS for automatic `BECN` discovery (or enter `127.0.0.1` on the same Mac).
+5. Allow macOS/iPadOS **Local Network** access when prompted.

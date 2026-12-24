@@ -1,0 +1,171 @@
+import Foundation
+import AVFoundation
+
+/// Authentic Garmin G500 TXi / GFC 500 / GTX 345 / TAWS audio engine:
+/// Procedural AVAudioEngine tones (Cavalry Charge AP DISC, C-chord altitude alerter, chimes)
+/// plus AVSpeechSynthesizer voice callouts (Minimums, 500, Vertical Track, Traffic, Terrain).
+@MainActor
+final class CockpitAudio: ObservableObject {
+    static let shared = CockpitAudio()
+
+    @Published var enabled: Bool {
+        didSet { UserDefaults.standard.set(enabled, forKey: "cockpitAudioEnabled") }
+    }
+    @Published var voiceEnabled: Bool {
+        didSet { UserDefaults.standard.set(voiceEnabled, forKey: "cockpitVoiceEnabled") }
+    }
+
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+    private let speech = AVSpeechSynthesizer()
+    private var engineReady = false
+
+    private var lastCallout: [String: Date] = [:]
+
+    private init() {
+        let d = UserDefaults.standard
+        enabled = d.object(forKey: "cockpitAudioEnabled") == nil ? true : d.bool(forKey: "cockpitAudioEnabled")
+        voiceEnabled = d.object(forKey: "cockpitVoiceEnabled") == nil ? true : d.bool(forKey: "cockpitVoiceEnabled")
+        setupEngine()
+    }
+
+    private func setupEngine() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 0.55
+        if (try? engine.start()) != nil {
+            engineReady = true
+        }
+    }
+
+    private func ensureRunning() -> Bool {
+        guard enabled else { return false }
+        if !engine.isRunning {
+            engineReady = (try? engine.start()) != nil
+        }
+        return engineReady
+    }
+
+    // MARK: - Authentic Garmin Procedural Tones
+
+    /// GFC 500 "Cavalry Charge" autopilot disconnect warble.
+    func playAutopilotDisconnect() {
+        guard ensureRunning() else { return }
+        let notes: [(freq: Double, dur: Double)] = [
+            (1046.5, 0.085), (880.0, 0.085), (1046.5, 0.085), (659.25, 0.14),
+            (1046.5, 0.085), (880.0, 0.085), (1046.5, 0.085), (659.25, 0.16),
+        ]
+        playSequence(notes, harmonic: 0.25, gain: 0.42)
+    }
+
+    /// G500 TXi Altitude Alerter C-chord chime (1000 ft / 200 ft / deviation).
+    func playAltitudeAlert() {
+        guard ensureRunning() else { return }
+        playChord(frequencies: [523.25, 659.25, 783.99], duration: 0.34, gain: 0.30)
+    }
+
+    /// Subtle Flight Stream / message arrival chime.
+    func playChime() {
+        guard ensureRunning() else { return }
+        playChord(frequencies: [880.0, 1318.5], duration: 0.18, gain: 0.22)
+    }
+
+    // MARK: - Garmin Voice Callouts
+
+    func callMinimums() {
+        speak("Minimums, minimums", key: "minimums", cooldown: 10)
+    }
+
+    func callFiveHundred() {
+        speak("Five hundred", key: "500", cooldown: 30)
+    }
+
+    func callVerticalTrack() {
+        speak("Vertical track", key: "vtrack", cooldown: 45)
+    }
+
+    func callTraffic(slot: Int, clock: Int, relAltFt: Int, distanceNM: Double) {
+        let altWord = relAltFt > 300 ? "high" : relAltFt < -300 ? "low" : "same altitude"
+        let miles = max(1, Int(distanceNM.rounded()))
+        let unit = miles == 1 ? "mile" : "miles"
+        speak("Traffic, \(clock) o'clock, \(altWord), \(miles) \(unit)", key: "tfc_\(slot)", cooldown: 25)
+    }
+
+    func callTerrain(pullUp: Bool) {
+        if pullUp {
+            if ensureRunning() {
+                playSequence([(920, 0.10), (0, 0.05), (920, 0.10)], harmonic: 0.35, gain: 0.45)
+            }
+            speak("Terrain, pull up", key: "terrain_warn", cooldown: 10)
+        } else {
+            speak("Caution, terrain", key: "terrain_caut", cooldown: 20)
+        }
+    }
+
+    private func speak(_ phrase: String, key: String, cooldown: TimeInterval) {
+        guard enabled, voiceEnabled else { return }
+        let now = Date()
+        if let prev = lastCallout[key], now.timeIntervalSince(prev) < cooldown { return }
+        lastCallout[key] = now
+        let utterance = AVSpeechUtterance(string: phrase)
+        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        utterance.rate = 0.52
+        utterance.pitchMultiplier = 0.96
+        utterance.volume = 0.85
+        speech.speak(utterance)
+    }
+
+    // MARK: - PCM Buffer Synthesis
+
+    private func playSequence(_ notes: [(freq: Double, dur: Double)], harmonic: Double, gain: Double) {
+        let sr = format.sampleRate
+        let totalFrames = notes.reduce(0) { $0 + Int($1.dur * sr) }
+        guard totalFrames > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(totalFrames)) else { return }
+        buf.frameLength = AVAudioFrameCount(totalFrames)
+        guard let ch = buf.floatChannelData?[0] else { return }
+
+        var offset = 0
+        for note in notes {
+            let frames = Int(note.dur * sr)
+            for i in 0..<frames {
+                if note.freq <= 0 {
+                    ch[offset + i] = 0
+                } else {
+                    let t = Double(i) / sr
+                    let env = min(1.0, min(Double(i) / 220.0, Double(frames - i) / 300.0))
+                    let s = sin(2 * .pi * note.freq * t) + harmonic * sin(4 * .pi * note.freq * t)
+                    ch[offset + i] = Float(s * gain * env)
+                }
+            }
+            offset += frames
+        }
+        player.stop()
+        player.scheduleBuffer(buf, at: nil, options: [])
+        player.play()
+    }
+
+    private func playChord(frequencies: [Double], duration: Double, gain: Double) {
+        let sr = format.sampleRate
+        let frames = Int(duration * sr)
+        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
+        buf.frameLength = AVAudioFrameCount(frames)
+        guard let ch = buf.floatChannelData?[0] else { return }
+        let scale = gain / Double(max(1, frequencies.count))
+        for i in 0..<frames {
+            let t = Double(i) / sr
+            let attack = min(1.0, Double(i) / 400.0)
+            let decay = exp(-t * 6.0)
+            var sum = 0.0
+            for f in frequencies { sum += sin(2 * .pi * f * t) }
+            ch[i] = Float(sum * scale * attack * decay)
+        }
+        player.stop()
+        player.scheduleBuffer(buf, at: nil, options: [])
+        player.play()
+    }
+}

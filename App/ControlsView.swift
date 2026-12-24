@@ -1,120 +1,332 @@
 import SwiftUI
 
-/// Autopilot, radios and transponder, for one iPad or a second one beside the PFD.
+/// Autopilot (GFC 500 + Yoke Strip), Audio Panel (PMA1000BT), Radios (COM1/2 & NAV1/2),
+/// and Transponder (GTX 345), for one iPad, Mac, or a second iPad beside the PFD.
 struct ControlsView: View {
     @ObservedObject var navigator: Navigator
+    @EnvironmentObject private var rsg: RealSimGearGFC500
     let level: () -> Void
     let nudge: (Double) -> Void
     let values: [DataRef: Double]
     let isLive: Bool
+    var identUntil: Date? = nil
+    var topPadding: CGFloat = 50
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
 
     @State private var entry = ""
+    @State private var radioBank = 1  // 1: COM1/NAV1, 2: COM2/NAV2
+    @State private var wheelClicks = 0
+    @AppStorage("displayBrightness") private var brightness = 1.0
+    @AppStorage("com833") private var com833 = false
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             if !isLive {
                 Text("NO DATA FROM X-PLANE")
                     .font(.headline).padding(6).background(.red)
             }
-            autopilot
+            if rsg.physicalReplacesOnScreen {
+                hardwareAPStandbyStrip
+            } else {
+                autopilot
+            }
             audio
-            HStack(alignment: .top, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
                 radios
                 transponder
             }
         }
-        .padding(.top, 52)
-        .padding([.horizontal, .bottom], 16)
+        .padding(.top, topPadding)
+        .padding([.horizontal, .bottom], 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(.white)
         .disabled(!isLive)
+        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
     }
 
     private func on(_ ref: DataRef, _ level: Double = 1) -> Bool {
         isLive && (values[ref] ?? 0) >= level
     }
 
-    // MARK: - Autopilot
+    /// Compact GI 275 Standby + RealSimGear GFC 500 status & Yoke strip when using physical GFC 500 hardware.
+    private var hardwareAPStandbyStrip: some View {
+        HStack(spacing: 12) {
+            GI275View(navigator: navigator, values: values, isLive: isLive, set: set)
+                .frame(width: 240, height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(white: 0.3), lineWidth: 1))
 
-    private var autopilot: some View {
-        panel("GFC 500") {
-            HStack(spacing: 8) {
-                key("AP", lit: on(.autopilot)) { press(.autopilot) }
-                // The GFC 500 ignores the FD key while the autopilot is engaged.
-                key("FD", lit: on(.director)) { if !on(.autopilot) { press(.flightDirector) } }
-                key("YD", lit: on(.yawDamper)) { press(.yawDamper) }
-                key("LVL", lit: false) { level() }
-                key("HDG", lit: on(.headingMode, 2)) { press(.heading) }
-                key("NAV", lit: on(.navMode) || on(.gpsMode), armed: values[.navMode] == 1) { press(.nav) }
-                key("APR", lit: on(.approachMode) || on(.glideslopeMode), armed: values[.glideslopeMode] == 1) { press(.approach) }
-            }
-            HStack(spacing: 8) {
-                key("IAS", lit: on(.speedMode, 2)) { press(.indicatedAirspeed) }
-                key("VS", lit: on(.vsMode, 2)) { press(.verticalSpeed) }
-                key("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
-                key("VNAV", lit: navigator.vnavCoupled, armed: navigator.vnavArmed && !navigator.vnavCoupled) {
-                    navigator.toggleVNAV()
+            panel("REALSIMGEAR GFC 500 · HARDWARE") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Circle().fill(rsg.isConnected ? Color.green : Color.orange).frame(width: 10, height: 10)
+                        Text(rsg.statusText).font(.subheadline.bold())
+                            .foregroundStyle(rsg.isConnected ? .green : .orange)
+                        Spacer()
+                        if !rsg.isConnected {
+                            Button("Connect") { rsg.scanAndConnect() }
+                                .buttonStyle(.borderedProminent).controlSize(.small)
+                        }
+                    }
+                    Text("Physical GFC 500 active — on-screen AP replaced by GI 275 Standby.")
+                        .font(.caption).foregroundStyle(.gray)
+                    HStack(spacing: 8) {
+                        Button { press(.apDisconnect) } label: {
+                            Text("AP DISC").font(.headline).frame(maxWidth: .infinity, minHeight: 46)
+                                .background(Color.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
+                        }.buttonStyle(.plain)
+                        Button { press(.goAround) } label: {
+                            Text("TO/GA").font(.headline).frame(maxWidth: .infinity, minHeight: 46)
+                                .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 8))
+                        }.buttonStyle(.plain)
+                        Button { press(.cws) } label: {
+                            Text("CWS").font(.headline).frame(maxWidth: .infinity, minHeight: 46)
+                                .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 8))
+                        }.buttonStyle(.plain)
+                    }
                 }
-                key("TO/GA", lit: on(.togaStatus)) { press(.goAround) }
-                key("NOSE DN", lit: false) { nudge(-1) }
-                key("NOSE UP", lit: false) { nudge(1) }
-            }
-            HStack(spacing: 24) {
-                // Tap a value to sync it, like pushing the knob.
-                stepper("HDG", values[.headingBug].map { String(format: "%03.0f°", $0) }, sync: {
-                    if let heading = values[.heading] { set(.headingBug, heading.rounded()) }
-                }) { turn in
-                    guard let bug = values[.headingBug] else { return }
-                    set(.headingBug, (bug.rounded() + turn + 360).truncatingRemainder(dividingBy: 360))
-                }
-                stepper("ALT SEL", values[.selectedAltitude].map { String(format: "%.0f ft", $0) }, sync: {
-                    if let altitude = values[.altitude] { set(.selectedAltitude, (altitude / 10).rounded() * 10) }
-                }) { turn in
-                    guard let selected = values[.selectedAltitude] else { return }
-                    set(.selectedAltitude, max(0, selected + turn * 100))
-                }
-                Text(target).font(.title3.monospacedDigit()).foregroundStyle(.cyan)
-                    .frame(maxWidth: .infinity)
             }
         }
     }
 
+    // MARK: - GFC 500 Autopilot (Real Faceplate Ergonomics + Yoke Strip)
+
+    private var autopilot: some View {
+        panel("GARMIN GFC 500") {
+            HStack(alignment: .center, spacing: 10) {
+                // Left block: HDG knob + Lateral modes (HDG / NAV / APR)
+                VStack(spacing: 8) {
+                    rotaryControl(
+                        title: "HDG",
+                        value: values[.headingBug].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---",
+                        syncLabel: "PUSH SYNC",
+                        sync: { if let h = values[.heading] { set(.headingBug, h.rounded()) } },
+                        coarseStep: { delta in turnHeading(delta * 10) },
+                        fineStep: { delta in turnHeading(delta) }
+                    )
+                    HStack(spacing: 6) {
+                        key("HDG", lit: on(.headingMode, 2)) { press(.heading) }
+                        key("NAV", lit: on(.navMode, 2) || on(.gpsMode, 2),
+                            armed: values[.navMode] == 1 || values[.gpsMode] == 1) { press(.nav) }
+                        key("APR", lit: on(.approachMode, 2) || on(.glideslopeMode, 2),
+                            armed: values[.approachMode] == 1 || values[.glideslopeMode] == 1) { press(.approach) }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                // Center-left: AP / FD / YD / Blue LVL
+                VStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        key("AP", lit: on(.autopilot)) { press(.autopilot) }
+                        // Real GFC 500 ignores FD press while AP servos are engaged.
+                        key("FD", lit: on(.director)) { if !on(.autopilot) { press(.flightDirector) } }
+                    }
+                    HStack(spacing: 6) {
+                        key("YD", lit: on(.yawDamper)) { press(.yawDamper) }
+                        Button(action: level) {
+                            VStack(spacing: 4) {
+                                Capsule().fill(on(.autopilot) && on(.rollMode, 2) && on(.altitudeMode, 2) ? .green : Color.white.opacity(0.6))
+                                    .frame(width: 24, height: 4)
+                                Text("LVL").font(.headline.bold())
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(Color(red: 0.08, green: 0.36, blue: 0.82), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(width: 170)
+
+                // Center: Vertical Trim-Style Pitch Wheel (UP = NOSE DN, DOWN = NOSE UP!)
+                pitchWheel
+
+                // Right block: Vertical modes (ALT / VS / VNAV / IAS) + ALT SEL knob
+                VStack(spacing: 8) {
+                    rotaryControl(
+                        title: "ALT SEL",
+                        value: values[.selectedAltitude].map { String(format: "%.0f ft", $0) } ?? "---",
+                        syncLabel: "PUSH SYNC",
+                        sync: { if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100) } },
+                        coarseStep: { delta in turnAlt(delta * 1000) },
+                        fineStep: { delta in turnAlt(delta * 100) }
+                    )
+                    HStack(spacing: 6) {
+                        key("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
+                        key("VS", lit: on(.vsMode, 2)) {
+                            if !on(.vsMode, 2), let vs = values[.verticalSpeed] {
+                                set(.selectedVerticalSpeed, (vs / 100).rounded() * 100)
+                            }
+                            press(.verticalSpeed)
+                        }
+                        key("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
+                            armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
+                            navigator.toggleVNAV()
+                        }
+                        key("IAS", lit: on(.speedMode, 2)) {
+                            if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
+                                set(.selectedAirspeed, ias.rounded())
+                            }
+                            press(.indicatedAirspeed)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+
+            // Yoke / Throttle switches strip: Red AP DISC, TO/GA, CWS + active target readout
+            HStack(spacing: 10) {
+                Button { press(.apDisconnect) } label: {
+                    Text("AP DISC (Yoke)")
+                        .font(.subheadline.bold())
+                        .frame(width: 145, height: 36)
+                        .background(Color(red: 0.72, green: 0.12, blue: 0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+
+                key("TO/GA", lit: on(.togaStatus)) { press(.goAround) }
+                    .frame(width: 110, height: 38)
+
+                key("CWS", lit: false) { press(.cws) }
+                    .frame(width: 90, height: 38)
+
+                Spacer()
+
+                Text(target).font(.title3.monospacedDigit()).foregroundStyle(.cyan)
+            }
+        }
+    }
+
+    private var pitchWheel: some View {
+        VStack(spacing: 3) {
+            Button { nudge(-1) } label: {
+                Text("DN ▲").font(.caption.bold())
+                    .frame(width: 68, height: 26)
+                    .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+
+            // Draggable vertical wheel: drag UP = NOSE DN, drag DOWN = NOSE UP (real GFC 500!)
+            VStack(spacing: 4) {
+                ForEach(0..<5, id: \.self) { _ in
+                    Capsule().fill(Color(white: 0.45)).frame(width: 44, height: 3)
+                }
+            }
+            .frame(width: 68, height: 48)
+            .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.6), lineWidth: 1))
+            .gesture(DragGesture(minimumDistance: 6)
+                .onChanged { drag in
+                    // Dragging DOWN is positive translation.height => NOSE UP (+1).
+                    let total = Int(drag.translation.height / 14)
+                    let clicks = total - wheelClicks
+                    if clicks != 0 {
+                        wheelClicks = total
+                        nudge(Double(clicks))
+                    }
+                }
+                .onEnded { _ in wheelClicks = 0 })
+
+            Button { nudge(1) } label: {
+                Text("UP ▼").font(.caption.bold())
+                    .frame(width: 68, height: 26)
+                    .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func turnHeading(_ delta: Double) {
+        guard let bug = values[.headingBug] else { return }
+        set(.headingBug, (bug.rounded() + delta + 360).truncatingRemainder(dividingBy: 360))
+    }
+
+    private func turnAlt(_ delta: Double) {
+        guard let selected = values[.selectedAltitude] else { return }
+        set(.selectedAltitude, max(0, (selected / 100).rounded() * 100 + delta))
+    }
+
     private var target: String {
-        if on(.vsMode, 2) { return String(format: "VS %.0f fpm", values[.selectedVerticalSpeed] ?? 0) }
+        if navigator.vnavAltCaptured != nil {
+            return String(format: "ALTV %.0f ft", navigator.vnavAltCaptured ?? 0)
+        }
+        if navigator.vnavCoupled {
+            return String(format: "VNAV %+.0f fpm", values[.selectedVerticalSpeed] ?? 0)
+        }
+        if on(.vsMode, 2) { return String(format: "VS %+.0f fpm", values[.selectedVerticalSpeed] ?? 0) }
         if on(.speedMode, 2) { return String(format: "IAS %.0f kt", values[.selectedAirspeed] ?? 0) }
+        if on(.altitudeMode, 2) {
+            let held = values[.altitudeHoldFt] ?? values[.altitude] ?? 0
+            return String(format: "ALT %.0f ft", (held / 10).rounded() * 10)
+        }
         return ""
     }
 
-    // MARK: - Audio panel
+    // MARK: - PMA1000BT Audio Panel (with live O / M / I Marker Lights)
 
     private var audio: some View {
         panel("PMA1000BT AUDIO") {
             HStack(spacing: 8) {
-                key("MIC 1", lit: isLive && values[.micSelect] == 6) { set(.micSelect, 6) }
-                key("MIC 2", lit: isLive && values[.micSelect] == 7) { set(.micSelect, 7) }
+                key("MIC 1", lit: isLive && values[.micSelect] == 6) {
+                    set(.micSelect, 6)
+                    set(.listenCom1, 1)
+                }
+                key("MIC 2", lit: isLive && values[.micSelect] == 7) {
+                    set(.micSelect, 7)
+                    set(.listenCom2, 1)
+                }
                 Divider().frame(height: 40)
                 ForEach(Self.sources, id: \.0) { name, ref in
                     key(name, lit: on(ref)) { set(ref, on(ref) ? 0 : 1) }
                 }
+                Divider().frame(height: 40)
+                // Live Marker Beacon annunciators + HI/LO sens
+                HStack(spacing: 4) {
+                    markerLamp("O", lit: on(.outerMarker), color: .cyan)
+                    markerLamp("M", lit: on(.middleMarker), color: .yellow)
+                    markerLamp("I", lit: on(.innerMarker), color: .white)
+                }
+                key(on(.markerSens) ? "HI" : "LO", lit: on(.markerSens)) {
+                    set(.markerSens, on(.markerSens) ? 0 : 1)
+                }
+                .frame(width: 54)
             }
         }
+    }
+
+    private func markerLamp(_ letter: String, lit: Bool, color: Color) -> some View {
+        Text(letter).font(.headline.bold())
+            .foregroundStyle(lit ? .black : .gray)
+            .frame(width: 30, height: 36)
+            .background(lit ? color : Color(white: 0.16), in: Circle())
+            .overlay(Circle().stroke(Color.gray.opacity(0.6), lineWidth: 1))
     }
 
     private static let sources: [(String, DataRef)] = [
         ("COM 1", .listenCom1), ("COM 2", .listenCom2), ("NAV 1", .listenNav1),
         ("NAV 2", .listenNav2), ("DME", .listenDME), ("MKR", .listenMarker)]
 
-    // MARK: - Radios
+    // MARK: - Radios (COM1/NAV1 & COM2/NAV2)
 
     private var radios: some View {
-        panel("COM 1 / NAV 1") {
-            radio("COM", active: .com1Active, standby: .com1Standby, divisor: 1000, digits: 3,
-                  swap: .swapCom1, coarse: 1000, fine: 25, range: 118000...136975)
-            Divider()
-            radio("NAV", active: .nav1Active, standby: .nav1Standby, divisor: 100, digits: 2,
-                  swap: .swapNav1, coarse: 100, fine: 5, range: 10800...11795)
+        panel(radioBank == 1 ? "COM 1 / NAV 1" : "COM 2 / NAV 2") {
+            HStack(spacing: 6) {
+                key("COM 1 / NAV 1", lit: radioBank == 1) { radioBank = 1 }
+                key("COM 2 / NAV 2", lit: radioBank == 2) { radioBank = 2 }
+            }
+            if radioBank == 1 {
+                radio("COM1", active: .com1Active, standby: .com1Standby, divisor: 1000, digits: 3,
+                      swap: .swapCom1, coarse: 1000, fine: com833 ? 5 : 25, range: 118000...136995)
+                Divider()
+                radio("NAV1", active: .nav1Active, standby: .nav1Standby, divisor: 100, digits: 2,
+                      swap: .swapNav1, coarse: 100, fine: 5, range: 10800...11795)
+            } else {
+                radio("COM2", active: .com2Active, standby: .com2Standby, divisor: 1000, digits: 3,
+                      swap: .swapCom2, coarse: 1000, fine: com833 ? 5 : 25, range: 118000...136995)
+                Divider()
+                radio("NAV2", active: .nav2Active, standby: .nav2Standby, divisor: 100, digits: 2,
+                      swap: .swapNav2, coarse: 100, fine: 5, range: 10800...11795)
+            }
         }
     }
 
@@ -123,7 +335,6 @@ struct ControlsView: View {
         func shown(_ ref: DataRef) -> String {
             values[ref].map { String(format: "%.\(digits)f", $0 / divisor) } ?? "---"
         }
-        // Each knob wraps on its own, as on a real radio.
         func tune(_ megahertz: Int, _ kilohertz: Int) {
             guard let value = values[standby] else { return }
             let current = Int(value.rounded())
@@ -139,7 +350,7 @@ struct ControlsView: View {
                 Text(name).font(.headline).foregroundStyle(.gray)
                 Text(shown(active)).foregroundStyle(.green)
                 Spacer()
-                key("⇄", lit: false) { press(swap) }.frame(width: 70)
+                key("⇄", lit: false) { press(swap) }.frame(width: 64)
                 Spacer()
                 Text(shown(standby)).foregroundStyle(.cyan)
             }
@@ -153,17 +364,34 @@ struct ControlsView: View {
         }
     }
 
-    // MARK: - Transponder
+    // MARK: - GTX 345 Transponder
 
     private var transponder: some View {
-        panel("GTX 345") {
+        let pAlt: String = {
+            guard let alt = values[.altitude], let baro = values[.baro] else { return "----" }
+            let pa = ((alt + (29.92 - baro) * 1000) / 100).rounded() * 100
+            return pa >= 18000 ? String(format: "FL%03.0f", pa / 100) : String(format: "ALT %.0f", pa)
+        }()
+        let identLit = on(.transponderIdent) || (identUntil.map { Date() < $0 } ?? false)
+        return panel("GARMIN GTX 345") {
             HStack {
-                Text(entry.isEmpty ? values[.squawk].map { String(format: "%04.0f", $0) } ?? "----"
-                                   : entry + String(repeating: "_", count: 4 - entry.count))
-                    .font(.largeTitle.monospacedDigit())
-                    .foregroundStyle(entry.isEmpty ? .green : .cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.isEmpty ? values[.squawk].map { String(format: "%04.0f", $0) } ?? "----"
+                                       : entry + String(repeating: "_", count: 4 - entry.count))
+                        .font(.largeTitle.monospacedDigit())
+                        .foregroundStyle(entry.isEmpty ? .green : .cyan)
+                    HStack(spacing: 10) {
+                        Text(pAlt).font(.caption.monospacedDigit()).foregroundStyle(.cyan)
+                        if on(.transponderLight, 0.5) {
+                            Text("R").font(.caption.bold()).foregroundStyle(.green)
+                        }
+                        if identLit {
+                            Text("IDENT").font(.caption.bold()).foregroundStyle(.yellow)
+                        }
+                    }
+                }
                 Spacer()
-                key("IDENT", lit: false) { press(.ident) }.frame(width: 100)
+                key("IDENT", lit: identLit) { press(.ident) }.frame(width: 96)
             }
             ForEach([[0, 1, 2, 3], [4, 5, 6, 7]], id: \.self) { row in
                 HStack(spacing: 8) {
@@ -172,8 +400,8 @@ struct ControlsView: View {
                     }
                 }
             }
-            HStack(spacing: 8) {
-                ForEach([(1, "STBY"), (2, "ON"), (3, "ALT")], id: \.0) { mode, name in
+            HStack(spacing: 6) {
+                ForEach([(0, "OFF"), (1, "STBY"), (5, "GND"), (2, "ON"), (3, "ALT")], id: \.0) { mode, name in
                     key(name, lit: isLive && values[.transponderMode].map { Int($0) } == mode) {
                         set(.transponderMode, Double(mode))
                     }
@@ -187,7 +415,6 @@ struct ControlsView: View {
         }
     }
 
-    /// The code is sent once all four digits are in.
     private func enter(_ digit: Int) {
         entry += "\(digit)"
         if entry.count == 4 {
@@ -211,28 +438,33 @@ struct ControlsView: View {
     private func key(_ title: String, lit: Bool, armed: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
-                // Green bar: active. White bar: armed.
-                Capsule().fill(armed ? .white : (lit ? .green : Color(white: 0.3))).frame(width: 24, height: 4)
-                Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.6)
+                // Captured (green) takes priority over armed (white) — e.g. LOC captured while GS still armed!
+                Capsule().fill(lit ? .green : (armed ? .white : Color(white: 0.3))).frame(width: 24, height: 4)
+                Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.55)
             }
-            .frame(maxWidth: .infinity, minHeight: 48)
+            .frame(maxWidth: .infinity, minHeight: 46)
             .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
     }
 
-    private func stepper(_ name: String, _ value: String?, sync: @escaping () -> Void,
-                         turn: @escaping (Double) -> Void) -> some View {
-        HStack(spacing: 8) {
-            key("−", lit: false) { turn(-1) }.frame(width: 56)
-            VStack {
-                Text(name).font(.caption).foregroundStyle(.gray)
-                Text(value ?? "---").font(.title3.monospacedDigit()).foregroundStyle(.cyan)
+    private func rotaryControl(title: String, value: String, syncLabel: String,
+                               sync: @escaping () -> Void,
+                               coarseStep: @escaping (Double) -> Void,
+                               fineStep: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 4) {
+            key("≪", lit: false) { coarseStep(-1) }.frame(width: 44)
+            key("−", lit: false) { fineStep(-1) }.frame(width: 44)
+            VStack(spacing: 1) {
+                Text(title).font(.caption2).foregroundStyle(.gray)
+                Text(value).font(.headline.monospacedDigit()).foregroundStyle(.cyan)
+                Text(syncLabel).font(.system(size: 9)).foregroundStyle(.gray)
             }
-            .frame(width: 100)
+            .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
             .onTapGesture(perform: sync)
-            key("+", lit: false) { turn(1) }.frame(width: 56)
+            key("+", lit: false) { fineStep(1) }.frame(width: 44)
+            key("≫", lit: false) { coarseStep(1) }.frame(width: 44)
         }
     }
 }

@@ -6,10 +6,20 @@ final class Cockpit: ObservableObject {
     let link = XPlaneLink()
     let navigator = Navigator()
     let computer = EngineComputer()
+    let connext = ConnextBridge()
+    let panelSync = PanelSync()
+    let midi = MIDIKnobController()
+    let rsgGfc500 = RealSimGearGFC500()
+    let tracker = ApproachTracker()
     private var tick: Timer?
 
     init() {
         navigator.attach(link)
+        connext.start(navigator: navigator, link: link)
+        panelSync.start(navigator: navigator)
+        midi.start(link: link, navigator: navigator)
+        rsgGfc500.start(link: link, navigator: navigator)
+        tracker.start(link: link, navigator: navigator)
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -31,8 +41,20 @@ struct AvionicsApp: App {
                 .environmentObject(cockpit.link)
                 .environmentObject(cockpit.navigator)
                 .environmentObject(cockpit.computer)
+                .environmentObject(cockpit.connext)
+                .environmentObject(cockpit.panelSync)
+                .environmentObject(cockpit.midi)
+                .environmentObject(cockpit.rsgGfc500)
+                .environmentObject(cockpit.tracker)
+                .onOpenURL { url in
+                    cockpit.connext.handleIncomingFile(url)
+                }
         } defaultValue: {
-            Screen(rawValue: UserDefaults.standard.string(forKey: "screen") ?? "") ?? .pfd
+            if let saved = UserDefaults.standard.string(forKey: "screen"),
+               let screen = Screen(rawValue: saved) {
+                return screen
+            }
+            return ProcessInfo.processInfo.isiOSAppOnMac ? .quad : .pfd
         }
         .commands { CockpitCommands(link: cockpit.link, navigator: cockpit.navigator) }
         .onChange(of: scenePhase, initial: true) { _, phase in
