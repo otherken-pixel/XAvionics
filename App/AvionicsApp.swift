@@ -70,7 +70,7 @@ struct AvionicsApp: App {
     var body: some Scene {
         // One window per screen; asking for one that is open brings it forward.
         WindowGroup(for: Screen.self) { $screen in
-            RootView(screen: $screen)
+            RootView(screen: $screen, cockpit: cockpit)
                 .environmentObject(cockpit.link)
                 .environmentObject(cockpit.navigator)
                 .environmentObject(cockpit.computer)

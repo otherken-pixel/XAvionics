@@ -48,44 +48,54 @@ struct CommsCoachView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "waveform.and.mic")
-                .foregroundStyle(.cyan)
-            VStack(alignment: .leading, spacing: 1) {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform.and.mic")
+                    .foregroundStyle(.cyan)
                 Text("ATC & RADIO COACH")
                     .font(.caption.bold())
                     .foregroundStyle(.cyan)
+                    .lineLimit(1)
                 if let s = atc.activeScenario {
-                    Text("\(s.routeBadge) · \(atc.tailNumber)")
+                    Text("· \(s.routeBadge) · \(atc.tailNumber)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.gray)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 4)
+
+                Button {
+                    showAllSteps.toggle()
+                    CockpitHaptics.softkeyTap()
+                } label: {
+                    Image(systemName: showAllSteps ? "list.bullet.circle.fill" : "list.bullet.circle")
+                        .font(.title3)
+                        .foregroundStyle(showAllSteps ? .cyan : .gray)
+                }
+                .buttonStyle(.plain)
+                .help("Show all mission steps")
+
+                if let onClose {
+                    Button {
+                        CockpitHaptics.softkeyTap()
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.gray)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            Spacer()
+
+            // Full-width segmented mode picker (zero truncation of Guided / Prompted / Checkride)
             Picker("Coach", selection: $atc.coachMode) {
                 ForEach(RadioCoachMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 210)
-
-            Button {
-                showAllSteps.toggle()
-            } label: {
-                Image(systemName: showAllSteps ? "list.bullet.circle.fill" : "list.bullet.circle")
-                    .foregroundStyle(showAllSteps ? .cyan : .gray)
-            }
-            .buttonStyle(.plain)
-            .help("Show all mission steps")
-
-            if let onClose {
-                Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.gray)
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -95,30 +105,33 @@ struct CommsCoachView: View {
     // MARK: - Active Step & PTT
 
     private func statusBanner(_ s: FlightScenario) -> some View {
-        HStack(spacing: 8) {
-            Text("STEP \(min(atc.currentStepIndex + 1, max(1, atc.steps.count)))/\(max(1, atc.steps.count))")
-                .font(.caption2.bold().monospacedDigit())
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Color.cyan.opacity(0.22), in: Capsule())
-                .foregroundStyle(.cyan)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("STEP \(min(atc.currentStepIndex + 1, max(1, atc.steps.count)))/\(max(1, atc.steps.count))")
+                    .font(.caption2.bold().monospacedDigit())
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Color.cyan.opacity(0.22), in: Capsule())
+                    .foregroundStyle(.cyan)
 
-            Text(simulator.phase.rawValue.uppercased())
-                .font(.caption2.bold())
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Color.green.opacity(0.22), in: Capsule())
-                .foregroundStyle(.green)
-
-            if let atis = atc.activeATISStation {
-                Label(atis, systemImage: "speaker.wave.2.fill")
+                Text(simulator.phase.rawValue.uppercased())
                     .font(.caption2.bold())
-                    .foregroundStyle(.yellow)
-                    .lineLimit(1)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Color.green.opacity(0.22), in: Capsule())
+                    .foregroundStyle(.green)
+
+                if let atis = atc.activeATISStation {
+                    Label(atis, systemImage: "speaker.wave.2.fill")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.yellow)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer()
             Text(s.weather.metarSummary)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(.gray)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -339,7 +352,21 @@ struct CommsCoachView: View {
                     Text(check.label)
                         .font(.caption.bold())
                         .foregroundStyle(check.satisfied ? .white : Color(white: 0.78))
-                    Spacer()
+                    Spacer(minLength: 4)
+                    if !check.satisfied, atc.coachMode == .guided,
+                       check.label.localizedCaseInsensitiveContains("Baro"),
+                       let targetBaro = atc.activeScenario?.weather.altimeterInHg {
+                        Button(String(format: "Set %.2f", targetBaro)) {
+                            link.set(.baro, to: targetBaro)
+                            atc.refreshLiveChecks()
+                            CockpitHaptics.modeEngage()
+                        }
+                        .font(.caption2.bold().monospacedDigit())
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Color.cyan.opacity(0.22), in: Capsule())
+                        .foregroundStyle(.cyan)
+                        .buttonStyle(.plain)
+                    }
                     Text(check.detail)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(check.satisfied ? .green : .orange)

@@ -489,15 +489,17 @@ struct CompactGFC500Bar: View {
 // MARK: - Duo Stack: Native 1:1 GTN 650Xi Top + Compact GFC 500 Bottom
 
 struct DuoStackView<GTN: View>: View {
-    @ObservedObject var link: XPlaneLink
+    let link: XPlaneLink
     @ObservedObject var telemetry: PanelTelemetry
     let navigator: Navigator
     @ViewBuilder let gtn: () -> GTN
 
     var body: some View {
         GeometryReader { geo in
-            let gtnHeight = max(220, min(geo.size.height * 0.65, geo.size.width * (403.0 / 875.0) + 8))
-            let apHeight = max(168, geo.size.height - gtnHeight - 6)
+            let insetW = max(200, geo.size.width - 12)
+            let availH = max(360, geo.size.height - 6)
+            let gtnHeight = max(210, min(availH * 0.64, insetW * (403.0 / 875.0) + 6))
+            let apHeight = max(164, availH - gtnHeight - 6)
             VStack(spacing: 6) {
                 gtn()
                     .frame(maxWidth: .infinity)
@@ -516,28 +518,38 @@ struct DuoStackView<GTN: View>: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: apHeight)
             }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
         }
     }
 }
 
-// MARK: - Hinge-Aligned Duo Split: Portrait PFD Left | Portrait MFD / GTN / AP Right
+// MARK: - Hinge-Aligned Duo Split: Portrait PFD Left | Portrait MFD / GTN / AP / ATC Right
 
-struct DuoSplitView<PFD: View, MFD: View, GTN: View, AP: View>: View {
+struct DuoSplitView<PFD: View, MFD: View, GTN: View, AP: View, ATC: View>: View {
     let division: HingeDivision
+    var showATCTab: Bool = false
     @AppStorage("duoSplitRightPane") private var rightPaneRaw = RightPane.mfd.rawValue
     @ViewBuilder let leftPFD: () -> PFD
     @ViewBuilder let rightMFD: () -> MFD
     @ViewBuilder let rightGTN: () -> GTN
     @ViewBuilder let rightAP: () -> AP
+    @ViewBuilder let rightATC: () -> ATC
 
     enum RightPane: String, CaseIterable {
         case mfd = "MFD"
         case gtn = "GTN"
         case ap = "GFC 500"
+        case atc = "ATC"
+    }
+
+    private var availablePanes: [RightPane] {
+        showATCTab ? RightPane.allCases : [.mfd, .gtn, .ap]
     }
 
     private var rightPane: RightPane {
-        RightPane(rawValue: rightPaneRaw) ?? .mfd
+        let parsed = RightPane(rawValue: rightPaneRaw) ?? .mfd
+        return (parsed == .atc && !showATCTab) ? .mfd : parsed
     }
 
     var body: some View {
@@ -557,9 +569,9 @@ struct DuoSplitView<PFD: View, MFD: View, GTN: View, AP: View>: View {
                     .frame(width: seamW, height: geo.size.height)
 
                 VStack(spacing: 0) {
-                    // Slim right-pane mode bar (clears top-trailing chrome)
+                    // Slim right-pane mode bar (clears top-trailing chrome when floating)
                     HStack(spacing: 4) {
-                        ForEach(RightPane.allCases, id: \.self) { pane in
+                        ForEach(availablePanes, id: \.self) { pane in
                             Button {
                                 rightPaneRaw = pane.rawValue
                                 CockpitHaptics.softkeyTap()
@@ -569,7 +581,7 @@ struct DuoSplitView<PFD: View, MFD: View, GTN: View, AP: View>: View {
                                     .foregroundStyle(rightPane == pane ? .black : .white)
                                     .padding(.horizontal, 10)
                                     .frame(height: 28)
-                                    .background(rightPane == pane ? Color.cyan : Color(white: 0.2),
+                                    .background(rightPane == pane ? (pane == .atc ? Color.green : Color.cyan) : Color(white: 0.2),
                                                 in: Capsule())
                             }
                             .buttonStyle(.plain)
@@ -585,6 +597,7 @@ struct DuoSplitView<PFD: View, MFD: View, GTN: View, AP: View>: View {
                         case .mfd: rightMFD()
                         case .gtn: rightGTN()
                         case .ap: rightAP()
+                        case .atc: rightATC()
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

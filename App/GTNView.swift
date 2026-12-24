@@ -1652,7 +1652,9 @@ struct GTNView: View {
                         .id(navigator.plan.count)
                     }
                     .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
                 }
+                .clipped()
                 .onAppear { if autoScroll, let active = navigator.active { proxy.scrollTo(active) } }
                 .onChange(of: navigator.active) { _, active in
                     if autoScroll, let active { withAnimation { proxy.scrollTo(active) } }
@@ -1667,11 +1669,16 @@ struct GTNView: View {
         let airport = airportIdent(kind)
         return HStack(spacing: 4) {
             Button { header = kind } label: {
-                VStack(spacing: 0) {
+                VStack(spacing: 1) {
                     Text("\(kind.rawValue) – \(airport)")
+                        .font(.system(size: 14, weight: .bold))
+                        .lineLimit(1).minimumScaleFactor(0.8)
                     Text(name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                 }
-                .font(.headline)
+                .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, minHeight: 46)
                 .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 6))
             }

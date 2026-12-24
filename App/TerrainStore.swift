@@ -264,8 +264,10 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
             coords[i] = shaped * maxMeters
         }
 
-        var heights = [Float](repeating: 0, count: gridCount * gridCount)
+        var heights = [Float](repeating: .nan, count: gridCount * gridCount)
         var anyReal = false
+        var sumReal: Double = 0
+        var countReal = 0
 
         for row in 0..<gridCount {
             let northM = coords[row]
@@ -277,10 +279,25 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
                 if let h = elevationMeters(lat: lat, lon: lon) {
                     heights[base + col] = h
                     anyReal = true
-                } else {
-                    heights[base + col] = 0
+                    sumReal += Double(h)
+                    countReal += 1
                 }
             }
+        }
+
+        // Fill missing/still-downloading tiles with local anchor or mean ground elevation
+        // (never 0 m sea level) so unloaded tiles don't render as a vertical blue water wall.
+        let fallbackElev: Float = {
+            if let anchorElev = elevationMeters(lat: anchor.lat, lon: anchor.lon) {
+                return max(5.0, anchorElev)
+            }
+            if countReal > 0 {
+                return max(5.0, Float(sumReal / Double(countReal)))
+            }
+            return 0
+        }()
+        for i in heights.indices where heights[i].isNaN {
+            heights[i] = fallbackElev
         }
 
         // Compute smooth surface normals for crisp directional hill-shading.

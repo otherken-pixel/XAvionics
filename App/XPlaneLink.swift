@@ -31,11 +31,20 @@ final class PanelTelemetry: ObservableObject {
     @Published var gfcStatus = GFC500Status()
 }
 
+/// Discrete low-frequency session flags for root chrome so top bars and layout menus
+/// never re-evaluate on 20–30 Hz flight telemetry updates.
+@MainActor
+final class CockpitSessionState: ObservableObject {
+    @Published var isBench = false
+    @Published var discoveredHost: String?
+}
+
 /// Talks to X-Plane over an unconnected UDP socket, so replies are accepted
 /// whatever source port X-Plane sends them from. Also listens for X-Plane's
 /// BECN multicast beacon so the host IP can be discovered automatically.
 @MainActor
 final class XPlaneLink: ObservableObject {
+    let session = CockpitSessionState()
     @Published private(set) var values: [DataRef: Double] = [:]
     @Published private(set) var isLive = false
     /// Other aircraft, by X-Plane's TCAS slot.
@@ -90,11 +99,15 @@ final class XPlaneLink: ObservableObject {
         )
     }
     /// No X-Plane: made-up SR22 G1 values parked at KUZA, to practice controls offline.
-    @Published private(set) var isBench = false
+    @Published private(set) var isBench = false {
+        didSet { if session.isBench != isBench { session.isBench = isBench } }
+    }
     /// When true in Bench Mode, runs a 20 Hz kinematic flight model responding to GFC 500 & GTN.
     @Published private(set) var isBenchFlying = false
     /// Auto-discovered X-Plane host IP from the BECN multicast beacon.
-    @Published private(set) var discoveredHost: String?
+    @Published private(set) var discoveredHost: String? {
+        didSet { if session.discoveredHost != discoveredHost { session.discoveredHost = discoveredHost } }
+    }
 
     /// Optional callback fired whenever TO/GA is pressed so Navigator can activate missed approach.
     var onGoAround: (() -> Void)?
