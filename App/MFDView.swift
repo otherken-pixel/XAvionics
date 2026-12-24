@@ -47,6 +47,7 @@ struct MFDView: View {
     @State private var editingColumns = false
     @State private var metarText = ""
     @State private var metarLoading = false
+    @State private var loadedFreqKhz: Int?
 
     private let magenta = Color(red: 1, green: 0.2, blue: 1)
 
@@ -536,25 +537,57 @@ struct MFDView: View {
                 if radios.isEmpty {
                     Text("No frequencies available").foregroundStyle(.gray)
                 } else {
+                    let currentComStby = values[.com1Standby].map { Int($0.rounded()) }
+                    let currentNavStby = values[.nav1Standby].map { Int($0.rounded()) }
                     ScrollView {
                         VStack(spacing: 6) {
                             ForEach(radios, id: \.self) { radio in
+                                let tunable = radio.isVhfCom || radio.isVhfNav
+                                let canTap = set != nil && isLive && tunable
+                                let inStandby = (radio.isVhfCom && currentComStby.map { abs($0 - radio.khz) < 6 } == true)
+                                    || (radio.isVhfNav && currentNavStby == radio.khz / 10)
+                                let justLoaded = loadedFreqKhz == radio.khz
                                 Button {
-                                    set?(.com1Standby, Double(radio.khz))
+                                    loadStandby(radio)
                                 } label: {
-                                    HStack {
-                                        Text(radio.code).font(.headline).frame(width: 90, alignment: .leading)
-                                        Spacer()
-                                        Text(String(format: "%.3f MHz", Double(radio.khz) / 1000))
-                                            .font(.title3.monospacedDigit()).foregroundStyle(.cyan)
+                                    HStack(spacing: 10) {
+                                        Text(radio.displayName).font(.headline)
+                                            .lineLimit(1).minimumScaleFactor(0.8)
+                                        Spacer(minLength: 8)
+                                        Text(radio.isVhfNav
+                                             ? String(format: "%.2f MHz", Double(radio.khz) / 1000)
+                                             : String(format: "%.3f MHz", Double(radio.khz) / 1000))
+                                            .font(.title3.monospacedDigit())
+                                            .foregroundStyle(tunable ? .cyan : .gray)
                                         if set != nil {
-                                            Text("Tap → COM1 STBY").font(.caption).foregroundStyle(.gray)
+                                            Group {
+                                                if !tunable {
+                                                    Text("UHF").foregroundStyle(.gray)
+                                                } else if !isLive {
+                                                    Text("OFFLINE").foregroundStyle(.gray)
+                                                } else if justLoaded {
+                                                    Text("LOADED").bold().foregroundStyle(.green)
+                                                } else if inStandby {
+                                                    Text("IN STBY").bold().foregroundStyle(.green)
+                                                } else {
+                                                    Text(radio.isVhfNav ? "Tap → NAV1 STBY" : "Tap → COM1 STBY").foregroundStyle(.gray)
+                                                }
+                                            }
+                                            .font(.caption)
+                                            .frame(minWidth: 108, alignment: .trailing)
                                         }
                                     }
                                     .padding(10)
                                     .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(justLoaded || inStandby ? Color.green.opacity(0.75) : Color.clear, lineWidth: 1)
+                                    )
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(!canTap)
+                                .opacity(canTap || set == nil ? 1 : 0.55)
                             }
                         }
                     }
@@ -585,6 +618,23 @@ struct MFDView: View {
                 }
             }
             Spacer()
+        }
+    }
+
+    private func loadStandby(_ radio: AirportBook.Radio) {
+        guard let set, isLive else { return }
+        if radio.isVhfCom {
+            set(.com1Standby, Double(radio.khz))
+        } else if radio.isVhfNav {
+            set(.nav1Standby, Double(radio.khz / 10))
+        } else {
+            return
+        }
+        let target = radio.khz
+        loadedFreqKhz = target
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.2))
+            if loadedFreqKhz == target { loadedFreqKhz = nil }
         }
     }
 

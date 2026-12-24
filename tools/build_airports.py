@@ -4,7 +4,7 @@
 Usage: python3 tools/build_airports.py "~/X-Plane 12/Global Scenery/Global Airports/Earth nav data/apt.dat"
 
 Writes App/NavData/airports.txt and App/NavData/runways.txt, US airports only:
-  airports.txt: ident|name|CODE:kHz,...|ENDS:lenFt:widFt:surface:lighted,...
+  airports.txt: ident|name|CODE:kHz[:label],...|ENDS:lenFt:widFt:surface:lighted,...
   runways.txt:  ident|elevFt|end1:lat1:lon1:end2:lat2:lon2:widFt,...
 Ignored by git like the rest of NavData. Don't publish it.
 """
@@ -74,7 +74,9 @@ with open(source, encoding="utf-8", errors="replace") as file:
             khz = int(f[1])
             if len(f[0]) == 2:
                 khz *= 10
-            current["radios"].append(f"{CODES[f[0]]}:{khz}")
+            label = " ".join(f[2:]).replace("|", " ").replace(",", " ").replace(":", " ").strip()
+            entry = f"{CODES[f[0]]}:{khz}:{label}" if label else f"{CODES[f[0]]}:{khz}"
+            current["radios"].append(entry)
 keep()
 
 os.makedirs(os.path.dirname(target), exist_ok=True)

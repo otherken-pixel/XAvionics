@@ -72,6 +72,7 @@ struct GTNView: View {
     @State private var airwayByDistance = true
     @State private var infoTab: InfoTab = .info
     @State private var findFreqTab = "Nearest"
+    @State private var loadedFreqKhz: Int?
     @State private var monitorStandby = false
     @State private var metarText: String = ""
     @State private var metarLoading = false
@@ -830,22 +831,27 @@ struct GTNView: View {
                                 if let entry = book.entries[ident], !entry.radios.isEmpty {
                                     Text("\(ident) — \(entry.name)").font(.caption.bold()).foregroundStyle(.cyan)
                                         .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
-                                    ForEach(entry.radios, id: \.self) { radio in
+                                    ForEach(entry.radios.filter(\.isVhfCom), id: \.self) { radio in
                                         Button {
+                                            knobOnNav = false
                                             set(.com1Standby, Double(radio.khz))
                                             dismissFreqFind()
                                         } label: {
-                                            HStack {
-                                                Text(radio.code).bold().frame(width: 72, alignment: .leading)
-                                                Spacer()
+                                            HStack(spacing: 8) {
+                                                Text(radio.displayName).bold()
+                                                    .lineLimit(1).minimumScaleFactor(0.8)
+                                                Spacer(minLength: 8)
                                                 Text(String(format: "%.3f", Double(radio.khz) / 1000))
                                                     .font(.title3.monospacedDigit()).foregroundStyle(.cyan)
                                             }
                                             .padding(.horizontal, 10)
                                             .frame(height: 36)
                                             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                                            .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(!isLive)
+                                        .opacity(isLive ? 1 : 0.45)
                                     }
                                 }
                             }
@@ -1822,22 +1828,54 @@ struct GTNView: View {
                 if radios.isEmpty {
                     Text("No frequencies in database").foregroundStyle(.gray)
                 } else {
+                    let currentComStby = values[.com1Standby].map { Int($0.rounded()) }
+                    let currentNavStby = values[.nav1Standby].map { Int($0.rounded()) }
                     VStack(spacing: 4) {
                         ForEach(radios, id: \.self) { radio in
+                            let tunable = radio.isVhfCom || radio.isVhfNav
+                            let canTap = isLive && tunable
+                            let inStandby = (radio.isVhfCom && currentComStby.map { abs($0 - radio.khz) < 6 } == true)
+                                || (radio.isVhfNav && currentNavStby == radio.khz / 10)
+                            let justLoaded = loadedFreqKhz == radio.khz
                             Button {
-                                set(.com1Standby, Double(radio.khz))
+                                loadStandby(radio)
                             } label: {
-                                HStack {
-                                    Text(radio.code).bold().frame(width: 72, alignment: .leading)
-                                    Spacer()
-                                    Text(String(format: "%.3f", Double(radio.khz) / 1000))
-                                        .font(.title3.monospacedDigit()).foregroundStyle(.cyan)
-                                    Text("→ STBY").font(.caption).foregroundStyle(.gray)
+                                HStack(spacing: 8) {
+                                    Text(radio.displayName).bold()
+                                        .lineLimit(1).minimumScaleFactor(0.8)
+                                    Spacer(minLength: 8)
+                                    Text(radio.isVhfNav
+                                         ? String(format: "%.2f", Double(radio.khz) / 1000)
+                                         : String(format: "%.3f", Double(radio.khz) / 1000))
+                                        .font(.title3.monospacedDigit())
+                                        .foregroundStyle(tunable ? .cyan : .gray)
+                                    Group {
+                                        if !tunable {
+                                            Text("UHF").foregroundStyle(.gray)
+                                        } else if !isLive {
+                                            Text("OFFLINE").foregroundStyle(.gray)
+                                        } else if justLoaded {
+                                            Text("LOADED").bold().foregroundStyle(.green)
+                                        } else if inStandby {
+                                            Text("IN STBY").bold().foregroundStyle(.green)
+                                        } else {
+                                            Text(radio.isVhfNav ? "→ NAV STBY" : "→ STBY").foregroundStyle(.gray)
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .frame(minWidth: 68, alignment: .trailing)
                                 }
                                 .padding(.horizontal, 10).frame(height: 36)
                                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(justLoaded || inStandby ? Color.green.opacity(0.75) : Color.clear, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(!canTap)
+                            .opacity(canTap ? 1 : 0.55)
                         }
                     }
                 }
@@ -1877,6 +1915,25 @@ struct GTNView: View {
                         .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
                 }
             }
+        }
+    }
+
+    private func loadStandby(_ radio: AirportBook.Radio) {
+        guard isLive else { return }
+        if radio.isVhfCom {
+            knobOnNav = false
+            set(.com1Standby, Double(radio.khz))
+        } else if radio.isVhfNav {
+            knobOnNav = true
+            set(.nav1Standby, Double(radio.khz / 10))
+        } else {
+            return
+        }
+        let target = radio.khz
+        loadedFreqKhz = target
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.2))
+            if loadedFreqKhz == target { loadedFreqKhz = nil }
         }
     }
 

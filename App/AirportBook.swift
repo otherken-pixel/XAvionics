@@ -6,6 +6,34 @@ struct AirportBook: Sendable {
     struct Radio: Hashable, Sendable {
         let code: String   // TWR, GND, ATIS, CLNC, APP, DEP, UNICOM...
         let khz: Int
+        let label: String  // Optional descriptive name from apt.dat (e.g. "CLT APP/DEP", "GND NORTH")
+
+        init(code: String, khz: Int, label: String = "") {
+            self.code = code
+            self.khz = khz
+            self.label = label
+        }
+
+        /// True if this frequency is in the civil VHF COM band (118.000–136.995 MHz).
+        var isVhfCom: Bool { (118000...136995).contains(khz) }
+
+        /// True if this frequency is in the VHF NAV band (108.000–117.950 MHz, e.g. VOR-broadcast ATIS).
+        var isVhfNav: Bool { (108000...117950).contains(khz) }
+
+        /// Human-readable station name for Waypoint Info and Frequency Find lists.
+        var displayName: String {
+            if !label.isEmpty { return label }
+            switch code {
+            case "ATIS":   return "ATIS / AWOS"
+            case "UNICOM": return "UNICOM / CTAF"
+            case "CLNC":   return "Clearance"
+            case "GND":    return "Ground"
+            case "TWR":    return "Tower"
+            case "APP":    return "Approach"
+            case "DEP":    return "Departure"
+            default:       return code
+            }
+        }
     }
 
     struct Runway: Hashable, Sendable {
@@ -32,9 +60,10 @@ struct AirportBook: Sendable {
             let f = line.split(separator: "|", omittingEmptySubsequences: false)
             guard f.count >= 3 else { continue }
             let radios = f[2].split(separator: ",").compactMap { pair -> Radio? in
-                let p = pair.split(separator: ":")
-                guard p.count == 2, let khz = Int(p[1]) else { return nil }
-                return Radio(code: String(p[0]), khz: khz)
+                let p = pair.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+                guard p.count >= 2, let khz = Int(p[1]) else { return nil }
+                let label = p.count >= 3 ? String(p[2]).trimmingCharacters(in: .whitespaces) : ""
+                return Radio(code: String(p[0]), khz: khz, label: label)
             }
             var runways: [Runway] = []
             if f.count >= 4 {

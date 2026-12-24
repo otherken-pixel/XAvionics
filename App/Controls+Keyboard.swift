@@ -120,7 +120,6 @@ struct CockpitCommands: Commands {
         CommandMenu("Autopilot") {
             item("AP Toggle", "a") { link.press(.autopilot) }
             item("AP DISC (Yoke)", "a", shift: true) { link.press(.apDisconnect) }
-            item("TO/GA (Go-Around)", "t") { link.press(.goAround) }
             item("FD", "f") { if !link.isOn(.autopilot) { link.press(.flightDirector) } }
             item("Yaw damper", "y") { link.press(.yawDamper) }
             item("Level (LVL)", "l") { link.levelFlight() }
@@ -141,7 +140,7 @@ struct CockpitCommands: Commands {
                 link.press(.indicatedAirspeed)
             }
             item("VNAV", "b") { navigator.toggleVNAV() }
-            item("TO/GA", "o") { link.press(.goAround) }
+            item("TO/GA (Go-Around)", "o") { link.press(.goAround) }
             item("Ident", "d") { link.press(.ident) }
         }
     }
