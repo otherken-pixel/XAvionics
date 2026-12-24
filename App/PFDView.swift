@@ -138,7 +138,7 @@ struct PFDView: View {
         var altM = values[.elevation] ?? ((values[.altitude] ?? 0) * 0.3048)
         if let groundM = terrain.elevationMeters(lat: lat, lon: lon) {
             // Keep pilot eye height cleanly above ground mesh when parked or rolling on runway.
-            let minEyeM = Double(groundM) + 2.5
+            let minEyeM = Double(groundM) + 5.0
             if altM < minEyeM { altM = minEyeM }
         }
         return SVTCamera(position: GeoPoint(lat: lat, lon: lon),
@@ -146,6 +146,16 @@ struct PFDView: View {
                          trueHeading: trueHdg,
                          pitch: pitch,
                          roll: roll)
+    }
+
+    private var svtAGLFeet: Double {
+        if let ra = values[.radioAltitude] { return ra }
+        let altM = values[.elevation] ?? ((values[.altitude] ?? 0) * 0.3048)
+        if let lat = values[.latitude], let lon = values[.longitude],
+           let groundM = terrain.elevationMeters(lat: lat, lon: lon) {
+            return max(0, (altM - Double(groundM)) * 3.28084)
+        }
+        return 500
     }
 
     var body: some View {
@@ -179,7 +189,8 @@ struct PFDView: View {
                              y: (size.height - Self.size.height * scale) / 2)
         return ZStack(alignment: .topLeading) {
             if let cam = svtCamera {
-                SVTMetalView(camera: cam, tawsEnabled: svtTaws, terrainRevision: terrain.revision,
+                SVTMetalView(camera: cam, tawsEnabled: svtTaws, aglFeet: svtAGLFeet,
+                             terrainRevision: terrain.revision,
                              preferredFPS: svt60Fps ? 60 : 30)
                     .frame(width: 1180 * scale, height: 708 * scale)
                     .offset(x: origin.x, y: origin.y)

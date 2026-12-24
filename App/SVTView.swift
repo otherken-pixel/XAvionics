@@ -137,17 +137,18 @@ struct SVTCamera {
             SIMD4<Float>(  0,  0, 0, 1)
         ))
 
-        // Off-center perspective projection into Metal NDC [-1,1] x [-1,1] x [0,1]
+        // Reversed-Z off-center perspective projection into Metal NDC [-1,1] x [-1,1] x [0,1]
+        // Maps nearZ -> 1.0 and farZ -> 0.0 for maximum float32 depth precision out to 35 NM.
         let halfW = Float(viewportWidth * 0.5)
         let halfH = Float(viewportHeight * 0.5)
         let fx = Float(focalLen) / halfW
         let fy = Float(focalLen) / halfH
         let cx = (Float(viewportCenter.x) - halfW) / halfW
         let cy = (halfH - Float(viewportCenter.y)) / halfH
-        let nearZ: Float = 25.0
+        let nearZ: Float = 15.0
         let farZ: Float = 65_000.0
-        let zA = farZ / (farZ - nearZ)
-        let zB = -farZ * nearZ / (farZ - nearZ)
+        let zA = -nearZ / (farZ - nearZ)
+        let zB = (farZ * nearZ) / (farZ - nearZ)
 
         // clipX = fx*right2 + cx*fwd1
         // clipY = fy*up2    + cy*fwd1
@@ -169,6 +170,7 @@ struct SVTCamera {
 struct SVTMetalView: UIViewRepresentable {
     let camera: SVTCamera
     let tawsEnabled: Bool
+    var aglFeet: Double = 500
     let terrainRevision: Int
     var preferredFPS: Int = 30
 
@@ -182,6 +184,7 @@ struct SVTMetalView: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColor(red: 0.11, green: 0.27, blue: 0.72, alpha: 1.0)
+        view.clearDepth = 0.0 // Reversed-Z far plane
         view.preferredFramesPerSecond = preferredFPS
         view.enableSetNeedsDisplay = false
         view.isPaused = false
@@ -189,7 +192,8 @@ struct SVTMetalView: UIViewRepresentable {
         view.isUserInteractionEnabled = false
         view.delegate = context.coordinator
         context.coordinator.configurePipelines(for: view)
-        context.coordinator.updateState(camera: camera, tawsEnabled: tawsEnabled, revision: terrainRevision)
+        context.coordinator.updateState(camera: camera, tawsEnabled: tawsEnabled,
+                                        aglFeet: aglFeet, revision: terrainRevision)
         return view
     }
 
@@ -197,7 +201,8 @@ struct SVTMetalView: UIViewRepresentable {
         if uiView.preferredFramesPerSecond != preferredFPS {
             uiView.preferredFramesPerSecond = preferredFPS
         }
-        context.coordinator.updateState(camera: camera, tawsEnabled: tawsEnabled, revision: terrainRevision)
+        context.coordinator.updateState(camera: camera, tawsEnabled: tawsEnabled,
+                                        aglFeet: aglFeet, revision: terrainRevision)
     }
 }
 
@@ -226,6 +231,7 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
 
     private var camera: SVTCamera?
     private var tawsEnabled = true
+    private var aglFeet: Double = 500
     private var latestRevision = 0
 
     override init() {
@@ -266,7 +272,7 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
         terrainPipeline = try? device.makeRenderPipelineState(descriptor: terDesc)
 
         let ds = MTLDepthStencilDescriptor()
-        ds.depthCompareFunction = .less
+        ds.depthCompareFunction = .greater // Reversed-Z: closer fragments have larger NDC z
         ds.isDepthWriteEnabled = true
         depthState = device.makeDepthStencilState(descriptor: ds)
 
@@ -276,9 +282,10 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
         skyDepthState = device.makeDepthStencilState(descriptor: skyDS)
     }
 
-    func updateState(camera: SVTCamera, tawsEnabled: Bool, revision: Int) {
+    func updateState(camera: SVTCamera, tawsEnabled: Bool, aglFeet: Double, revision: Int) {
         self.camera = camera
         self.tawsEnabled = tawsEnabled
+        self.aglFeet = aglFeet
         self.latestRevision = revision
 
         TerrainStore.shared.ensureRegion(around: camera.position, radiusNM: 30)
@@ -331,11 +338,14 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
         let (vp, camLocal) = camera.metalViewProjection(meshAnchor: anchor)
         let halfW = Float(camera.viewportWidth * 0.5)
         let halfH = Float(camera.viewportHeight * 0.5)
+        // Garmin G500 TXi inhibits TAWS red/amber ground shading on the runway / low AGL
+        // and smoothly blends it in above 150–350 ft AGL.
+        let tawsWeight: Float = tawsEnabled ? Float(max(0.0, min(1.0, (aglFeet - 150.0) / 200.0))) : 0.0
         var uniforms = Uniforms(
             viewProj: vp,
             cameraAndAlt: SIMD4<Float>(camLocal.x, camLocal.y, camLocal.z, Float(camera.altitudeMeters * 3.28084)),
             attitudeAndFlags: SIMD4<Float>(Float(camera.pitch.radians), Float(camera.roll.radians),
-                                           tawsEnabled ? 1.0 : 0.0, meshHasRealTerrain ? 1.0 : 0.0),
+                                           tawsWeight, meshHasRealTerrain ? 1.0 : 0.0),
             optics: SIMD4<Float>((Float(camera.viewportCenter.x) - halfW) / halfW,
                                  (halfH - Float(camera.viewportCenter.y)) / halfH,
                                  Float(camera.focalLen) / halfW,
@@ -350,14 +360,15 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
-        // 2. 3D Terrain mesh pass
-        if let terrainPipeline, let depthState,
+        // 2. 3D Terrain mesh pass (vertex buffer at slot 0, uniforms at slot 1 — never collide!)
+        if meshHasRealTerrain,
+           let terrainPipeline, let depthState,
            let vertexBuffer, let indexBuffer, indexCount > 0 {
             enc.setRenderPipelineState(terrainPipeline)
             enc.setDepthStencilState(depthState)
             enc.setCullMode(.none)
             enc.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
-            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             enc.drawIndexedPrimitives(type: .triangle, indexCount: indexCount,
                                       indexType: .uint32, indexBuffer: indexBuffer, indexBufferOffset: 0)
@@ -397,7 +408,7 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
             float2(-1.0,  3.0)
         };
         SkyOut out;
-        out.position = float4(pos[vid], 0.9999, 1.0);
+        out.position = float4(pos[vid], 0.0001, 1.0);
         out.ndc = pos[vid];
         return out;
     }
@@ -442,7 +453,7 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
     };
 
     vertex TerrainOut svtTerrainVertex(SVTVertexIn in [[stage_in]],
-                                       constant SVTUniforms& u [[buffer(0)]]) {
+                                       constant SVTUniforms& u [[buffer(1)]]) {
         TerrainOut out;
         out.position = u.viewProj * float4(in.position, 1.0);
         out.worldNormal = in.normal;
@@ -490,20 +501,21 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
             float contourLine = smoothstep(0.92, 0.99, contour) * 0.08;
             baseColor = baseColor * shade + contourLine;
 
-            if (u.attitudeAndFlags.z > 0.5 && u.attitudeAndFlags.w > 0.5) {
+            float tawsWeight = u.attitudeAndFlags.z;
+            if (tawsWeight > 0.01 && u.attitudeAndFlags.w > 0.5) {
                 float relFt = elevFt - u.cameraAndAlt.w;
                 if (relFt >= -100.0) {
-                    baseColor = mix(baseColor, float3(0.88, 0.12, 0.10) * shade, 0.78);
+                    baseColor = mix(baseColor, float3(0.88, 0.12, 0.10) * shade, 0.78 * tawsWeight);
                 } else if (relFt >= -1000.0) {
-                    float factor = smoothstep(-1000.0, -750.0, relFt) * 0.65;
+                    float factor = smoothstep(-1000.0, -750.0, relFt) * 0.65 * tawsWeight;
                     baseColor = mix(baseColor, float3(0.92, 0.72, 0.06) * shade, factor);
                 }
             }
         }
 
-        float3 hazeColor = float3(0.45, 0.70, 0.94);
-        float fog = smoothstep(22000.0, 50000.0, in.distMeters);
-        float3 finalColor = mix(baseColor, hazeColor, fog * 0.88);
+        float3 hazeColor = float3(0.45, 0.72, 0.96);
+        float fog = smoothstep(18000.0, 48000.0, in.distMeters);
+        float3 finalColor = mix(baseColor, hazeColor, fog * 0.96);
         return float4(finalColor, 1.0);
     }
     """

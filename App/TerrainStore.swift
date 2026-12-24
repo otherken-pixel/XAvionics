@@ -195,8 +195,12 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
               let cg = CGImage(pngDataProviderSource: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
               cg.width == 256, cg.height == 256 else { return nil }
 
-        // Fast exact path: read raw RGB/RGBA pixels directly without color-space conversion.
-        if cg.bitsPerComponent == 8, (cg.bitsPerPixel == 24 || cg.bitsPerPixel == 32),
+        // Fast exact path: only read raw pixels directly when guaranteed RGB/RGBA byte order.
+        let byteOrderOK = cg.byteOrderInfo == .orderDefault || cg.byteOrderInfo == .order32Big
+        let alphaOrderOK = cg.alphaInfo == .none || cg.alphaInfo == .noneSkipLast
+            || cg.alphaInfo == .last || cg.alphaInfo == .premultipliedLast
+        if byteOrderOK, alphaOrderOK,
+           cg.bitsPerComponent == 8, (cg.bitsPerPixel == 24 || cg.bitsPerPixel == 32),
            let rawCF = cg.dataProvider?.data,
            let ptr = CFDataGetBytePtr(rawCF) {
             let bpp = cg.bitsPerPixel / 8
@@ -255,12 +259,12 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
         let metersPerDegLat = 111_320.0
         let metersPerDegLon = max(1000.0, 111_320.0 * cos(anchor.lat.radians))
 
-        // Nonlinear coordinate distribution: higher resolution near 0, wider spacing toward 28 NM.
+        // Nonlinear coordinate distribution: ~145 m triangles near runway/aircraft, smoothly stretching to 28 NM.
         var coords = [Double](repeating: 0, count: gridCount)
         let half = Double(gridCount - 1) * 0.5
         for i in 0..<gridCount {
             let u = (Double(i) - half) / half // -1 ... +1
-            let shaped = u * (0.32 + 0.68 * abs(u))
+            let shaped = u * (0.14 + 0.86 * u * u)
             coords[i] = shaped * maxMeters
         }
 

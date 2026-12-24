@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import simd
 @testable import XAvionics
 
 final class XAvionicsTests: XCTestCase {
@@ -583,5 +584,50 @@ final class XAvionicsTests: XCTestCase {
             atc.handlePTTPress()
             XCTAssertNil(atc.frequencyWarning)
         }
+    }
+
+    // MARK: - Metal SVT Reversed-Z Projection & Terrain Mesh
+
+    func testSVTReversedZProjectionMatchesCPUCameraAndOrdersDepth() throws {
+        let kuza = GeoPoint(lat: 34.9878, lon: -81.0572)
+        let cam = SVTCamera(position: kuza, altitudeMeters: 300.0, trueHeading: 196.0, pitch: 0.0, roll: 0.0)
+        let (vp, _) = cam.metalViewProjection(meshAnchor: kuza)
+
+        let sinH = sin(196.0 * .pi / 180.0), cosH = cos(196.0 * .pi / 180.0)
+        let nearPt = SIMD4<Float>(Float(sinH * 500.0), 200.0, Float(cosH * 500.0), 1.0)
+        let farPt  = SIMD4<Float>(Float(sinH * 20_000.0), 200.0, Float(cosH * 20_000.0), 1.0)
+
+        let clipNear = vp * nearPt
+        let clipFar  = vp * farPt
+        let zNear = clipNear.z / clipNear.w
+        let zFar  = clipFar.z / clipFar.w
+
+        // Reversed-Z: closer fragments have strictly larger NDC z in (0, 1]
+        XCTAssertGreaterThan(zNear, zFar)
+        XCTAssertGreaterThan(zFar, 0.0)
+        XCTAssertLessThan(zNear, 1.0)
+
+        // Metal NDC (x, y) must lock pixel-for-pixel to SVTCamera.projectENU
+        let enu = SIMD3<Double>(Double(nearPt.x), Double(nearPt.y) - cam.altitudeMeters, Double(nearPt.z))
+        let cpu = try XCTUnwrap(cam.projectENU(enu)).screen
+        let gpuX = (Double(clipNear.x / clipNear.w) + 1.0) * 0.5 * cam.viewportWidth
+        let gpuY = (1.0 - Double(clipNear.y / clipNear.w)) * 0.5 * cam.viewportHeight
+        XCTAssertEqual(gpuX, Double(cpu.x), accuracy: 0.5)
+        XCTAssertEqual(gpuY, Double(cpu.y), accuracy: 0.5)
+    }
+
+    func testSVTMeshHasFiniteVerticesAndTightNearFieldSpacing() {
+        let kuza = GeoPoint(lat: 34.9878, lon: -81.0572)
+        let mesh = TerrainStore.shared.buildSVTMesh(anchor: kuza, gridCount: 100, radiusNM: 28.0)
+        XCTAssertEqual(mesh.vertices.count, 10_000)
+        XCTAssertEqual(mesh.indices.count, 99 * 99 * 6)
+        for v in mesh.vertices {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+        }
+        // Center cell spacing near aircraft/runway should be tighter than 200 m
+        let c0 = mesh.vertices[50 * 100 + 49].position.x
+        let c1 = mesh.vertices[50 * 100 + 50].position.x
+        XCTAssertLessThan(abs(c1 - c0), 200.0)
     }
 }
