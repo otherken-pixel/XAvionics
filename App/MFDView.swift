@@ -28,13 +28,25 @@ struct MFDView: View {
         case alt = "ALT", cum = "CUM", dis = "DIS", dtk = "DTK", eta = "ETA", ete = "ETE"
     }
 
+    private enum DataBarField: String, CaseIterable {
+        case gs = "GS", trk = "TRK", wpt = "WPT", dtk = "DTK", dis = "DIS", ete = "ETE"
+        case eta = "ETA", fuel = "FUEL", endur = "ENDUR", oat = "OAT", dalt = "DALT", vsr = "VSR"
+    }
+
     @AppStorage("mfdPage") private var page = Page.map
+    @AppStorage("mfdBar0") private var bar0 = DataBarField.gs
+    @AppStorage("mfdBar1") private var bar1 = DataBarField.trk
+    @AppStorage("mfdBar2") private var bar2 = DataBarField.wpt
+    @AppStorage("mfdBar3") private var bar3 = DataBarField.dtk
+    @AppStorage("mfdBar4") private var bar4 = DataBarField.dis
+    @AppStorage("mfdBar5") private var bar5 = DataBarField.ete
     @AppStorage("fplColumn1") private var column1 = Column.dtk
     @AppStorage("fplColumn2") private var column2 = Column.dis
     @AppStorage("fplColumn3") private var column3 = Column.cum
     @AppStorage("fplCollapse") private var collapse = false
     @AppStorage("nearestRunway") private var minimumRunway = 2500
     @AppStorage("displayBrightness") private var brightness = 1.0
+    @ObservedObject private var glide = SmartGlide.shared
     @State private var mapData = MapData()
     @State private var book = AirportBook()
     @State private var waypoint: Waypoint?
@@ -143,23 +155,72 @@ struct MFDView: View {
         }
     }
 
-    private var data: some View {
+    private func barValue(_ item: DataBarField) -> String? {
         let g = navigator.guidance
         let speed = values[.groundSpeed]
-        return HStack {
-            field("GS", speed.map { String(format: "%.0f kt", $0) })
-            field("TRK", (speed ?? 0) > 5 ? values[.groundTrack].map { degrees(normalized($0)) } : nil)
-            field("WPT", g?.to.ident)
-            field("DTK", g.map { degrees($0.course) })
-            field("DIS", g.map { String(format: "%.1f nm", $0.distance) })
-            field("ETE", g.flatMap { guidance in
-                guard let speed, speed > 30 else { return nil }
-                return clock(guidance.distance / speed * 3600)
-            })
+        switch item {
+        case .gs: return speed.map { String(format: "%.0f kt", $0) }
+        case .trk: return (speed ?? 0) > 5 ? values[.groundTrack].map { degrees(normalized($0)) } : nil
+        case .wpt: return glide.isActive ? glide.activeAirport?.airport.ident : g?.to.ident
+        case .dtk: return g.map { degrees($0.course) }
+        case .dis: return g.map { String(format: "%.1f nm", $0.distance) }
+        case .ete:
+            guard let g, let speed, speed > 30 else { return nil }
+            return clock(g.distance / speed * 3600)
+        case .eta:
+            guard let g, let speed, speed > 30 else { return nil }
+            return Date().addingTimeInterval(g.distance / speed * 3600)
+                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        case .fuel:
+            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { (l + $0) / 2.72 } }
+            return rem.map { String(format: "%.1f gal", $0) }
+        case .endur:
+            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { (l + $0) / 2.72 } }
+            guard let rem, let flow = EngineComputer.gph(values), flow > 0.5 else { return nil }
+            return clock(rem / flow * 3600)
+        case .oat: return values[.airTemp].map { String(format: "%.0f°C", $0) }
+        case .dalt:
+            guard let oat = values[.airTemp], let alt = values[.altitude] else { return nil }
+            let dalt = alt + 120.0 * (oat - (15.0 - 0.00198 * alt))
+            return "\(Int(dalt.rounded())) ft"
+        case .vsr:
+            return navigator.vertical.map { String(format: "%.0f fpm", $0.required) }
+        }
+    }
+
+    private func cycleBar(_ binding: Binding<DataBarField>) {
+        let all = DataBarField.allCases
+        let idx = all.firstIndex(of: binding.wrappedValue) ?? 0
+        binding.wrappedValue = all[(idx + 1) % all.count]
+    }
+
+    private var data: some View {
+        HStack {
+            barSlot($bar0)
+            barSlot($bar1)
+            barSlot($bar2)
+            barSlot($bar3)
+            barSlot($bar4)
+            barSlot($bar5)
+            if !navigator.advisories.isEmpty {
+                Button { page = .system } label: {
+                    Text("MSG").font(.caption.bold()).foregroundStyle(.black)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(navigator.unread ? Color.yellow : Color.gray, in: RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding(.vertical, 6)
         .padding(.trailing, 160)
         .background(Color(white: 0.11))
+    }
+
+    private func barSlot(_ binding: Binding<DataBarField>) -> some View {
+        Button { cycleBar(binding) } label: {
+            field(binding.wrappedValue.rawValue, barValue(binding.wrappedValue))
+        }
+        .buttonStyle(.plain)
     }
 
     private func degrees(_ value: Double) -> String { String(format: "%03.0f°", value) }
@@ -244,6 +305,7 @@ struct MFDView: View {
         }
         let cht = isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil
         let egt = isLive ? EngineComputer.egt(values).compactMap { $0 }.max() : nil
+        let tankMax = max(10.0, AircraftProfile.current.fuelFullGal / 2.0)
         return VStack(spacing: 6) {
             GaugeBar(name: "% PWR", value: percent, range: 0...100)
             GaugeBar(name: "RPM", value: value(.rpm), range: 0...2700, limit: 2710)
@@ -255,8 +317,8 @@ struct MFDView: View {
             GaugeBar(name: "OIL PSI", value: value(.oilPressure), range: 0...100)
             GaugeBar(name: "CHT °F", value: cht, range: 0...500, caution: 420, limit: 460)
             GaugeBar(name: "EGT °F", value: egt, range: 0...1800)
-            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
-            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
+            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
+            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
             GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
         }
         .padding(8)
@@ -316,12 +378,26 @@ struct MFDView: View {
         let columns = [column1, column2, column3]
         return VStack(spacing: 4) {
             HStack {
-                Text("Active Flight Plan").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                if let off = navigator.offPlan {
+                    Text("D→ \(off.ident)").font(.headline.bold()).foregroundStyle(magenta)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("Active Flight Plan").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                }
                 ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
                     Text(column.rawValue).font(.subheadline.bold()).frame(width: 100, alignment: .trailing)
                 }
             }
             .padding(.horizontal, 10)
+            if glide.isActive, let target = glide.activeAirport {
+                HStack {
+                    Text("SMART GLIDE ACTIVE → \(target.airport.ident) (\(String(format: "%+.0f ft AGL", target.marginFt)))")
+                        .font(.subheadline.bold()).foregroundStyle(.black)
+                    Spacer()
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+            }
             if navigator.plan.isEmpty {
                 Text("No flight plan. Build it on the GTN.").foregroundStyle(.gray)
             }
@@ -347,8 +423,17 @@ struct MFDView: View {
                                     Text(waypoint.leg?.role?.rawValue.uppercased() ?? "").font(.subheadline)
                                     Spacer()
                                     ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
-                                        Text(value(column, index, totals[index]))
-                                            .frame(width: 100, alignment: .trailing)
+                                        if column == .alt, let c = navigator.shownConstraint(waypoint) {
+                                            let isTarget = navigator.vertical?.waypointIndex == index
+                                            let altColor: Color = isTarget ? magenta : (navigator.activeConstraint(waypoint) != nil ? .cyan : .white)
+                                            let isTC = navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0
+                                            ConstraintAltitudeBadge(constraint: c, color: altColor,
+                                                                    tempComp: isTC, pilotEdited: waypoint.target != nil)
+                                                .frame(width: 100, alignment: .trailing)
+                                        } else {
+                                            Text(value(column, index, totals[index]))
+                                                .frame(width: 100, alignment: .trailing)
+                                        }
                                     }
                                 }
                                 .monospacedDigit()
@@ -466,7 +551,7 @@ struct MFDView: View {
                     ForEach(row.map { String($0) }, id: \.self) { letter in
                         key(letter) {
                             if letter == "⌫" { typed = String(typed.dropLast()) }
-                            else if typed.count < 5 { typed += letter }
+                            else if typed.count < 6 { typed += letter }
                         }
                     }
                 }
@@ -609,7 +694,9 @@ struct MFDView: View {
                     Text(waypoint.ident).font(.largeTitle.bold().monospaced()).foregroundStyle(.cyan)
                     if let name = entry?.name { Text(name).font(.title3) }
                     Text("\(waypoint.kind) · region \(waypoint.region)").foregroundStyle(.gray)
-                    Text(String(format: "%.4f, %.4f", waypoint.lat, waypoint.lon)).foregroundStyle(.gray)
+                    Text(GTNView.formatDegreesMinutes(lat: waypoint.lat, lon: waypoint.lon))
+                        .font(.subheadline.monospaced())
+                        .foregroundStyle(.gray)
                     if let position = navigator.position {
                         Text(String(format: "BRG %03.0f°   DIS %.1f nm",
                                     normalized(position.bearing(to: waypoint.point) - navigator.variation),
@@ -716,8 +803,20 @@ struct MFDView: View {
                 }
                 key("Checklists") { page = .checklists }
             }
-            Text("Aircraft Profile: Cirrus SR22 G1 (IO-550-N · 81 gal · 28V)")
+            let profile = AircraftProfile.current
+            Text("Aircraft Profile: \(profile.name) (\(profile.engine) · \(Int(profile.fuelFullGal)) gal · Vg \(profile.vg) kt · \(String(format: "%.1f", profile.glideRatio)):1)")
                 .font(.subheadline).foregroundStyle(.gray)
+            if !navigator.advisories.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Active Advisories").font(.headline).foregroundStyle(.yellow)
+                    ForEach(navigator.advisories, id: \.self) { msg in
+                        Text("• \(msg)").font(.subheadline).foregroundStyle(.yellow)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color(white: 0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
         }
         .frame(maxWidth: 640)
         .padding(16)

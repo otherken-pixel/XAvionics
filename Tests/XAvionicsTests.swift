@@ -198,6 +198,31 @@ final class XAvionicsTests: XCTestCase {
         XCTAssertEqual(nav.plan.count, 4)
     }
 
+    // MARK: - G500 TXi PFD & EIS Parity
+
+    func testStandardRateBankAngleFormula() throws {
+        // Pilot's Guide §2.3 (p. 2-11): hidden below 60 kt, atan(TAS / 364), capped at 30° >= 210 kt
+        XCTAssertNil(PFDView.standardRateBankAngle(tasKt: 55))
+        let at140 = try XCTUnwrap(PFDView.standardRateBankAngle(tasKt: 140))
+        XCTAssertEqual(at140, atan(140.0 / 364.0) * 180.0 / .pi, accuracy: 0.05)
+        let at250 = try XCTUnwrap(PFDView.standardRateBankAngle(tasKt: 250))
+        XCTAssertEqual(at250, 30.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testEISLeanAssistUpdatesRisingPeak() {
+        let computer = EngineComputer()
+        computer.lean(.rop)
+        // Initial peak on cyl 1 at 1450°F, then drops 8°F -> peaked
+        computer.updateLeanPeaks(egt: [1450, 1400, 1400, 1400, 1400, 1400], mode: .rop)
+        computer.updateLeanPeaks(egt: [1442, 1400, 1400, 1400, 1400, 1400], mode: .rop)
+        XCTAssertEqual(computer.peaked, [0])
+        XCTAssertEqual(computer.peaks[0], 1450)
+        // Pilot's Guide §8.5.2 (p. 8-16): If EGT later climbs higher, saddle/peak must adjust upward!
+        computer.updateLeanPeaks(egt: [1475, 1400, 1400, 1400, 1400, 1400], mode: .rop)
+        XCTAssertEqual(computer.peaks[0], 1475)
+    }
+
     // MARK: - Menu Shortcut Uniqueness (prevents macOS UIMenuBuilder launch crash)
 
     @MainActor

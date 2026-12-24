@@ -18,6 +18,8 @@ final class EngineComputer: ObservableObject {
     /// Cylinders in the order their EGT peaked, and the highest EGT (°F) of each.
     @Published private(set) var peaked: [Int] = []
     @Published private(set) var peaks = [Double](repeating: 0, count: cylinders)
+    /// 3-second reverse-video "PEAK XXXX" flash when a target peak is detected (Pilot's Guide §8.5.2 p. 8-16).
+    @Published private(set) var recentPeakBanner: (cylinder: Int, temp: Double, at: Date)? = nil
 
     /// CHT change in °F a minute.
     @Published private(set) var rates = [Double](repeating: 0, count: cylinders)
@@ -71,6 +73,7 @@ final class EngineComputer: ObservableObject {
         leanMode = mode
         peaked = []
         peaks = [Double](repeating: 0, count: Self.cylinders)
+        recentPeakBanner = nil
     }
 
     func select(_ cylinder: Int) {
@@ -106,16 +109,30 @@ final class EngineComputer: ObservableObject {
             }
         }
 
-        if leanMode != nil {
-            for (index, temperature) in Self.egt(values).enumerated() {
-                guard let temperature else { continue }
-                if peaked.contains(index) { continue }
-                if temperature > peaks[index] {
-                    peaks[index] = temperature
-                } else if peaks[index] - temperature >= 6 {
-                    peaked.append(index)   // a peak counts once 6° past it
+        if let mode = leanMode {
+            updateLeanPeaks(egt: Self.egt(values), mode: mode, now: now)
+        }
+    }
+
+    /// Pilot's Guide §8.5.2 (p. 8-16): Detects peak once EGT drops >= 6°F, AND keeps updating
+    /// `peaks[index]` if EGT later rises above the previously recorded peak!
+    func updateLeanPeaks(egt: [Double?], mode: LeanMode, now: Date = Date()) {
+        for (index, temperature) in egt.enumerated() {
+            guard let temperature, index < Self.cylinders else { continue }
+            if temperature > peaks[index] {
+                peaks[index] = temperature
+            } else if !peaked.contains(index), peaks[index] - temperature >= 6 {
+                peaked.append(index)
+                let isTargetPeak = (mode == .rop && peaked.count == 1)
+                    || (mode == .lop && peaked.count == Self.cylinders)
+                    || (mode == .egt)
+                if isTargetPeak {
+                    recentPeakBanner = (index, peaks[index], now)
                 }
             }
+        }
+        if let banner = recentPeakBanner, now.timeIntervalSince(banner.at) > 3.0 {
+            recentPeakBanner = nil
         }
     }
 }
@@ -151,29 +168,75 @@ struct GaugeBar: View {
     }
 }
 
-/// A round "sunrise" gauge, as for RPM, manifold pressure and fuel flow.
+/// Authentic G500 TXi "Sunrise" arc gauge with green/amber/red range bands & radial pointer needle (Pilot's Guide §8.4).
 struct RoundGauge: View {
     let name: String
     let value: Double?
     var format = "%.0f"
     let range: ClosedRange<Double>
+    var caution: Double? = nil
     var limit = Double.infinity
 
+    private func frac(_ v: Double) -> Double {
+        min(max((v - range.lowerBound) / (range.upperBound - range.lowerBound), 0), 1)
+    }
+
     var body: some View {
-        let fraction = value.map { min(max(($0 - range.lowerBound) / (range.upperBound - range.lowerBound), 0), 1) } ?? 0
-        let over = (value ?? 0) >= limit
-        ZStack {
-            Circle().trim(from: 0, to: 0.75).stroke(Color(white: 0.25), lineWidth: 8)
-                .rotationEffect(.degrees(135))
-            Circle().trim(from: 0, to: 0.75 * fraction).stroke(over ? .red : .green, lineWidth: 8)
-                .rotationEffect(.degrees(135))
-            VStack(spacing: 0) {
-                Text(value.map { String(format: format, $0) } ?? "---").font(.title2.monospacedDigit())
-                    .foregroundStyle(over ? .red : .white)
-                Text(name).font(.caption).foregroundStyle(.gray)
+        let fraction = value.map(frac) ?? 0
+        let now = value ?? 0
+        let over = now >= limit
+        let inCaution = caution.map { now >= $0 } ?? false
+        let limitFrac = limit.isFinite ? frac(limit) : 1.0
+        let cautionFrac = caution.map(frac) ?? limitFrac
+        let valueColor: Color = over ? .red : inCaution ? .yellow : .white
+
+        GeometryReader { geo in
+            let side = min(geo.size.width, geo.size.height)
+            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+            let r = side * 0.42
+            let angleDeg = 135.0 + 270.0 * fraction
+            let angleRad = angleDeg * .pi / 180.0
+
+            ZStack {
+                // Base dark track
+                Circle().trim(from: 0, to: 0.75)
+                    .stroke(Color(white: 0.22), lineWidth: 8)
+                    .rotationEffect(.degrees(135))
+                // Green normal operating arc
+                Circle().trim(from: 0, to: 0.75 * cautionFrac)
+                    .stroke(Color(red: 0.16, green: 0.78, blue: 0.36), lineWidth: 6)
+                    .rotationEffect(.degrees(135))
+                // Optional amber caution band
+                if cautionFrac < limitFrac {
+                    Circle().trim(from: 0.75 * cautionFrac, to: 0.75 * limitFrac)
+                        .stroke(Color.yellow, lineWidth: 6)
+                        .rotationEffect(.degrees(135))
+                }
+                // Red limit arc
+                if limitFrac < 1.0 {
+                    Circle().trim(from: 0.75 * limitFrac, to: 0.75)
+                        .stroke(Color.red, lineWidth: 7)
+                        .rotationEffect(.degrees(135))
+                }
+                // White radial pointer needle
+                if value != nil {
+                    Path { p in
+                        p.move(to: CGPoint(x: center.x + cos(angleRad) * (r * 0.45),
+                                           y: center.y + sin(angleRad) * (r * 0.45)))
+                        p.addLine(to: CGPoint(x: center.x + cos(angleRad) * (r * 1.08),
+                                              y: center.y + sin(angleRad) * (r * 1.08)))
+                    }
+                    .stroke(over ? Color.red : Color.white, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                }
+                VStack(spacing: 0) {
+                    Text(value.map { String(format: format, $0) } ?? "---")
+                        .font(.title2.bold().monospacedDigit())
+                        .foregroundStyle(valueColor)
+                    Text(name).font(.caption).foregroundStyle(.gray)
+                }
             }
+            .padding(6)
         }
-        .padding(4)
         .aspectRatio(1, contentMode: .fit)
     }
 }
@@ -197,10 +260,10 @@ struct EnginePage: View {
         HStack(spacing: 0) {
             VStack(spacing: 10) {
                 HStack(spacing: 14) {
-                    RoundGauge(name: "RPM", value: value(.rpm), range: 0...3000, limit: 2710)
-                    RoundGauge(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31)
+                    RoundGauge(name: "RPM", value: value(.rpm), range: 0...3000, caution: 2550, limit: 2710)
+                    RoundGauge(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31, caution: 29.6, limit: 30.5)
                     RoundGauge(name: "FFLOW GPH", value: isLive ? EngineComputer.gph(values) : nil,
-                               format: "%.1f", range: 0...30)
+                               format: "%.1f", range: 0...30, caution: 24, limit: 28)
                 }
                 .frame(maxHeight: 170)
                 cylinderGraph
@@ -229,7 +292,7 @@ struct EnginePage: View {
         .overlay { if entry != nil { keypad } }
     }
 
-    // MARK: - Cylinders
+    // MARK: - Authentic G500 TXi Stacked EGT-over-CHT Cylinder Graph with Peak Saddles (Pilot's Guide §8.5 p. 8-16)
 
     private var cylinderGraph: some View {
         let cht = isLive ? EngineComputer.cht(values) : Array(repeating: nil, count: 6)
@@ -237,63 +300,153 @@ struct EnginePage: View {
         let hottestCHT = cht.indices.max { (cht[$0] ?? 0) < (cht[$1] ?? 0) } ?? 0
         let hottestEGT = egt.indices.max { (egt[$0] ?? 0) < (egt[$1] ?? 0) } ?? 0
         let shownCHT = computer.selected ?? hottestCHT, shownEGT = computer.selected ?? hottestEGT
-
         let egtVals = egt.compactMap { $0 }
         let egtSpread: Double? = (egtVals.count >= 2) ? ((egtVals.max() ?? 0) - (egtVals.min() ?? 0)) : nil
+        let targetPeakCyl: Int? = {
+            switch computer.leanMode {
+            case .rop: return computer.peaked.first
+            case .lop: return computer.peaked.count == EngineComputer.cylinders ? computer.peaked.last : nil
+            case .egt: return computer.peaked.first
+            case nil: return nil
+            }
+        }()
+        let egtRange: ClosedRange<Double> = 900...1700
+        let chtRange: ClosedRange<Double> = 150...500
 
         return VStack(spacing: 4) {
             HStack {
-                Text("EGT °F  \(egt[shownEGT].map { String(format: "%.0f", $0) } ?? "---")  #\(shownEGT + 1)")
-                if let spread = egtSpread {
-                    Text(String(format: "Δ%.0f", spread)).font(.subheadline.monospacedDigit()).foregroundStyle(.gray)
+                if let banner = computer.recentPeakBanner {
+                    Text(String(format: "PEAK  %.0f°F  #%d", banner.temp, banner.cylinder + 1))
+                        .font(.headline.bold().monospacedDigit())
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8).padding(.vertical, 2)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 4))
+                } else {
+                    Text("EGT #\(shownEGT + 1)  \(egt[shownEGT].map { String(format: "%.0f°F", $0) } ?? "---")")
+                    if let spread = egtSpread {
+                        Text(String(format: "Δ%.0f", spread)).font(.subheadline.monospacedDigit()).foregroundStyle(.gray)
+                    }
                 }
                 Spacer()
                 if let text = leanText(egt) { Text(text).foregroundStyle(.cyan).bold() }
                 Spacer()
-                Text("CHT °F  \(cht[shownCHT].map { String(format: "%.0f", $0) } ?? "---")  #\(shownCHT + 1)")
+                Text("CHT #\(shownCHT + 1)  \(cht[shownCHT].map { String(format: "%.0f°F", $0) } ?? "---")")
+                    .foregroundStyle((cht[shownCHT] ?? 0) >= 460 ? .red : (cht[shownCHT] ?? 0) >= 420 ? .orange : .white)
             }
-            .font(.headline.monospacedDigit())
-            HStack(alignment: .bottom, spacing: 16) {
-                ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
-                    let isFirstPeak = computer.peaked.first == index
-                    let color: Color = isFirstPeak ? Color(red: 1, green: 0.24, blue: 0.94)
-                        : computer.selected == index ? .cyan
-                        : hottestCHT == index && isLive ? .orange : .white
-                    VStack(spacing: 2) {
-                        if computer.leanMode != nil, computer.peaked.contains(index), let nowEgt = egt[index] {
-                            let diff = nowEgt - computer.peaks[index]
-                            Text(String(format: "%+.0f", diff))
-                                .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                .foregroundStyle(isFirstPeak ? Color(red: 1, green: 0.24, blue: 0.94) : .cyan)
-                                .frame(height: 14)
-                        } else {
-                            Text(arrows(index)).font(.caption.bold()).foregroundStyle(.cyan).frame(height: 14)
-                        }
+            .font(.subheadline.bold().monospacedDigit())
+
+            VStack(spacing: 3) {
+                // Upper pane: EGT bars + horizontal gridlines + Peak EGT Saddles
+                HStack(alignment: .bottom, spacing: 10) {
+                    VStack {
+                        Text("1600").font(.system(size: 9).monospacedDigit()).foregroundStyle(.gray)
+                        Spacer()
+                        Text("1300").font(.system(size: 9).monospacedDigit()).foregroundStyle(.gray)
+                        Spacer()
+                        Text("EGT").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                    }
+                    .frame(width: 28)
+
+                    ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
+                        let isPeaked = computer.peaked.contains(index)
+                        let isTarget = targetPeakCyl == index
+                        let barColor: Color = isTarget ? .white : isPeaked ? Color(red: 0.78, green: 0.65, blue: 1.0) : Color(white: 0.72)
+                        let saddleColor: Color = isTarget ? .white : Color(red: 0.85, green: 0.45, blue: 1.0)
                         GeometryReader { space in
-                            HStack(alignment: .bottom, spacing: 3) {
-                                bar(egt[index], 800...1700, space.size.height,
-                                    isFirstPeak ? Color(red: 1, green: 0.24, blue: 0.94)
-                                    : computer.peaked.contains(index) ? .cyan : Color(white: 0.55))
-                                bar(cht[index], 100...500, space.size.height,
-                                    (cht[index] ?? 0) >= 460 ? .red : (cht[index] ?? 0) >= 420 ? .orange : .green)
+                            let h = space.size.height
+                            let valFrac = egt[index].map { min(max(($0 - egtRange.lowerBound) / (egtRange.upperBound - egtRange.lowerBound), 0), 1) } ?? 0
+                            let peakFrac = min(max((computer.peaks[index] - egtRange.lowerBound) / (egtRange.upperBound - egtRange.lowerBound), 0), 1)
+                            ZStack(alignment: .bottom) {
+                                // Reference gridlines
+                                VStack {
+                                    Rectangle().fill(Color(white: 0.22)).frame(height: 0.5)
+                                    Spacer()
+                                    Rectangle().fill(Color(white: 0.22)).frame(height: 0.5)
+                                    Spacer()
+                                }
+                                Rectangle().fill(barColor)
+                                    .frame(width: 22, height: max(2, h * valFrac))
+                                // Horizontal Peak-EGT Saddle (Pilot's Guide §8.5.2 p. 8-16)
+                                if computer.leanMode != nil && isPeaked && computer.peaks[index] > egtRange.lowerBound {
+                                    Rectangle().fill(saddleColor)
+                                        .frame(width: 28, height: 3)
+                                        .offset(y: -max(4, h * peakFrac - 1.5))
+                                }
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         }
-                        Text(isFirstPeak ? "\(index + 1)★" : "\(index + 1)").font(.headline).foregroundStyle(color)
+                        .contentShape(Rectangle())
+                        .onTapGesture { if computer.leanMode == nil { computer.select(index) } }
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { computer.select(index) }
                 }
+                .frame(minHeight: 74, maxHeight: 112)
+
+                // Middle divider: Cylinder numbers 1–6 (and peak delta when leaning)
+                HStack(spacing: 10) {
+                    Text("°F").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).frame(width: 28)
+                    ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
+                        let isTarget = targetPeakCyl == index
+                        let labelColor: Color = isTarget ? .white : computer.selected == index ? .cyan
+                            : (hottestCHT == index && isLive ? .orange : .gray)
+                        VStack(spacing: 0) {
+                            Text("\(index + 1)").font(.system(size: 13, weight: .heavy)).foregroundStyle(labelColor)
+                            if computer.leanMode != nil, computer.peaked.contains(index), let nowEgt = egt[index] {
+                                Text(String(format: "%+.0f", nowEgt - computer.peaks[index]))
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(isTarget ? .white : .cyan)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .onTapGesture { if computer.leanMode == nil { computer.select(index) } }
+                    }
+                }
+                .padding(.vertical, 2)
+                .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 4))
+
+                // Lower pane: CHT bars + hottest-cylinder orange box + shock-cooling arrows
+                HStack(alignment: .bottom, spacing: 10) {
+                    VStack {
+                        Text("460").font(.system(size: 9).monospacedDigit()).foregroundStyle(.red)
+                        Spacer()
+                        Text("350").font(.system(size: 9).monospacedDigit()).foregroundStyle(.gray)
+                        Spacer()
+                        Text("CHT").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                    }
+                    .frame(width: 28)
+
+                    ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
+                        let temp = cht[index] ?? 0
+                        let barColor: Color = temp >= 460 ? .red : temp >= 420 ? .orange : Color(white: 0.85)
+                        let isHottest = hottestCHT == index && isLive
+                        GeometryReader { space in
+                            let h = space.size.height
+                            let valFrac = cht[index].map { min(max(($0 - chtRange.lowerBound) / (chtRange.upperBound - chtRange.lowerBound), 0), 1) } ?? 0
+                            ZStack(alignment: .bottom) {
+                                VStack {
+                                    Rectangle().fill(Color.red.opacity(0.45)).frame(height: 1)
+                                    Spacer()
+                                    Rectangle().fill(Color(white: 0.22)).frame(height: 0.5)
+                                    Spacer()
+                                }
+                                Rectangle().fill(barColor)
+                                    .frame(width: 22, height: max(2, h * valFrac))
+                                    .overlay(Rectangle().stroke(isHottest ? Color.orange : Color.clear, lineWidth: 2))
+                                if !arrows(index).isEmpty {
+                                    Text(arrows(index)).font(.system(size: 12, weight: .heavy)).foregroundStyle(.cyan)
+                                        .offset(y: -max(12, h * valFrac + 2))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { if computer.leanMode == nil { computer.select(index) } }
+                    }
+                }
+                .frame(minHeight: 62, maxHeight: 94)
             }
-            .frame(minHeight: 150, maxHeight: 260)
             .padding(8)
             .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 8))
         }
-    }
-
-    private func bar(_ value: Double?, _ range: ClosedRange<Double>, _ height: CGFloat, _ color: Color) -> some View {
-        let fraction = value.map { min(max(($0 - range.lowerBound) / (range.upperBound - range.lowerBound), 0), 1) } ?? 0
-        return Rectangle().fill(color).frame(width: 14, height: max(height * fraction, 2))
     }
 
     /// One arrow when a head cools faster than 30° a minute, two faster than 60°.
@@ -349,9 +502,10 @@ struct EnginePage: View {
             atDestination = remaining - flow * distance / speed
         }
 
+        let tankMax = max(10.0, AircraftProfile.current.fuelFullGal / 2.0)
         return VStack(spacing: 6) {
-            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
-            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...40.5)
+            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
+            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
             row("EST Fuel Remaining", remaining.map { String(format: "%.1f gal", $0) })
             row("Fuel Used", String(format: "%.1f gal", computer.used))
             row("Endurance", hours.map(clock))

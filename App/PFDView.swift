@@ -32,7 +32,11 @@ struct PFDView: View {
     @AppStorage("pfdHsiArc") var hsiArc = false
     @AppStorage("pfdHsiMap") var hsiMap = false
     @AppStorage("pfdBaroHpa") var baroHpa = false
+    @AppStorage("pfdBaroPreset") var baroPreset = 29.92
     @AppStorage("pfdWindStyle") var windStyle = 1 // 1: arrow+spd+dir, 2: head/xwind, 3: off
+    @AppStorage("pfdTempMode") var tempMode = 0   // 0: OAT, 1: ISA, 2: DALT
+    @AppStorage("pfdShowUTC") var showUTC = false
+    @AppStorage("pfdHsiRange") var hsiRange = 15.0
     @AppStorage("pfdReversionary") var reversionary = false
     @AppStorage("displayBrightness") var brightness = 1.0
     @AppStorage("pfdSvtEnabled") var svtEnabled = true
@@ -47,6 +51,7 @@ struct PFDView: View {
 
     @ObservedObject var terrain = TerrainStore.shared
     @ObservedObject var audio = CockpitAudio.shared
+    @ObservedObject var glide = SmartGlide.shared
     @State var runways = RunwayDatabase.empty
 
     @State private var leftSetsCourse = false
@@ -91,6 +96,7 @@ struct PFDView: View {
     private static let altSelArea = CGRect(x: 780, y: 48, width: 104, height: 38)
     private static let baroBoxArea = CGRect(x: 780, y: 304, width: 104, height: 36)
     private static let minBoxArea = CGRect(x: 912, y: 304, width: 124, height: 36)
+    private static let tempBoxArea = CGRect(x: 322, y: 358, width: 100, height: 30)
     private static let cdiArea = CGRect(x: 782, y: 620, width: 100, height: 50)
     private static let standardArea = CGRect(x: 782, y: 556, width: 100, height: 50)
     private static let obsArea = CGRect(x: 890, y: 620, width: 100, height: 50)
@@ -224,6 +230,33 @@ struct PFDView: View {
         prevSpeedTime = now
     }
 
+    /// Active minimums adjusted for Cold Temperature Compensation when enabled on BARO minimums.
+    var effectiveMinimums: Int {
+        guard minimums > 0 else { return 0 }
+        if !minimumsRA && navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0 {
+            return Int(navigator.compensatedAltitude(Double(minimums),
+                                                     fieldElevation: navigator.destinationElevationFt).rounded())
+        }
+        return minimums
+    }
+
+    var isMinimumsTempComped: Bool {
+        minimums > 0 && !minimumsRA && navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0
+    }
+
+    /// G500 TXi Extreme Attitude Declutter threshold (Pilot's Guide §2.4 p. 2-14):
+    /// pitch > +30° or < -20°, or bank > 65°.
+    private var isExtremeAttitude: Bool {
+        guard let pitch = values[.pitch], let roll = values[.roll] else { return false }
+        return pitch > 30 || pitch < -20 || abs(roll) > 65
+    }
+
+    /// Dynamic Standard-Rate Turn bank angle in degrees: atan(TAS / 364), capped at 30° (Pilot's Guide §2.3 p. 2-11).
+    nonisolated static func standardRateBankAngle(tasKt: Double) -> Double? {
+        guard tasKt >= 60 else { return nil }
+        return min(30.0, atan(tasKt / 364.0) * 180.0 / .pi)
+    }
+
     private func updateAlerts() {
         guard isLive, let alt = values[.altitude] else { return }
         if let selected = values[.selectedAltitude], (values[.groundSpeed] ?? 0) > 40 {
@@ -253,11 +286,13 @@ struct PFDView: View {
         }
         let vs = values[.verticalSpeed] ?? 0
         let gs = values[.groundSpeed] ?? 0
-        if minimums > 0 {
+        let effMin = effectiveMinimums
+        // Pilot's Guide §2.7 (p. 2-27): Minimums arms at > +150 ft above minimums and inhibits on ground.
+        if effMin > 0 && gs > 30 {
             let current = minimumsRA ? (values[.radioAltitude] ?? 9999) : alt
-            if current > Double(minimums) + 50 {
+            if current > Double(effMin) + 150 {
                 minsAnnounced = false
-            } else if current <= Double(minimums) && !minsAnnounced && vs < -100 {
+            } else if current <= Double(effMin) && !minsAnnounced && vs < -100 {
                 minsAnnounced = true
                 CockpitAudio.shared.callMinimums()
             }
@@ -419,6 +454,8 @@ struct PFDView: View {
             openKeypad(.baro)
         } else if Self.minBoxArea.contains(point) {
             openKeypad(.min)
+        } else if Self.tempBoxArea.contains(point) {
+            tempMode = (tempMode + 1) % 3
         } else if Self.menuArea.contains(point) {
             showMenu.toggle()
         } else if Self.obsArea.contains(point) {
@@ -428,7 +465,9 @@ struct PFDView: View {
             else if hsiArc { hsiArc = false; hsiMap = true }
             else { hsiMap = false }
         } else if Self.timerArea.contains(point) {
-            if let start = timerStart {
+            if showUTC {
+                showUTC = false
+            } else if let start = timerStart {
                 timerElapsed = Date().timeIntervalSince(start)
                 timerStart = nil
             } else if timerElapsed > 0 {
@@ -441,11 +480,22 @@ struct PFDView: View {
         } else if Self.bearing2Area.contains(point) {
             bearing2 = Bearing(rawValue: (bearing2.rawValue + 1) % 4) ?? .off
         } else if Self.standardArea.contains(point) {
-            set(.baro, 29.92)
+            toggleStdBaro()
         } else if Self.cdiArea.contains(point)
                     || CGRect(x: 468, y: 308, width: 264, height: 46).contains(point) {
             guard let source = values[.source] else { return }
             set(.source, Double((Int(source) + 1) % 3))
+        }
+    }
+
+    /// Pilot's Guide §2.7 (p. 2-24): STD BARO toggles between 29.92 and saved Baro Preset.
+    func toggleStdBaro() {
+        let cur = values[.baro] ?? 29.92
+        if abs(cur - 29.92) < 0.005 {
+            set(.baro, baroPreset)
+        } else {
+            baroPreset = cur
+            set(.baro, 29.92)
         }
     }
 
@@ -473,25 +523,25 @@ struct PFDView: View {
         }
         var screen = context
         screen.clip(to: Path(CGRect(x: 0, y: 0, width: 1180, height: 708)))
-        drawAttitude(screen, svt: cam)
+        let declutter = isExtremeAttitude
+        drawAttitude(screen, svt: cam, declutter: declutter)
         drawAnnunciators(screen, now: now)
-        drawNextWaypoint(screen)
+        if !declutter { drawNextWaypoint(screen) }
         drawAirspeed(screen)
-        drawAirData(screen)
-        drawAltitude(screen, now: now)
+        if !declutter { drawAirData(screen) }
+        drawAltitude(screen, now: now, declutter: declutter)
         drawVerticalSpeed(screen)
         drawDeviationBar(screen)
-        drawVNAV(screen)
-        drawHSI(screen)
-        drawSideButtons(screen)
-        drawMinimums(screen)
+        if !declutter { drawVNAV(screen) }
+        drawHSI(screen, declutter: declutter)
+        drawSideButtons(screen, now: now)
+        if !declutter { drawMinimums(screen) }
         drawMarkers(screen)
-        drawSpeedAlerts(screen)
-        if insetMap && !reversionary { drawInsetMap(screen) }
+        if insetMap && !reversionary && !declutter { drawInsetMap(screen) }
         drawKnobs(context)
     }
 
-    private func drawAttitude(_ context: GraphicsContext, svt cam: SVTCamera?) {
+    private func drawAttitude(_ context: GraphicsContext, svt cam: SVTCamera?, declutter: Bool) {
         let center = CGPoint(x: 600, y: 204)
         let aharsFailed = (values[.failAhars] ?? 0) >= 6
         guard !aharsFailed, let pitch = values[.pitch], let roll = values[.roll] else {
@@ -511,12 +561,13 @@ struct PFDView: View {
         ladder.translateBy(x: 0, y: pitch * pixelsPerDegree)
         if let cam {
             // Synthetic Vision active: Metal draws the 3D sky/terrain behind us.
-            // Draw conformal 3D runways, Pathways, airport signposts, dashed zero-pitch line & horizon ticks.
-            if svtRunways { drawSVTRunways(context, cam: cam) }
-            if svtPathways { drawSVTPathways(context, cam: cam) }
-            drawSVTObstacles(context, cam: cam)
-            if svtTraffic { drawSVTTraffic(context, cam: cam) }
-            if svtSigns { drawSVTAirportSigns(context, cam: cam) }
+            if !declutter {
+                if svtRunways { drawSVTRunways(context, cam: cam) }
+                if svtPathways { drawSVTPathways(context, cam: cam) }
+                drawSVTObstacles(context, cam: cam)
+                if svtTraffic { drawSVTTraffic(context, cam: cam) }
+                if svtSigns { drawSVTAirportSigns(context, cam: cam) }
+            }
 
             // Garmin SVT dashed Zero-Pitch Line
             var zeroLine = Path()
@@ -525,13 +576,20 @@ struct PFDView: View {
             ladder.stroke(zeroLine, with: .color(.white.opacity(0.85)),
                           style: StrokeStyle(lineWidth: 1.5, dash: [14, 10]))
 
-            if svtHorizonHdg { drawSVTHorizonHeading(context, cam: cam) }
+            if svtHorizonHdg && !declutter { drawSVTHorizonHeading(context, cam: cam) }
         } else {
             fill(ladder, CGRect(x: -2000, y: -2000, width: 4000, height: 2000),
                  Color(red: 0.11, green: 0.27, blue: 0.72))
             fill(ladder, CGRect(x: -2000, y: 0, width: 4000, height: 2000),
                  Color(red: 0.45, green: 0.28, blue: 0.12))
             line(ladder, CGPoint(x: -2000, y: 0), CGPoint(x: 2000, y: 0), width: 2)
+        }
+
+        // Pilot's Guide §2.3 (p. 2-13): Sky/Ground Awareness Bands at extreme pitch angles.
+        if pitch > 24 {
+            fill(context, CGRect(x: 0, y: 344, width: 1180, height: 10), Color(red: 0.45, green: 0.28, blue: 0.12))
+        } else if pitch < -22 {
+            fill(context, CGRect(x: 0, y: 48, width: 1180, height: 10), Color(red: 0.11, green: 0.27, blue: 0.72))
         }
 
         var marks = ladder
@@ -547,10 +605,10 @@ struct PFDView: View {
                 text(marks, number, at: CGPoint(x: -half - 17, y: y), size: 16)
                 text(marks, number, at: CGPoint(x: half + 17, y: y), size: 16)
             }
-            // Garmin excessive attitude red chevrons at +30° and -20°.
-            if degrees == 30 || degrees == 40 {
+            // Pilot's Guide §2.4 (p. 2-14): Red extreme-attitude recovery chevrons at +50°..+80° and -30°..-80°.
+            if degrees >= 50 && degrees.truncatingRemainder(dividingBy: 10) == 0 {
                 chevron(marks, at: y, pointingDown: true)
-            } else if degrees == -20 || degrees == -30 {
+            } else if degrees <= -30 && degrees.truncatingRemainder(dividingBy: 10) == 0 {
                 chevron(marks, at: y, pointingDown: false)
             }
         }
@@ -578,6 +636,19 @@ struct PFDView: View {
             }
         }
 
+        // Pilot's Guide §2.3 (p. 2-11): Dynamic Standard-Rate Turn bank indicators on roll scale (atan(TAS/364)).
+        if !declutter, (values[.groundSpeed] ?? 0) > 35,
+           let tas = values[.trueAirspeed], let stdBank = Self.standardRateBankAngle(tasKt: tas) {
+            for sign in [-1.0, 1.0] {
+                var stdTick = scaleCtx
+                stdTick.rotate(by: .degrees(sign * stdBank))
+                var tri = Path()
+                tri.addLines([CGPoint(x: 0, y: -132), CGPoint(x: -5, y: -143), CGPoint(x: 5, y: -143)])
+                tri.closeSubpath()
+                stdTick.stroke(tri, with: .color(.white), lineWidth: 1.5)
+            }
+        }
+
         // Roll pointer + slip/skid trapezoid
         triangle(ptrCtx, CGPoint(x: 0, y: -131), CGPoint(x: -10, y: -114), CGPoint(x: 10, y: -114), .white)
         if let slip = values[.slip] {
@@ -591,8 +662,8 @@ struct PFDView: View {
             ptrCtx.fill(trap, with: .color(.white))
         }
 
-        // Flight director bars (Garmin 1-cue magenta chevron or 2-cue cross-pointer).
-        if (values[.director] ?? 0) >= 1,
+        // Flight director bars (Garmin 1-cue magenta chevron or 2-cue cross-pointer; hidden in extreme attitude).
+        if !declutter, (values[.director] ?? 0) >= 1,
            let commandPitch = values[.directorPitch], let commandRoll = values[.directorRoll] {
             if twoCueFD {
                 let py = max(-90, min(90, -(commandPitch - pitch) * pixelsPerDegree))
@@ -634,7 +705,7 @@ struct PFDView: View {
         }
 
         // Conformal Flight Path Marker (FPM / Velocity Vector) when SVT & GS > 30 kt.
-        if let cam, svtFpm {
+        if let cam, svtFpm, !declutter {
             drawFlightPathMarker(context, cam: cam)
         }
     }
@@ -801,11 +872,28 @@ struct PFDView: View {
         }
     }
 
-    /// Where the GPS is taking you: from, to, course and distance.
+    /// Where the GPS is taking you (or active Smart Glide target + arrival AGL).
     private func drawNextWaypoint(_ context: GraphicsContext) {
-        guard let guidance = navigator.guidance else { return }
         let xOrigin: Double = reversionary ? 130 : 16
         let width: Double = reversionary ? 186 : 292
+        if glide.isActive {
+            let area = CGRect(x: xOrigin, y: 16, width: width, height: 74)
+            fill(context, area, .black.opacity(0.86))
+            context.stroke(Path(area), with: .color(.yellow), lineWidth: 2)
+            fill(context, CGRect(x: xOrigin, y: 16, width: width, height: 22), .yellow)
+            text(context, glide.alertBanner ?? "SMART GLIDE · Vg \(glide.vgKtInt) KT",
+                 at: CGPoint(x: area.midX, y: 27), size: 12, color: .black)
+            if let target = glide.activeAirport {
+                text(context, "GLIDE → \(target.airport.ident)", at: CGPoint(x: area.midX, y: 52), size: 19, color: magenta)
+                text(context, String(format: "%.1f NM  %03.0f°  ARR %+.0f FT",
+                                     target.distanceNM, target.bearingMag, target.marginFt),
+                     at: CGPoint(x: area.midX, y: 76), size: 13, color: target.meetsMinAGL ? cyan : .yellow)
+            } else {
+                text(context, "NO REACHABLE AIRPORT", at: CGPoint(x: area.midX, y: 62), size: 14, color: .yellow)
+            }
+            return
+        }
+        guard let guidance = navigator.guidance else { return }
         let area = CGRect(x: xOrigin, y: 16, width: width, height: 64)
         fill(context, area, .black.opacity(0.75))
         var from = ""
@@ -843,18 +931,6 @@ struct PFDView: View {
         text(context, "V", at: CGPoint(x: 770, y: 100), size: 15, color: magenta)
     }
 
-    /// Practice cues for MINSPD / MAXSPD (GFC 500 ESP/USP protection alerts).
-    private func drawSpeedAlerts(_ context: GraphicsContext) {
-        guard (values[.autopilot] ?? 0) >= 1, (values[.groundSpeed] ?? 0) > 40,
-              let speed = values[.airspeed] else { return }
-        var alert: String?
-        if let stall = values[.vs1], stall > 0, speed < stall * 1.18 { alert = "MINSPD" }
-        if let never = values[.vne], never > 0, speed > never - 5 { alert = "MAXSPD" }
-        guard let alert else { return }
-        fill(context, CGRect(x: 545, y: 54, width: 110, height: 28), amber)
-        text(context, alert, at: CGPoint(x: 600, y: 68), size: 18, color: .black)
-    }
-
     private func drawAirspeed(_ context: GraphicsContext) {
         let box = CGRect(x: 322, y: 84, width: 100, height: 220)
         fill(context, box, .black.opacity(0.55))
@@ -885,11 +961,27 @@ struct PFDView: View {
             guard let low = values[from], let high = values[to], high > low, low > 0 else { return }
             fill(scale, CGRect(x: x, y: y(high), width: width, height: y(low) - y(high)), color)
         }
+        // Low-Speed Awareness red/amber bands below Vs1/Vs0 (Pilot's Guide §2.6 p. 2-17).
+        if let vso = values[.vso], vso > 0 {
+            fill(scale, CGRect(x: 415, y: y(vso), width: 7, height: max(0, box.maxY - y(vso))), .red)
+            if let vs1 = values[.vs1], vs1 > vso {
+                fill(scale, CGRect(x: 415, y: y(vs1), width: 7, height: max(0, y(vso) - y(vs1))), amber)
+            }
+        }
         band(.vs1, .vno, .green, x: 415, width: 7)
         band(.vno, .vne, .yellow, x: 415, width: 7)
         band(.vso, .vfe, .white, x: 411, width: 4)
+        // Pilot's Guide §2.6 (p. 2-17): Red/white striped barber pole above Vne.
         if let limit = values[.vne], limit > 0 {
-            fill(scale, CGRect(x: 415, y: box.minY, width: 7, height: max(0, y(limit) - box.minY)), .red)
+            let poleH = max(0, y(limit) - box.minY)
+            if poleH > 0 {
+                fill(scale, CGRect(x: 415, y: box.minY, width: 7, height: poleH), .red)
+                var sy = box.minY
+                while sy < y(limit) {
+                    fill(scale, CGRect(x: 415, y: sy, width: 7, height: min(7, y(limit) - sy)), .white)
+                    sy += 14
+                }
+            }
         }
 
         let first = Int((speed / 10).rounded()) * 10
@@ -908,14 +1000,18 @@ struct PFDView: View {
             line(scale, CGPoint(x: 419, y: middle), CGPoint(x: 419, y: targetY), width: 4, color: magenta)
         }
 
-        // V-speed reference flags (SR22 G1: Vr, Vx, Vy, Vg, Vref)
-        for (name, knots) in [("R", vr), ("X", vx), ("Y", vy), ("G", vg), ("REF", vref)] where knots > 0 {
+        // V-speed reference flags (highlight Vg when Smart Glide is active!)
+        let activeVg = glide.isActive ? glide.vgKtInt : vg
+        for (name, knots) in [("R", vr), ("X", vx), ("Y", vy), ("G", activeVg), ("REF", vref)] where knots > 0 {
             let at = y(Double(knots))
             if at >= box.minY && at <= box.maxY {
-                let w: Double = name.count > 1 ? 34 : 20
-                fill(context, CGRect(x: 424, y: at - 9, width: w, height: 18), .black)
-                context.stroke(Path(CGRect(x: 424, y: at - 9, width: w, height: 18)), with: .color(cyan), lineWidth: 1)
-                text(context, name, at: CGPoint(x: 424 + w / 2, y: at), size: 12, color: cyan)
+                let isGlideBug = name == "G" && glide.isActive
+                let w: Double = isGlideBug ? 44 : (name.count > 1 ? 34 : 20)
+                fill(context, CGRect(x: 424, y: at - 9, width: w, height: 18), isGlideBug ? .yellow : .black)
+                context.stroke(Path(CGRect(x: 424, y: at - 9, width: w, height: 18)),
+                               with: .color(isGlideBug ? .yellow : cyan), lineWidth: isGlideBug ? 1.5 : 1)
+                text(context, isGlideBug ? "Vg" : name, at: CGPoint(x: 424 + w / 2, y: at),
+                     size: 12, color: isGlideBug ? .black : cyan)
             }
         }
 
@@ -931,8 +1027,10 @@ struct PFDView: View {
             scale.fill(bug, with: .color(cyan))
         }
 
+        // Pilot's Guide §2.6: Dash airspeed below 20 kt.
         let over = (values[.vne] ?? 0) > 0 && speed > (values[.vne] ?? 0)
-        readout(context, "\(Int(speed.rounded()))", tip: CGPoint(x: 422, y: middle), width: 100,
+        let shownSpeed = speed < 20 ? "---" : "\(Int(speed.rounded()))"
+        readout(context, shownSpeed, tip: CGPoint(x: 422, y: middle), width: 100,
                 pointsRight: true, background: over ? .red : .black)
     }
 
@@ -942,21 +1040,42 @@ struct PFDView: View {
             text(context, label, at: CGPoint(x: 342, y: y), size: 15, color: .gray)
             text(context, whole(values[ref]), at: CGPoint(x: 398, y: y), size: 17)
         }
+        // Pilot's Guide §2.17 (p. 2-53): Tap to toggle OAT / ISA Δ / DALT (Density Altitude).
         fill(context, CGRect(x: 322, y: 360, width: 100, height: 26), .black.opacity(0.85))
-        text(context, "OAT", at: CGPoint(x: 342, y: 373), size: 15, color: .gray)
-        text(context, whole(values[.airTemp]) + "°C", at: CGPoint(x: 394, y: 373), size: 17)
+        let oat = values[.airTemp]
+        let alt = values[.altitude] ?? 0
+        if tempMode == 1, let oat {
+            let isaDev = oat - (15.0 - 0.00198 * alt)
+            text(context, "ISA", at: CGPoint(x: 340, y: 373), size: 14, color: .gray)
+            text(context, String(format: "%+.0f°C", isaDev), at: CGPoint(x: 392, y: 373), size: 15)
+        } else if tempMode == 2, let oat {
+            let dalt = alt + 120.0 * (oat - (15.0 - 0.00198 * alt))
+            text(context, "DALT", at: CGPoint(x: 342, y: 373), size: 13, color: .gray)
+            text(context, "\(Int(dalt.rounded()))", at: CGPoint(x: 394, y: 373), size: 15)
+        } else {
+            text(context, "OAT", at: CGPoint(x: 342, y: 373), size: 15, color: .gray)
+            text(context, whole(oat) + "°C", at: CGPoint(x: 394, y: 373), size: 17)
+        }
 
-        guard windStyle != 3, let from = values[.windFrom], let speed = values[.windSpeed],
-              let heading = values[.heading] else { return }
+        guard windStyle != 3 else { return }
         fill(context, CGRect(x: 322, y: 390, width: 100, height: 58), .black.opacity(0.85))
+        // Pilot's Guide §2.16 (p. 2-52): Hide wind ("NO WIND") below 30 kt GS; show "CALM" at <= 2.5 kt.
+        guard (values[.groundSpeed] ?? 0) >= 30,
+              let from = values[.windFrom], let speed = values[.windSpeed],
+              let heading = values[.heading] else {
+            text(context, "NO WIND", at: CGPoint(x: 372, y: 419), size: 13, color: .gray)
+            return
+        }
+        if speed <= 2.5 {
+            text(context, "CALM", at: CGPoint(x: 372, y: 419), size: 16, color: .white)
+            return
+        }
         if windStyle == 1 {
-            if speed >= 1 {
-                var arrow = context
-                arrow.translateBy(x: 345, y: 414)
-                arrow.rotate(by: .degrees(from + 180 - heading))
-                line(arrow, CGPoint(x: 0, y: 17), CGPoint(x: 0, y: -12), width: 4)
-                triangle(arrow, CGPoint(x: 0, y: -19), CGPoint(x: -8, y: -6), CGPoint(x: 8, y: -6), .white)
-            }
+            var arrow = context
+            arrow.translateBy(x: 345, y: 414)
+            arrow.rotate(by: .degrees(from + 180 - heading))
+            line(arrow, CGPoint(x: 0, y: 17), CGPoint(x: 0, y: -12), width: 4)
+            triangle(arrow, CGPoint(x: 0, y: -19), CGPoint(x: -8, y: -6), CGPoint(x: 8, y: -6), .white)
             text(context, "\(Int(speed.rounded())) KT", at: CGPoint(x: 392, y: 405), size: 15)
             text(context, degrees(from), at: CGPoint(x: 388, y: 434), size: 14)
         } else {
@@ -969,47 +1088,78 @@ struct PFDView: View {
         }
     }
 
-    private func drawAltitude(_ context: GraphicsContext, now: Date) {
+    private func drawAltitude(_ context: GraphicsContext, now: Date, declutter: Bool) {
         let box = CGRect(x: 784, y: 86, width: 96, height: 218)
         fill(context, box, .black.opacity(0.55))
         let middle = 199.0
 
-        // Selected Altitude box with Garmin Altitude Alerter flashing
-        let selBox = CGRect(x: 784, y: 52, width: 96, height: 32)
-        let flashing = now < altAlertFlashUntil && Int(now.timeIntervalSinceReferenceDate * 4) % 2 == 0
-        let alertColor: Color = altAlertState == 4 ? amber : cyan
-        fill(context, selBox, flashing ? alertColor : .black.opacity(0.85))
-        context.stroke(Path(selBox), with: .color(alertColor), lineWidth: 1.5)
-        if let selected = values[.selectedAltitude] {
-            text(context, "\(Int(selected.rounded()))", at: CGPoint(x: selBox.midX, y: selBox.midY),
-                 size: 21, color: flashing ? .black : alertColor)
+        // Selected Altitude box with authentic G500 TXi Altitude Alerter colors (Pilot's Guide §2.7 p. 2-25):
+        // - Within 1000 ft (state 1): flashing black on WHITE
+        // - Within 200 ft (state 2): flashing CYAN on black
+        // - Deviation > 200 ft (state 4): flashing YELLOW on BLUE
+        if !declutter {
+            let selBox = CGRect(x: 784, y: 52, width: 96, height: 32)
+            let flashOn = now < altAlertFlashUntil && Int(now.timeIntervalSinceReferenceDate * 4) % 2 == 0
+            let bgColor: Color
+            let fgColor: Color
+            let strokeColor: Color
+            switch altAlertState {
+            case 1 where flashOn:
+                bgColor = .white; fgColor = .black; strokeColor = .white
+            case 4 where flashOn:
+                bgColor = Color(red: 0.08, green: 0.25, blue: 0.72); fgColor = .yellow; strokeColor = .yellow
+            case 4:
+                bgColor = .black.opacity(0.85); fgColor = amber; strokeColor = amber
+            case 2 where flashOn:
+                bgColor = cyan.opacity(0.28); fgColor = cyan; strokeColor = cyan
+            default:
+                bgColor = .black.opacity(0.85); fgColor = cyan; strokeColor = cyan
+            }
+            fill(context, selBox, bgColor)
+            context.stroke(Path(selBox), with: .color(strokeColor), lineWidth: 1.5)
+            if let selected = values[.selectedAltitude] {
+                text(context, "\(Int(selected.rounded()))", at: CGPoint(x: selBox.midX, y: selBox.midY),
+                     size: 21, color: fgColor)
+            }
+
+            // Magenta VNAV target altitude box beside Selected Altitude
+            if navigator.vnavOn, let vpath = navigator.vertical {
+                let vBox = CGRect(x: 884, y: 52, width: 82, height: 22)
+                fill(context, vBox, .black.opacity(0.85))
+                context.stroke(Path(vBox), with: .color(magenta), lineWidth: 1)
+                text(context, "\(Int(vpath.altitude))", at: CGPoint(x: vBox.midX, y: vBox.midY), size: 15, color: magenta)
+            }
+
+            // Barometer box (inHg or hPa, STD BARO + Preset recall per Pilot's Guide §2.7 p. 2-24)
+            if let baro = values[.baro] {
+                let baroRect = CGRect(x: 784, y: 306, width: 96, height: 32)
+                fill(context, baroRect, .black.opacity(0.85))
+                context.stroke(Path(baroRect), with: .color(cyan.opacity(0.7)), lineWidth: 1)
+                let isStd = abs(baro - 29.92) < 0.005
+                let label = baroHpa
+                    ? String(format: "%.0f hPa", baro * 33.8639)
+                    : (isStd && (values[.altitude] ?? 0) >= 17500 ? "STD BARO" : String(format: "%.2f IN", baro))
+                text(context, label, at: CGPoint(x: baroRect.midX, y: baroRect.midY), size: 15, color: cyan)
+                if isStd && abs(baroPreset - 29.92) >= 0.005 {
+                    let preRect = CGRect(x: 784, y: 339, width: 96, height: 18)
+                    fill(context, preRect, .black.opacity(0.8))
+                    text(context, String(format: "PRE %.2f", baroPreset),
+                         at: CGPoint(x: preRect.midX, y: preRect.midY), size: 11, color: .gray)
+                }
+            }
         }
 
-        // Magenta VNAV target altitude box beside Selected Altitude (sits cleanly above vsBox!)
-        if navigator.vnavOn, let vpath = navigator.vertical {
-            let vBox = CGRect(x: 884, y: 52, width: 82, height: 22)
-            fill(context, vBox, .black.opacity(0.85))
-            context.stroke(Path(vBox), with: .color(magenta), lineWidth: 1)
-            text(context, "\(Int(vpath.altitude))", at: CGPoint(x: vBox.midX, y: vBox.midY), size: 15, color: magenta)
-        }
-
-        // Barometer box (inHg or hPa, STD indicator at 29.92)
-        if let baro = values[.baro] {
-            let baroRect = CGRect(x: 784, y: 306, width: 96, height: 32)
-            fill(context, baroRect, .black.opacity(0.85))
-            context.stroke(Path(baroRect), with: .color(cyan.opacity(0.7)), lineWidth: 1)
-            let isStd = abs(baro - 29.92) < 0.005
-            let label = baroHpa
-                ? String(format: "%.0f hPa", baro * 33.8639)
-                : (isStd && (values[.altitude] ?? 0) >= 17500 ? "STD BARO" : String(format: "%.2f IN", baro))
-            text(context, label, at: CGPoint(x: baroRect.midX, y: baroRect.midY), size: 16, color: cyan)
-        }
-
-        // Glidepath (GPS GP, magenta) or Glideslope (ILS GS, green) with Garmin "G" badge.
-        let showPreviewGS = Int(values[.source] ?? 2) == 2 && (values[.hasVertical] ?? 0) < 1
+        // Glidepath (GPS GP, magenta) or Glideslope (ILS GS, green) with >107° back-course GS suppression!
+        let isGPS = Int(values[.source] ?? 2) == 2
+        let backCourseGSCutoff: Bool = {
+            guard !isGPS, localizerTuned, let hdg = values[.heading], let crs = values[.course] else { return false }
+            let diff = abs(normalized(hdg - crs + 180) - 180)
+            return diff > 107.0
+        }()
+        let showPreviewGS = isGPS && (values[.hasVertical] ?? 0) < 1
             && navigator.loadedLocalizer != nil && (values[.nav1HasGs] ?? 0) >= 1
             && values[.nav1Active] == navigator.loadedLocalizer.map({ Double($0.frequency) })
-        if (values[.hasVertical] ?? 0) >= 1, let dots = values[.verticalDots] {
+        if !declutter && !backCourseGSCutoff && (values[.hasVertical] ?? 0) >= 1, let dots = values[.verticalDots] {
             fill(context, CGRect(x: 760, y: 112, width: 20, height: 174), .black.opacity(0.55))
             fill(context, CGRect(x: 760, y: 90, width: 20, height: 20), .black.opacity(0.85))
             text(context, "G", at: CGPoint(x: 770, y: 100), size: 15, color: sourceColor)
@@ -1020,17 +1170,18 @@ struct PFDView: View {
             let y = middle + max(-2.5, min(2.5, dots)) * 30
             triangle(context, CGPoint(x: 770, y: y - 11), CGPoint(x: 778, y: y), CGPoint(x: 762, y: y), sourceColor)
             triangle(context, CGPoint(x: 770, y: y + 11), CGPoint(x: 778, y: y), CGPoint(x: 762, y: y), sourceColor)
-        } else if showPreviewGS, let dots = values[.nav1Vdef] {
-            // Cyan preview glideslope diamond while in GPS mode before auto-switch
+        } else if !declutter && showPreviewGS, let dots = values[.nav1Vdef] {
+            // Pilot's Guide §2.13 (p. 2-46): All preview indications are GRAY (not cyan)!
+            let previewGray = Color(white: 0.72)
             fill(context, CGRect(x: 760, y: 112, width: 20, height: 174), .black.opacity(0.45))
             fill(context, CGRect(x: 760, y: 90, width: 20, height: 20), .black.opacity(0.85))
-            text(context, "G", at: CGPoint(x: 770, y: 100), size: 15, color: cyan)
+            text(context, "G", at: CGPoint(x: 770, y: 100), size: 15, color: previewGray)
             let y = middle + max(-2.5, min(2.5, dots)) * 30
             var diamond = Path()
             diamond.addLines([CGPoint(x: 770, y: y - 10), CGPoint(x: 778, y: y),
                               CGPoint(x: 770, y: y + 10), CGPoint(x: 762, y: y)])
             diamond.closeSubpath()
-            context.stroke(diamond, with: .color(cyan), lineWidth: 2)
+            context.stroke(diamond, with: .color(previewGray), lineWidth: 2)
         }
 
         let staticFailed = (values[.failStatic] ?? 0) >= 6
@@ -1043,6 +1194,23 @@ struct PFDView: View {
         var scale = context
         scale.clip(to: Path(box))
         let pixelsPerFoot = 0.39
+
+        // Pilot's Guide §2.7 & §2.20 (p. 2-22, 2-55): Ground Awareness Brown/White Hash Band on Altimeter <= 2500 ft AGL.
+        if let agl = values[.radioAltitude], agl <= 2500 {
+            let groundY = middle + max(0, agl) * pixelsPerFoot
+            if groundY < box.maxY {
+                let groundRect = CGRect(x: box.minX, y: max(box.minY, groundY),
+                                        width: box.width, height: box.maxY - max(box.minY, groundY))
+                fill(scale, groundRect, Color(red: 0.42, green: 0.25, blue: 0.10).opacity(0.85))
+                var hx = box.minX - 60
+                while hx < box.maxX + 60 {
+                    line(scale, CGPoint(x: hx, y: groundRect.minY),
+                         CGPoint(x: hx + 48, y: groundRect.maxY + 48), width: 1.2, color: .white.opacity(0.45))
+                    hx += 16
+                }
+                line(scale, CGPoint(x: box.minX, y: groundY), CGPoint(x: box.maxX, y: groundY), width: 2, color: amber)
+            }
+        }
 
         // 6-second Altitude Trend Vector (magenta bar on left edge of altitude tape).
         if let vs = values[.verticalSpeed], abs(vs) > 50 {
@@ -1063,14 +1231,15 @@ struct PFDView: View {
             scale.fill(bug, with: .color(cyan))
         }
 
-        // Garmin Minimums Bug on the altitude tape (cyan -> amber below/within 100 ft of DA/MDA)
-        if minimums > 0 && !minimumsRA {
-            let minAlt = Double(minimums)
+        // Garmin Minimums Bug on the altitude tape (magenta when Temp Comped, cyan normal, white <=100 ft, amber <=0 ft).
+        let effMin = effectiveMinimums
+        if effMin > 0 && !minimumsRA {
+            let minAlt = Double(effMin)
             let my = middle - (minAlt - altitude) * pixelsPerFoot
             if my >= box.minY - 14 && my <= box.maxY + 14 {
                 let atOrBelow = altitude <= minAlt + 5
                 let approaching = altitude <= minAlt + 100
-                let bugColor: Color = atOrBelow ? amber : approaching ? .white : cyan
+                let bugColor: Color = atOrBelow ? amber : approaching ? .white : (isMinimumsTempComped ? magenta : cyan)
                 var mBug = Path()
                 mBug.addLines([
                     CGPoint(x: 784, y: my),
@@ -1099,6 +1268,16 @@ struct PFDView: View {
         }
         readout(context, "\(Int(altitude.rounded()))", tip: CGPoint(x: 784, y: middle), width: 98,
                 pointsRight: false, background: .black)
+
+        // Pilot's Guide §2.20 (p. 2-55): Boxed Radar Altitude (RA) readout <= 2500 ft AGL.
+        if !declutter, let agl = values[.radioAltitude], agl <= 2500 {
+            let step = agl < 200 ? 5.0 : 10.0
+            let shownRA = max(0, Int((agl / step).rounded() * step))
+            let raRect = CGRect(x: 684, y: 280, width: 72, height: 24)
+            fill(context, raRect, .black.opacity(0.88))
+            context.stroke(Path(raRect), with: .color(.white.opacity(0.7)), lineWidth: 1)
+            text(context, "RA \(shownRA)", at: CGPoint(x: raRect.midX, y: raRect.midY), size: 13, color: .white)
+        }
     }
 
     private func drawVerticalSpeed(_ context: GraphicsContext) {
@@ -1174,12 +1353,28 @@ struct PFDView: View {
         }
     }
 
+    /// Decoded VOR/LOC station ident for active VLOC source (Pilot's Guide §2.9 p. 2-32).
+    private var activeNavStationIdent: String? {
+        let src = Int(values[.source] ?? 2)
+        guard src == 0 || src == 1 else { return nil }
+        let freqRef: DataRef = src == 1 ? .nav2Active : .nav1Active
+        guard let raw = values[freqRef] else { return nil }
+        let freqInt = Int(raw.rounded())
+        if src == 0, let loc = navigator.loadedLocalizer, loc.frequency == freqInt, let id = loc.ident {
+            return id
+        }
+        return navigator.database.navaidIdent(frequency: freqInt, near: navigator.position)
+    }
+
     private func drawDeviationBar(_ context: GraphicsContext) {
         fill(context, CGRect(x: 468, y: 318, width: 264, height: 28), .black.opacity(0.75))
         text(context, sourceName, at: CGPoint(x: 500, y: 332), size: 15, color: sourceColor)
-        let flags = [1: "TO", 2: "FROM"]
-        text(context, flags[Int(values[.fromTo] ?? 0)] ?? "", at: CGPoint(x: 700, y: 332),
-             size: 15, color: sourceColor)
+        // Pilot's Guide §2.11 (p. 2-43): Right side of LDI shows GPS phase (ENR/TERM/LPV) or VOR/LOC ident.
+        let rightLabel: String = {
+            if Int(values[.source] ?? 2) == 2 { return navigator.guidance?.phase ?? "" }
+            return activeNavStationIdent ?? ([1: "TO", 2: "FR"][Int(values[.fromTo] ?? 0)] ?? "")
+        }()
+        text(context, rightLabel, at: CGPoint(x: 700, y: 332), size: 14, color: sourceColor)
         for x in [545.0, 572, 628, 655] {
             circle(context, CGPoint(x: x, y: 332), radius: 4)
         }
@@ -1189,7 +1384,8 @@ struct PFDView: View {
         }
     }
 
-    private func drawHSI(_ context: GraphicsContext) {
+    private func drawHSI(_ context: GraphicsContext, declutter: Bool) {
+        let showHsiMap = hsiMap && !declutter
         let center = hsiArc ? CGPoint(x: 600, y: 618) : CGPoint(x: 600, y: 536)
         let radius = hsiArc ? 216.0 : 166.0
 
@@ -1204,7 +1400,7 @@ struct PFDView: View {
         hsiCtx.fill(rose, with: .color(.black.opacity(0.72)))
         hsiCtx.stroke(rose, with: .color(.white), lineWidth: 2)
 
-        if (values[.hasDistance] ?? 0) >= 1, let distance = values[.distance] {
+        if !declutter, (values[.hasDistance] ?? 0) >= 1, let distance = values[.distance] {
             let time = values[.minutes].map { minutes -> String in
                 let seconds = Int(max(0, min(minutes, 5999)) * 60)
                 return String(format: "%02d:%02d", seconds / 60, seconds % 60)
@@ -1218,13 +1414,18 @@ struct PFDView: View {
             return
         }
 
-        // Optional Garmin HSI Map Overlay (flight plan & traffic inside compass rose!)
-        if hsiMap, let ship = navigator.position {
+        // Optional Garmin HSI Map Overlay (configurable range, airports, flight plan & traffic!)
+        if showHsiMap, let ship = navigator.position {
             var mapClip = hsiCtx
             mapClip.clip(to: rose)
-            let hsiRange = 15.0
             let proj = Projection(middle: ship, anchor: center, scale: (radius * 0.85) / hsiRange,
                                   rotation: values[.trueHeading] ?? heading)
+            // Nearby airports on HSI Map
+            for apt in navigator.database.nearby(ship, radius: hsiRange * 1.1) where apt.type == "A" && (apt.runway ?? 0) >= 2500 {
+                let pt = proj.screen(apt.point)
+                mapClip.stroke(Path(ellipseIn: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)), with: .color(cyan), lineWidth: 1.5)
+                text(mapClip, apt.ident, at: CGPoint(x: pt.x, y: pt.y + 11), size: 9, color: cyan)
+            }
             let plan = navigator.plan
             if plan.count > 1 {
                 for i in 1..<plan.count {
@@ -1253,12 +1454,13 @@ struct PFDView: View {
                 d.closeSubpath()
                 mapClip.stroke(d, with: .color(.white), lineWidth: 1.5)
             }
+            text(mapClip, "\(Int(hsiRange))NM", at: CGPoint(x: center.x - radius * 0.55, y: center.y + radius * 0.55),
+                 size: 11, color: cyan)
         }
 
-        // Rate-of-Turn indicator arc above the compass rose (3°/sec standard rate at ±9° on ring!)
+        // Pilot's Guide §2.9 (p. 2-32): 6-second Rate-of-Turn arc (1.5°/s = 9° tick, 3.0°/s = 18° tick; arrowhead > 4°/s)!
         if let tr = values[.turnRate], !hsiArc {
             let rateR = radius + 9
-            // Standard rate ticks at ±9° and ±18°
             for tickDeg in [-18.0, -9, 9, 18] {
                 var t = hsiCtx
                 t.translateBy(x: center.x, y: center.y)
@@ -1266,12 +1468,21 @@ struct PFDView: View {
                 line(t, CGPoint(x: 0, y: -radius - 2), CGPoint(x: 0, y: -radius - 13), width: 2, color: .white)
             }
             if abs(tr) > 0.25 {
-                let sweep = max(-24.0, min(24.0, tr * 3.0))
+                let sweep = max(-24.0, min(24.0, tr * 6.0))
                 var turnArc = Path()
                 turnArc.addArc(center: center, radius: rateR,
                                startAngle: .degrees(-90), endAngle: .degrees(-90 + sweep),
                                clockwise: sweep < 0)
                 hsiCtx.stroke(turnArc, with: .color(magenta), lineWidth: 4)
+                if abs(tr) > 4.0 {
+                    var tip = hsiCtx
+                    tip.translateBy(x: center.x, y: center.y)
+                    tip.rotate(by: .degrees(sweep))
+                    let dir = sweep > 0 ? 1.0 : -1.0
+                    triangle(tip, CGPoint(x: dir * 7, y: -rateR),
+                             CGPoint(x: -dir * 2, y: -rateR - 6),
+                             CGPoint(x: -dir * 2, y: -rateR + 6), magenta)
+                }
             }
         }
 
@@ -1307,29 +1518,31 @@ struct PFDView: View {
             fill(marker, CGRect(x: 4, y: -radius - 3, width: 11, height: 12), cyan)
         }
 
-        // Cyan Preview (Ghost) Localizer CDI Needle while in GPS mode on an ILS/LOC approach!
-        if Int(values[.source] ?? 2) == 2,
+        // Pilot's Guide §2.13 (p. 2-46): Preview (Ghost) Localizer CDI Needle is GRAY!
+        if !declutter, Int(values[.source] ?? 2) == 2,
            let loc = navigator.loadedLocalizer,
            values[.nav1Active] == Double(loc.frequency),
            (values[.nav1Received] ?? 0) >= 1,
            let locCourse = loc.course ?? values[.nav1Obs] {
+            let previewGray = Color(white: 0.72)
             var ghost = card
             ghost.rotate(by: .degrees(locCourse))
             let tail = radius * 0.74
             let inner = radius * 0.40
-            line(ghost, CGPoint(x: 0, y: -tail), CGPoint(x: 0, y: -inner), width: 3, color: cyan.opacity(0.85))
-            line(ghost, CGPoint(x: 0, y: inner), CGPoint(x: 0, y: tail), width: 3, color: cyan.opacity(0.85))
+            line(ghost, CGPoint(x: 0, y: -tail), CGPoint(x: 0, y: -inner), width: 3, color: previewGray)
+            line(ghost, CGPoint(x: 0, y: inner), CGPoint(x: 0, y: tail), width: 3, color: previewGray)
             var head = Path()
             head.addLines([CGPoint(x: 0, y: -tail - 16), CGPoint(x: -10, y: -tail + 4), CGPoint(x: 10, y: -tail + 4)])
             head.closeSubpath()
-            ghost.stroke(head, with: .color(cyan), lineWidth: 2)
+            ghost.stroke(head, with: .color(previewGray), lineWidth: 2)
             if let navDots = values[.nav1Hdef] {
                 let gx = max(-2.5, min(2.5, navDots)) * 28
-                line(ghost, CGPoint(x: gx, y: -inner + 6), CGPoint(x: gx, y: inner - 6), width: 3, color: cyan)
+                line(ghost, CGPoint(x: gx, y: -inner + 6), CGPoint(x: gx, y: inner - 6), width: 3, color: previewGray)
             }
         }
 
-        // Active Primary CDI Course Needle + TO/FROM triangle inside HSI rose!
+        // Active Primary CDI Course Needle (single-line for #1/GPS, double-line for NAV2 per §2.10 p. 2-38)!
+        let isNav2 = Int(values[.source] ?? 2) == 1
         let displayedCourse = (Int(values[.source] ?? 2) == 2 && navigator.obsCourse == nil)
             ? (navigator.guidance?.course ?? values[.course])
             : (Int(values[.source] ?? 2) == 2 ? (navigator.obsCourse ?? values[.course]) : values[.course])
@@ -1338,8 +1551,15 @@ struct PFDView: View {
             needle.rotate(by: .degrees(course))
             let outerLen = radius * 0.75
             let innerLen = radius * 0.40
-            line(needle, CGPoint(x: 0, y: -outerLen), CGPoint(x: 0, y: -innerLen), width: 6, color: sourceColor)
-            line(needle, CGPoint(x: 0, y: innerLen), CGPoint(x: 0, y: outerLen), width: 6, color: sourceColor)
+            if isNav2 {
+                for ox in [-3.5, 3.5] {
+                    line(needle, CGPoint(x: ox, y: -outerLen), CGPoint(x: ox, y: -innerLen), width: 2.4, color: sourceColor)
+                    line(needle, CGPoint(x: ox, y: innerLen), CGPoint(x: ox, y: outerLen), width: 2.4, color: sourceColor)
+                }
+            } else {
+                line(needle, CGPoint(x: 0, y: -outerLen), CGPoint(x: 0, y: -innerLen), width: 6, color: sourceColor)
+                line(needle, CGPoint(x: 0, y: innerLen), CGPoint(x: 0, y: outerLen), width: 6, color: sourceColor)
+            }
             triangle(needle, CGPoint(x: 0, y: -outerLen - 22),
                      CGPoint(x: -14, y: -outerLen + 6), CGPoint(x: 14, y: -outerLen + 6), sourceColor)
             for x in [-56.0, -28, 28, 56] {
@@ -1356,49 +1576,64 @@ struct PFDView: View {
             }
             if (values[.hasLateral] ?? 0) >= 1, let dots = values[.lateralDots] {
                 let x = max(-2.5, min(2.5, dots)) * 28
-                line(needle, CGPoint(x: x, y: -innerLen + 6), CGPoint(x: x, y: innerLen - 6), width: 6, color: sourceColor)
+                if isNav2 {
+                    line(needle, CGPoint(x: x - 2.5, y: -innerLen + 6), CGPoint(x: x - 2.5, y: innerLen - 6), width: 2.4, color: sourceColor)
+                    line(needle, CGPoint(x: x + 2.5, y: -innerLen + 6), CGPoint(x: x + 2.5, y: innerLen - 6), width: 2.4, color: sourceColor)
+                } else {
+                    line(needle, CGPoint(x: x, y: -innerLen + 6), CGPoint(x: x, y: innerLen - 6), width: 6, color: sourceColor)
+                }
             }
         }
 
-        // Bearing Pointer 1 (single-line cyan)
+        // Pilot's Guide §2.14 (p. 2-49): Bearing pointers are mutually exclusive with HSI Map (and hidden in declutter).
         let pointers: [Bearing: (DataRef, DataRef?)] = [.nav1: (.nav1Bearing, .nav1Received),
                                                         .nav2: (.nav2Bearing, .nav2Received),
                                                         .gps: (.gpsBearing, nil)]
-        if let (ref, received) = pointers[bearing], let toStation = values[ref],
-           received.map({ (values[$0] ?? 0) >= 1 }) ?? true {
-            var pointer = card
-            pointer.rotate(by: .degrees(toStation))
-            line(pointer, CGPoint(x: 0, y: -radius * 0.86), CGPoint(x: 0, y: -radius * 0.60), width: 3, color: cyan)
-            line(pointer, CGPoint(x: 0, y: radius * 0.60), CGPoint(x: 0, y: radius * 0.86), width: 3, color: cyan)
-            triangle(pointer, CGPoint(x: 0, y: -radius * 0.89),
-                     CGPoint(x: -9, y: -radius * 0.78), CGPoint(x: 9, y: -radius * 0.78), cyan)
-        }
-
-        // Bearing Pointer 2 (hollow double-line cyan)
-        if let (ref, received) = pointers[bearing2], let toStation = values[ref],
-           received.map({ (values[$0] ?? 0) >= 1 }) ?? true {
-            var pointer = card
-            pointer.rotate(by: .degrees(toStation))
-            for x in [-4.0, 4] {
-                line(pointer, CGPoint(x: x, y: -radius * 0.82), CGPoint(x: x, y: -radius * 0.60), width: 2, color: cyan)
-                line(pointer, CGPoint(x: x, y: radius * 0.60), CGPoint(x: x, y: radius * 0.86), width: 2, color: cyan)
+        if !showHsiMap && !declutter {
+            if let (ref, received) = pointers[bearing], let toStation = values[ref],
+               received.map({ (values[$0] ?? 0) >= 1 }) ?? true {
+                var pointer = card
+                pointer.rotate(by: .degrees(toStation))
+                line(pointer, CGPoint(x: 0, y: -radius * 0.86), CGPoint(x: 0, y: -radius * 0.60), width: 3, color: cyan)
+                line(pointer, CGPoint(x: 0, y: radius * 0.60), CGPoint(x: 0, y: radius * 0.86), width: 3, color: cyan)
+                triangle(pointer, CGPoint(x: 0, y: -radius * 0.89),
+                         CGPoint(x: -9, y: -radius * 0.78), CGPoint(x: 9, y: -radius * 0.78), cyan)
             }
-            triangle(pointer, CGPoint(x: 0, y: -radius * 0.89),
-                     CGPoint(x: -10, y: -radius * 0.79), CGPoint(x: 10, y: -radius * 0.79), cyan)
+            if let (ref, received) = pointers[bearing2], let toStation = values[ref],
+               received.map({ (values[$0] ?? 0) >= 1 }) ?? true {
+                var pointer = card
+                pointer.rotate(by: .degrees(toStation))
+                for x in [-4.0, 4] {
+                    line(pointer, CGPoint(x: x, y: -radius * 0.82), CGPoint(x: x, y: -radius * 0.60), width: 2, color: cyan)
+                    line(pointer, CGPoint(x: x, y: radius * 0.60), CGPoint(x: x, y: radius * 0.86), width: 2, color: cyan)
+                }
+                triangle(pointer, CGPoint(x: 0, y: -radius * 0.89),
+                         CGPoint(x: -10, y: -radius * 0.79), CGPoint(x: 10, y: -radius * 0.79), cyan)
+            }
         }
 
-        // HSI internal annunciations (phase, OBS/SUSP, BC)
+        // HSI internal annunciations (phase, OBS/SUSP, XTK when off-scale, VOR/LOC ident, BC)
         if Int(values[.source] ?? 2) == 2 {
-            if let phase = navigator.guidance?.phase {
-                text(hsiCtx, phase, at: CGPoint(x: 536, y: center.y - 36), size: 16, color: magenta)
+            if let g = navigator.guidance {
+                text(hsiCtx, g.phase, at: CGPoint(x: 536, y: center.y - 36), size: 16, color: magenta)
+                // Pilot's Guide §2.10 (p. 2-38): Display numeric XTK when cross-track exceeds full scale.
+                if abs(g.cross) > g.fullScale {
+                    text(hsiCtx, String(format: "XTK %.1f", abs(g.cross)),
+                         at: CGPoint(x: 600, y: center.y + 42), size: 13, color: magenta)
+                }
             }
             if navigator.obsCourse != nil {
                 text(hsiCtx, "OBS", at: CGPoint(x: 664, y: center.y - 36), size: 15, color: .white)
             } else if navigator.suspended {
                 text(hsiCtx, "SUSP", at: CGPoint(x: 664, y: center.y - 36), size: 15, color: .white)
             }
-        } else if Int(values[.backCourseMode] ?? 0) == 2 {
-            text(hsiCtx, "BC", at: CGPoint(x: 664, y: center.y - 36), size: 16, color: green)
+        } else {
+            if let id = activeNavStationIdent {
+                text(hsiCtx, id, at: CGPoint(x: 536, y: center.y - 36), size: 15, color: green)
+            }
+            if Int(values[.backCourseMode] ?? 0) == 2 {
+                text(hsiCtx, "BC", at: CGPoint(x: 664, y: center.y - 36), size: 16, color: green)
+            }
         }
 
         // Own aircraft symbol
@@ -1411,16 +1646,20 @@ struct PFDView: View {
         fill(context, headingBox, .black)
         context.stroke(Path(headingBox), with: .color(.white), lineWidth: 1)
         text(context, degrees(heading), at: CGPoint(x: 600, y: 365), size: 22)
-        box(context, label: "HDG", value: values[.headingBug].map(degrees) ?? "---",
-            in: CGRect(x: 460, y: 352, width: 70, height: 44), color: cyan)
-        box(context, label: "CRS", value: displayedCourse.map(degrees) ?? "---",
-            in: CGRect(x: 720, y: 352, width: 70, height: 44), color: sourceColor)
+        if !declutter {
+            box(context, label: "HDG", value: values[.headingBug].map(degrees) ?? "---",
+                in: CGRect(x: 460, y: 352, width: 70, height: 44), color: cyan)
+            box(context, label: "CRS", value: displayedCourse.map(degrees) ?? "---",
+                in: CGRect(x: 720, y: 352, width: 70, height: 44), color: sourceColor)
+        }
 
-        // Bearing Pointer 1 & 2 info boxes (shift cleanly if Reversionary EIS strip is visible)
-        let brgX: Double = reversionary ? 128 : 16
-        let brgW: Double = reversionary ? 76 : 184
-        drawBearingInfo(context, pointer: bearing, title: "BRG1", rect: CGRect(x: brgX, y: 556, width: brgW, height: 52))
-        drawBearingInfo(context, pointer: bearing2, title: "BRG2", rect: CGRect(x: brgX, y: 616, width: brgW, height: 52))
+        // Bearing Pointer 1 & 2 info boxes (hidden during HSI Map or Extreme Attitude declutter)
+        if !showHsiMap && !declutter {
+            let brgX: Double = reversionary ? 128 : 16
+            let brgW: Double = reversionary ? 76 : 184
+            drawBearingInfo(context, pointer: bearing, title: "BRG1", rect: CGRect(x: brgX, y: 556, width: brgW, height: 52))
+            drawBearingInfo(context, pointer: bearing2, title: "BRG2", rect: CGRect(x: brgX, y: 616, width: brgW, height: 52))
+        }
     }
 
     private func drawBearingInfo(_ context: GraphicsContext, pointer: Bearing, title: String, rect: CGRect) {
@@ -1504,31 +1743,50 @@ struct PFDView: View {
         text(context, "GARMIN  G500 TXi", at: CGPoint(x: 590, y: 760), size: 16, color: Color(white: 0.55))
     }
 
-    private func drawSideButtons(_ context: GraphicsContext) {
-        func button(_ rect: CGRect, _ title: String, _ value: String, highlight: Color = .white) {
-            fill(context, rect, .black.opacity(0.85))
-            context.stroke(Path(rect), with: .color(.gray), lineWidth: 1)
-            text(context, title, at: CGPoint(x: rect.midX, y: rect.minY + 14), size: 12, color: .gray)
+    private func drawSideButtons(_ context: GraphicsContext, now: Date) {
+        func button(_ rect: CGRect, _ title: String, _ value: String, highlight: Color = .white,
+                    bg: Color = .black.opacity(0.85), border: Color = .gray) {
+            fill(context, rect, bg)
+            context.stroke(Path(rect), with: .color(border), lineWidth: border == .gray ? 1 : 2)
+            text(context, title, at: CGPoint(x: rect.midX, y: rect.minY + 14), size: 12, color: bg == .black.opacity(0.85) ? .gray : .black)
             text(context, value, at: CGPoint(x: rect.midX, y: rect.maxY - 15), size: 15, color: highlight)
         }
-        let seconds = Int(timerStart.map { Date().timeIntervalSince($0) } ?? timerElapsed)
-        button(Self.timerArea, "Timer", String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
-        button(Self.bearingArea, "BRG 1", ["Off", "NAV1", "NAV2", "GPS"][bearing.rawValue],
-               highlight: bearing == .off ? .white : cyan)
-        button(Self.bearing2Area, "BRG 2", ["Off", "NAV1", "NAV2", "GPS"][bearing2.rawValue],
-               highlight: bearing2 == .off ? .white : cyan)
-        button(Self.hsiModeArea, "HSI", hsiArc ? "ARC" : hsiMap ? "MAP" : "360°", highlight: cyan)
-        button(Self.standardArea, "Baro", "STD")
-        button(Self.cdiArea, "CDI", sourceName, highlight: sourceColor)
+        if showUTC {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = .gmt
+            let comps = cal.dateComponents([.hour, .minute, .second], from: now)
+            let utc = String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
+            button(Self.timerArea, "UTC", utc, highlight: cyan)
+        } else {
+            let seconds = Int(timerStart.map { now.timeIntervalSince($0) } ?? timerElapsed)
+            button(Self.timerArea, "Timer", String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
+        }
+        button(Self.bearingArea, "BRG 1", hsiMap ? "---" : ["Off", "NAV1", "NAV2", "GPS"][bearing.rawValue],
+               highlight: (bearing == .off || hsiMap) ? .gray : cyan)
+        button(Self.bearing2Area, "BRG 2", hsiMap ? "---" : ["Off", "NAV1", "NAV2", "GPS"][bearing2.rawValue],
+               highlight: (bearing2 == .off || hsiMap) ? .gray : cyan)
+        button(Self.hsiModeArea, "HSI", hsiArc ? "ARC" : hsiMap ? "MAP \(Int(hsiRange))" : "360°", highlight: cyan)
+        let isStd = abs((values[.baro] ?? 29.92) - 29.92) < 0.005
+        button(Self.standardArea, "Baro", isStd ? "PRE" : "STD", highlight: isStd ? cyan : .white)
+        // Pilot's Guide §2.10 (p. 2-39): Flash CDI softkey as a source-switch reminder on ILS/LOC approach!
+        let cdiReminder = Int(values[.source] ?? 2) == 2 && !navigator.cdiAutoSwitch
+            && navigator.loadedLocalizer != nil && (values[.nav1Received] ?? 0) >= 1
+            && navigator.target?.leg?.kind == .approach && (navigator.guidance?.distance ?? 99) < 15
+        let cdiFlash = cdiReminder && Int(now.timeIntervalSinceReferenceDate * 2) % 2 == 0
+        button(Self.cdiArea, "CDI", sourceName,
+               highlight: cdiFlash ? .black : sourceColor,
+               bg: cdiFlash ? amber : .black.opacity(0.85),
+               border: cdiReminder ? amber : .gray)
         button(Self.obsArea, navigator.suspended ? "SUSP" : "OBS",
                navigator.suspended ? "UNSUSP" : (navigator.obsCourse != nil ? "ON" : "OFF"),
                highlight: navigator.obsCourse != nil || navigator.suspended ? green : .white)
         button(Self.menuArea, "PFD", "MENU", highlight: showMenu ? cyan : .white)
     }
 
-    /// Barometric or Radio minimums: cyan, then white within 100 ft, then yellow at or below.
+    /// Barometric or Radio minimums: cyan (magenta when Temp Comped), white within 100 ft, yellow at/below.
     private func drawMinimums(_ context: GraphicsContext) {
-        guard minimums > 0, let altitude = values[.altitude] else {
+        let effMin = effectiveMinimums
+        guard effMin > 0, let altitude = values[.altitude] else {
             let rect = CGRect(x: 920, y: 306, width: 112, height: 32)
             fill(context, rect, .black.opacity(0.65))
             context.stroke(Path(rect), with: .color(Color(white: 0.35)), lineWidth: 1)
@@ -1536,17 +1794,14 @@ struct PFDView: View {
             return
         }
         let refAlt = minimumsRA ? (values[.radioAltitude] ?? altitude) : altitude
-        let above = refAlt - Double(minimums)
-        let color: Color = above <= 0 ? .yellow : (above <= 100 ? .white : cyan)
-        if !minimumsRA {
-            let y = max(86, min(304, 199 + above * 0.39))
-            fill(context, CGRect(x: 776, y: y - 3, width: 16, height: 6), color)
-        }
+        let above = refAlt - Double(effMin)
+        let color: Color = above <= 0 ? .yellow : (above <= 100 ? .white : (isMinimumsTempComped ? magenta : cyan))
         let rect = CGRect(x: 916, y: 306, width: 120, height: 32)
         fill(context, rect, .black.opacity(0.85))
         context.stroke(Path(rect), with: .color(color), lineWidth: 1)
-        text(context, "\(minimumsRA ? "RA" : "BARO") \(minimums)", at: CGPoint(x: rect.midX, y: rect.midY), size: 15, color: color)
-        if above <= 0 {
+        let prefix = isMinimumsTempComped ? "❄BARO" : (minimumsRA ? "RA" : "BARO")
+        text(context, "\(prefix) \(effMin)", at: CGPoint(x: rect.midX, y: rect.midY), size: 14, color: color)
+        if above <= 0 && (values[.groundSpeed] ?? 0) > 30 {
             fill(context, CGRect(x: 525, y: 86, width: 150, height: 30), .yellow)
             text(context, "MINIMUMS", at: CGPoint(x: 600, y: 101), size: 22, color: .black)
         }

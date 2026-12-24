@@ -9,9 +9,12 @@ extension PFDView {
     // MARK: - Reversionary EIS Strip (G500 TXi single-screen emergency backup)
 
     var reversionaryStrip: some View {
-        HStack {
+        let tankMax = max(10.0, AircraftProfile.current.fuelFullGal / 2.0)
+        return HStack {
             VStack(spacing: 6) {
-                Text("EIS REV").font(.caption2.bold()).foregroundStyle(.yellow)
+                Text("DISPLAY BACKUP").font(.system(size: 10, weight: .heavy)).foregroundStyle(.white)
+                    .padding(.horizontal, 4).padding(.vertical, 2)
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 3))
                 GaugeBar(name: "RPM", value: isLive ? values[.rpm] : nil, range: 0...2700, limit: 2710)
                 GaugeBar(name: "MAN", value: isLive ? values[.manifold] : nil, format: "%.1f", range: 10...31)
                 GaugeBar(name: "GPH", value: isLive ? EngineComputer.gph(values) : nil, format: "%.1f", range: 0...30)
@@ -19,8 +22,8 @@ extension PFDView {
                 GaugeBar(name: "OIL PSI", value: isLive ? values[.oilPressure] : nil, range: 0...100)
                 GaugeBar(name: "CHT", value: isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil,
                          range: 0...500, caution: 420, limit: 460)
-                GaugeBar(name: "FUEL L", value: isLive ? values[.fuelLeft].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...40.5)
-                GaugeBar(name: "FUEL R", value: isLive ? values[.fuelRight].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...40.5)
+                GaugeBar(name: "FUEL L", value: isLive ? values[.fuelLeft].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...tankMax)
+                GaugeBar(name: "FUEL R", value: isLive ? values[.fuelRight].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...tankMax)
                 GaugeBar(name: "VOLTS", value: isLive ? values[.volts] : nil, format: "%.1f", range: 0...32, limit: 30)
             }
             .padding(8)
@@ -90,9 +93,15 @@ extension PFDView {
                                 if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100) }
                                 keypad = nil
                             }
+                            if effectiveMinimums > 0 && !minimumsRA {
+                                padAction("MINS Sync") {
+                                    set(.selectedAltitude, Double(effectiveMinimums))
+                                    keypad = nil
+                                }
+                            }
                         } else if kind == .baro {
-                            padAction("STD 29.92") {
-                                set(.baro, 29.92)
+                            padAction("STD / Pre") {
+                                toggleStdBaro()
                                 keypad = nil
                             }
                         } else if kind == .min {
@@ -162,11 +171,22 @@ extension PFDView {
                         }
                         menuToggle("HSI Mode: \(hsiArc ? "120° Arc" : "360° Rose")", lit: hsiArc) { hsiArc.toggle() }
                         menuToggle("HSI Map Overlay", lit: hsiMap) { hsiMap.toggle() }
+                        if hsiMap {
+                            menuToggle("HSI Map Range: \(Int(hsiRange)) NM", lit: true) {
+                                let opts: [Double] = [5, 10, 15, 25, 40]
+                                let idx = opts.firstIndex(of: hsiRange) ?? 2
+                                hsiRange = opts[(idx + 1) % opts.count]
+                            }
+                        }
                         menuToggle("PFD Inset Mini-Map", lit: insetMap) { insetMap.toggle() }
                         menuToggle("Cockpit Audio & Voice", lit: audio.enabled) { audio.enabled.toggle() }
                         menuToggle("Bank Pointer: \(skyPointer ? "Sky (Garmin)" : "Ground")", lit: skyPointer) { skyPointer.toggle() }
                         menuToggle("Flight Director: \(twoCueFD ? "2-Cue Cross" : "1-Cue V-Bar")", lit: twoCueFD) { twoCueFD.toggle() }
                         menuToggle("Baro Units: \(baroHpa ? "hPa" : "inHg")", lit: baroHpa) { baroHpa.toggle() }
+                        menuToggle("Air Data: \(tempMode == 0 ? "OAT" : tempMode == 1 ? "ISA Δ" : "DALT")", lit: true) {
+                            tempMode = (tempMode + 1) % 3
+                        }
+                        menuToggle("Clock: \(showUTC ? "UTC" : "Timer")", lit: showUTC) { showUTC.toggle() }
                         menuToggle("Wind: \(windStyle == 1 ? "Arrow/Spd" : windStyle == 2 ? "Head/Xwind" : "Off")", lit: windStyle != 3) {
                             windStyle = windStyle % 3 + 1
                         }
