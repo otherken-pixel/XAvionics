@@ -186,45 +186,42 @@ struct RoundGauge: View {
         let now = value ?? 0
         let over = now >= limit
         let inCaution = caution.map { now >= $0 } ?? false
-        let limitFrac = limit.isFinite ? frac(limit) : 1.0
-        let cautionFrac = caution.map(frac) ?? limitFrac
+        let limitFrac = CGFloat(limit.isFinite ? frac(limit) : 1.0)
+        let cautionFrac = CGFloat(caution.map(frac) ?? Double(limitFrac))
         let valueColor: Color = over ? .red : inCaution ? .yellow : .white
+        let angleRad = (135.0 + 270.0 * fraction) * .pi / 180.0
+        let cosA = CGFloat(cos(angleRad))
+        let sinA = CGFloat(sin(angleRad))
 
         GeometryReader { geo in
             let side = min(geo.size.width, geo.size.height)
-            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+            let cx = geo.size.width * 0.5
+            let cy = geo.size.height * 0.5
             let r = side * 0.42
-            let angleDeg = 135.0 + 270.0 * fraction
-            let angleRad = angleDeg * .pi / 180.0
+            let p1 = CGPoint(x: cx + cosA * r * 0.45, y: cy + sinA * r * 0.45)
+            let p2 = CGPoint(x: cx + cosA * r * 1.08, y: cy + sinA * r * 1.08)
 
             ZStack {
-                // Base dark track
                 Circle().trim(from: 0, to: 0.75)
                     .stroke(Color(white: 0.22), lineWidth: 8)
                     .rotationEffect(.degrees(135))
-                // Green normal operating arc
                 Circle().trim(from: 0, to: 0.75 * cautionFrac)
                     .stroke(Color(red: 0.16, green: 0.78, blue: 0.36), lineWidth: 6)
                     .rotationEffect(.degrees(135))
-                // Optional amber caution band
                 if cautionFrac < limitFrac {
                     Circle().trim(from: 0.75 * cautionFrac, to: 0.75 * limitFrac)
                         .stroke(Color.yellow, lineWidth: 6)
                         .rotationEffect(.degrees(135))
                 }
-                // Red limit arc
                 if limitFrac < 1.0 {
                     Circle().trim(from: 0.75 * limitFrac, to: 0.75)
                         .stroke(Color.red, lineWidth: 7)
                         .rotationEffect(.degrees(135))
                 }
-                // White radial pointer needle
                 if value != nil {
                     Path { p in
-                        p.move(to: CGPoint(x: center.x + cos(angleRad) * (r * 0.45),
-                                           y: center.y + sin(angleRad) * (r * 0.45)))
-                        p.addLine(to: CGPoint(x: center.x + cos(angleRad) * (r * 1.08),
-                                              y: center.y + sin(angleRad) * (r * 1.08)))
+                        p.move(to: p1)
+                        p.addLine(to: p2)
                     }
                     .stroke(over ? Color.red : Color.white, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
                 }
