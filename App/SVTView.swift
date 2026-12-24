@@ -17,18 +17,30 @@ struct SVTCamera {
     let trueHeading: Double // degrees true
     let pitch: Double       // degrees, + nose up
     let roll: Double        // degrees, + right wing down
+    let viewportWidth: Double
+    let viewportHeight: Double
+    let viewportCenter: CGPoint
+    let focalLen: Double
 
     private let cosLat: Double
     private let sinH: Double, cosH: Double
     private let sinP: Double, cosP: Double
     private let sinR: Double, cosR: Double
 
-    init(position: GeoPoint, altitudeMeters: Double, trueHeading: Double, pitch: Double, roll: Double) {
+    init(position: GeoPoint, altitudeMeters: Double, trueHeading: Double, pitch: Double, roll: Double,
+         viewportWidth: Double = SVTCamera.canvasWidth,
+         viewportHeight: Double = SVTCamera.canvasHeight,
+         viewportCenter: CGPoint = SVTCamera.center,
+         pixelsPerDegree: Double = SVTCamera.pixelsPerDegree) {
         self.position = position
         self.altitudeMeters = altitudeMeters
         self.trueHeading = trueHeading
         self.pitch = pitch
         self.roll = roll
+        self.viewportWidth = viewportWidth
+        self.viewportHeight = viewportHeight
+        self.viewportCenter = viewportCenter
+        self.focalLen = pixelsPerDegree / tan(1.0.radians)
         self.cosLat = max(0.2, cos(position.lat.radians))
         self.sinH = sin(trueHeading.radians); self.cosH = cos(trueHeading.radians)
         self.sinP = sin(pitch.radians);       self.cosP = cos(pitch.radians)
@@ -63,8 +75,8 @@ struct SVTCamera {
         let right2 = right * cosR - up1 * sinR
         let up2    = right * sinR + up1 * cosR
 
-        let sx = Self.center.x + Self.focalLength * (right2 / forward1)
-        let sy = Self.center.y - Self.focalLength * (up2 / forward1)
+        let sx = viewportCenter.x + focalLen * (right2 / forward1)
+        let sy = viewportCenter.y - focalLen * (up2 / forward1)
         guard sx.isFinite, sy.isFinite else { return nil }
         return (CGPoint(x: sx, y: sy), forward1)
     }
@@ -126,12 +138,12 @@ struct SVTCamera {
         ))
 
         // Off-center perspective projection into Metal NDC [-1,1] x [-1,1] x [0,1]
-        let halfW = Float(Self.canvasWidth * 0.5)
-        let halfH = Float(Self.canvasHeight * 0.5)
-        let fx = Float(Self.focalLength) / halfW
-        let fy = Float(Self.focalLength) / halfH
-        let cx = (Float(Self.center.x) - halfW) / halfW
-        let cy = (halfH - Float(Self.center.y)) / halfH
+        let halfW = Float(viewportWidth * 0.5)
+        let halfH = Float(viewportHeight * 0.5)
+        let fx = Float(focalLen) / halfW
+        let fy = Float(focalLen) / halfH
+        let cx = (Float(viewportCenter.x) - halfW) / halfW
+        let cy = (halfH - Float(viewportCenter.y)) / halfH
         let nearZ: Float = 25.0
         let farZ: Float = 65_000.0
         let zA = farZ / (farZ - nearZ)
@@ -158,6 +170,7 @@ struct SVTMetalView: UIViewRepresentable {
     let camera: SVTCamera
     let tawsEnabled: Bool
     let terrainRevision: Int
+    var preferredFPS: Int = 30
 
     func makeCoordinator() -> SVTRenderer {
         SVTRenderer()
@@ -169,7 +182,7 @@ struct SVTMetalView: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColor(red: 0.11, green: 0.27, blue: 0.72, alpha: 1.0)
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = preferredFPS
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.isOpaque = true
@@ -181,6 +194,9 @@ struct SVTMetalView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: MTKView, context: Context) {
+        if uiView.preferredFramesPerSecond != preferredFPS {
+            uiView.preferredFramesPerSecond = preferredFPS
+        }
         context.coordinator.updateState(camera: camera, tawsEnabled: tawsEnabled, revision: terrainRevision)
     }
 }
@@ -298,7 +314,10 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        view.setNeedsDisplay()
+    }
 
     func draw(in view: MTKView) {
         guard let camera,
@@ -310,17 +329,17 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
 
         let anchor = meshAnchor ?? camera.position
         let (vp, camLocal) = camera.metalViewProjection(meshAnchor: anchor)
-        let halfW = Float(SVTCamera.canvasWidth * 0.5)
-        let halfH = Float(SVTCamera.canvasHeight * 0.5)
+        let halfW = Float(camera.viewportWidth * 0.5)
+        let halfH = Float(camera.viewportHeight * 0.5)
         var uniforms = Uniforms(
             viewProj: vp,
             cameraAndAlt: SIMD4<Float>(camLocal.x, camLocal.y, camLocal.z, Float(camera.altitudeMeters * 3.28084)),
             attitudeAndFlags: SIMD4<Float>(Float(camera.pitch.radians), Float(camera.roll.radians),
                                            tawsEnabled ? 1.0 : 0.0, meshHasRealTerrain ? 1.0 : 0.0),
-            optics: SIMD4<Float>((Float(SVTCamera.center.x) - halfW) / halfW,
-                                 (halfH - Float(SVTCamera.center.y)) / halfH,
-                                 Float(SVTCamera.focalLength) / halfW,
-                                 Float(SVTCamera.focalLength) / halfH)
+            optics: SIMD4<Float>((Float(camera.viewportCenter.x) - halfW) / halfW,
+                                 (halfH - Float(camera.viewportCenter.y)) / halfH,
+                                 Float(camera.focalLen) / halfW,
+                                 Float(camera.focalLen) / halfH)
         )
 
         // 1. Sky gradient pass

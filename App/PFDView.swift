@@ -152,57 +152,11 @@ struct PFDView: View {
         ZStack {
             Color.black
             GeometryReader { geometry in
-                let scale = min(geometry.size.width / Self.size.width, geometry.size.height / Self.size.height)
-                let origin = CGPoint(x: (geometry.size.width - Self.size.width * scale) / 2,
-                                     y: (geometry.size.height - Self.size.height * scale) / 2)
-                ZStack(alignment: .topLeading) {
-                    if let cam = svtCamera {
-                        SVTMetalView(camera: cam, tawsEnabled: svtTaws, terrainRevision: terrain.revision,
-                                     preferredFPS: svt60Fps ? 60 : 30)
-                            .frame(width: 1180 * scale, height: 708 * scale)
-                            .offset(x: origin.x, y: origin.y)
-                            .allowsHitTesting(false)
-                    }
-                    TimelineView(.periodic(from: .now, by: 0.2)) { timeline in
-                        Canvas { context, _ in
-                            context.translateBy(x: origin.x, y: origin.y)
-                            context.scaleBy(x: scale, y: scale)
-                            context.clip(to: Path(CGRect(origin: .zero, size: Self.size)))
-                            draw(context, now: timeline.date)
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .defersSystemGestures(on: .bottom)
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        let start = canvasPoint(drag.startLocation, origin, scale)
-                        if turned == 0 {
-                            let dLeft = hypot(start.x - Self.leftKnob.x, start.y - Self.leftKnob.y)
-                            let dRight = hypot(start.x - Self.rightKnob.x, start.y - Self.rightKnob.y)
-                            dragOuter = (dLeft > 24 && dLeft < 64) || (dRight > 24 && dRight < 64)
-                        }
-                        turn(start: start, travel: drag.translation.height / scale, outer: dragOuter)
-                    }
-                    .onEnded { drag in
-                        if turned == 0 && abs(drag.translation.height / scale) < 8 {
-                            tap(canvasPoint(drag.startLocation, origin, scale), scale: scale)
-                        }
-                        turned = 0
-                    })
+                pfdViewport(size: geometry.size)
             }
-
-            if reversionary {
-                reversionaryStrip
-            }
-
-            if showMenu {
-                pfdMenuOverlay
-            }
-
-            if let activePad = keypad {
-                keypadOverlay(activePad)
-            }
+            if reversionary { reversionaryStrip }
+            if showMenu { pfdMenuOverlay }
+            if let activePad = keypad { keypadOverlay(activePad) }
         }
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .task {
@@ -217,6 +171,47 @@ struct PFDView: View {
         .onChange(of: currentVerticalActive) { old, new in
             if new != nil && new != old { vertCaptureAt = Date() }
         }
+    }
+
+    private func pfdViewport(size: CGSize) -> some View {
+        let scale = min(size.width / Self.size.width, size.height / Self.size.height)
+        let origin = CGPoint(x: (size.width - Self.size.width * scale) / 2,
+                             y: (size.height - Self.size.height * scale) / 2)
+        return ZStack(alignment: .topLeading) {
+            if let cam = svtCamera {
+                SVTMetalView(camera: cam, tawsEnabled: svtTaws, terrainRevision: terrain.revision,
+                             preferredFPS: svt60Fps ? 60 : 30)
+                    .frame(width: 1180 * scale, height: 708 * scale)
+                    .offset(x: origin.x, y: origin.y)
+                    .allowsHitTesting(false)
+            }
+            TimelineView(.periodic(from: .now, by: 0.2)) { timeline in
+                Canvas { context, _ in
+                    context.translateBy(x: origin.x, y: origin.y)
+                    context.scaleBy(x: scale, y: scale)
+                    context.clip(to: Path(CGRect(origin: .zero, size: Self.size)))
+                    draw(context, now: timeline.date)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .defersSystemGestures(on: .bottom)
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { drag in
+                let start = canvasPoint(drag.startLocation, origin, scale)
+                if turned == 0 {
+                    let dLeft = hypot(start.x - Self.leftKnob.x, start.y - Self.leftKnob.y)
+                    let dRight = hypot(start.x - Self.rightKnob.x, start.y - Self.rightKnob.y)
+                    dragOuter = (dLeft > 24 && dLeft < 64) || (dRight > 24 && dRight < 64)
+                }
+                turn(start: start, travel: drag.translation.height / scale, outer: dragOuter)
+            }
+            .onEnded { drag in
+                if turned == 0 && abs(drag.translation.height / scale) < 8 {
+                    tap(canvasPoint(drag.startLocation, origin, scale), scale: scale)
+                }
+                turned = 0
+            })
     }
 
     // MARK: - Live trend & alert state
