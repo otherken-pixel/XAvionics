@@ -5,9 +5,18 @@ extension Navigator {
 
     /// Puts a procedure into the flight plan, replacing one of the same kind.
     /// Returns the index of its first waypoint.
+    /// Per GTN Xi Pilot's Guide (p. 3-144):
+    /// - Loading (without activating) an approach keeps the destination airport in the en route flight plan.
+    /// - Loading a new approach while flying a missed approach preserves active missed legs as En Route.
     @discardableResult
     func load(_ legs: [Waypoint], kind: ProcedureKind, airport: Waypoint) -> Int {
         let target = self.target
+        if kind == .approach && target?.leg?.missed == true, let cur = active, plan.indices.contains(cur) {
+            // Move active & remaining missed approach legs into En Route so guidance stays active.
+            for idx in cur..<plan.count where plan[idx].leg?.kind == .approach && plan[idx].leg?.missed == true {
+                plan[idx].leg = nil
+            }
+        }
         plan.removeAll { $0.leg?.kind == kind }
         var start: Int
         switch kind {
@@ -18,8 +27,6 @@ extension Navigator {
             start = plan.firstIndex { $0.leg?.kind == .approach }
                 ?? plan.lastIndex { $0.ident == airport.ident && $0.type == "A" } ?? plan.count
         case .approach:
-            // The approach ends at the runway, so the airport itself comes out.
-            if plan.count > 1, plan.last?.ident == airport.ident { plan.removeLast() }
             start = plan.count
         }
         plan.insert(contentsOf: legs, at: start)

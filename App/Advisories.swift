@@ -20,7 +20,22 @@ extension Navigator {
             now.append("Flight Stream: \(latest.name) imported — preview in Flight Plan or Catalog.")
         }
         if tempCompEnabled, let t = destTempC {
-            now.append(String(format: "Cold Temp Comp active (%.0f°C)", t))
+            now.append(String(format: "Cold Temp Comp active (%.0f°C · Elev %.0f ft)", t, destinationElevationFt))
+        }
+        let sg = SmartGlide.shared
+        if sg.isActive {
+            if let sel = sg.activeAirport {
+                now.append("Smart Glide Active → \(sel.airport.ident) (Est. \(Int(sel.marginFt)) ft AGL · Vg \(sg.vgKtInt) kt)")
+                if sel.distanceNM <= 2.0 {
+                    now.append("Smart Glide: Approaching Airport \(sel.airport.ident)")
+                }
+                if sel.marginFt < 500 {
+                    now.append("Smart Glide: \(sel.airport.ident) below 500 ft minimum arrival AGL")
+                }
+            } else {
+                now.append("Smart Glide Active — No reachable airport within glide range")
+            }
+            now.append("Smart Glide: Check fuel selector / switch fuel tanks & emergency checklist")
         }
         if let guidance {
             if let message { now.append(message) }

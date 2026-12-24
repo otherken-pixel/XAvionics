@@ -1,59 +1,225 @@
 import SwiftUI
 
-/// The Default Nav, map, VNAV, utilities, checklists, user waypoint creator, and system pages.
+/// The Default Nav, map, Smart Glide Emergency, VNAV, utilities, checklists, user waypoint creator, and system pages.
 extension GTNView {
     var mapPage: some View {
         MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive,
-               data: map, traffic: traffic) {
+               data: map, traffic: traffic, book: book, set: set,
+               externalMenuOpen: $mapMenuOpen, isGTN: true,
+               onDirectTo: { openDirectTo($0) }) {
             show(.info($0))
         }
     }
 
+    /// Authentic GTN 650Xi Default NAV page (Pilot's Guide §3 p. 3-122–3-123):
+    /// GPS Nav Status Bar (tappable to FPL) + Onscreen CDI + 4 customizable User Data Fields.
     var defaultNavPage: some View {
-        let g = navigator.guidance
-        let speed = values[.groundSpeed] ?? 0
-        let ete = g.flatMap { g -> String? in
-            speed > 30 ? clock(g.distance / speed * 3600) : nil
-        }
-        let track: String? = speed > 5 ? values[.groundTrack].map { degrees($0) } : nil
-        return HStack(spacing: 2) {
-            mapPage
-            VStack(spacing: 2) {
-                datum("WPT", g?.to.ident)
-                datum("DTK", g.map { degrees($0.course) })
-                datum("TRK", track)
-                datum("DIS", g.map { String(format: "%.1f nm", $0.distance) })
-                datum("ETE", ete)
-                if let vertical = navigator.vertical {
-                    if let off = vertical.deviation {
-                        datum("VDEV", String(format: "%+.0f ft", off))
+        DefaultNav650View(
+            navigator: navigator,
+            values: values,
+            unit: unit,
+            openFPL: { show(.flightPlan) },
+            openVNAV: { show(.vnav) },
+            openEmergency: { show(.emergency) },
+            clock: clock,
+            degrees: degrees
+        )
+    }
+
+    // MARK: - Emergency · Smart Glide (Pilot's Guide §6 p. 6-10–6-19)
+
+    var emergencyPage: some View {
+        VStack(spacing: 8) {
+            if !glide.isActive {
+                VStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(.yellow)
+                        Text("Garmin Smart Glide").font(.title2.bold())
+                    }
+                    Text("Best Glide: \(glide.vgKtInt) kt  ·  Ratio \(String(format: "%.1f", glide.glideRatio)):1  (\(AircraftProfile.current.name))")
+                        .font(.subheadline).foregroundStyle(.cyan)
+                    Text("Activates Direct-To the optimal reachable airport, computes a wind-compensated glide range ring, and auto-tunes CTAF/Tower to COM Standby.")
+                        .font(.caption).foregroundStyle(.gray).multilineTextAlignment(.center)
+                    Button {
+                        glide.activate(navigator: navigator, book: book, runways: runways, values: values, set: set)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "airplane.departure").font(.title3.bold())
+                            Text("Activate Smart Glide").font(.title3.bold())
+                        }
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .background(Color.yellow, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(navigator.position == nil)
+                    .opacity(navigator.position == nil ? 0.4 : 1)
+                    Text("Tip: Hold the physical D→ bezel key for 2 seconds from any page to activate.")
+                        .font(.caption2).foregroundStyle(.gray)
+                }
+                .padding(8)
+            } else {
+                // Active Smart Glide Status Banner
+                HStack(spacing: 8) {
+                    Text("SMART GLIDE · ACTIVE")
+                        .font(.system(size: 14, weight: .heavy)).foregroundStyle(.black)
+                    Spacer()
+                    if let banner = glide.alertBanner {
+                        Text(banner)
+                            .font(.system(size: 12, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.red, in: RoundedRectangle(cornerRadius: 4))
                     } else {
-                        datum("TOD", vertical.toTop.map { clock($0) })
+                        Text("Vg \(glide.vgKtInt) KT")
+                            .font(.system(size: 13, weight: .heavy).monospacedDigit())
+                            .foregroundStyle(.black)
                     }
                 }
-                HStack(spacing: 2) {
-                    key("CDI " + (Int(values[.source] ?? 2) == 2 ? "GPS" : "VLOC")) {
-                        navigator.toggleCDI(unit: unit)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+
+                if let target = glide.activeAirport {
+                    let aglColor: Color = target.meetsMinAGL ? .cyan : target.isReachable ? .yellow : .red
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Glide → \(target.airport.ident)")
+                                    .font(.system(size: 22, weight: .heavy)).foregroundStyle(magenta)
+                                if target.isTowered {
+                                    Text("TWR").font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(Color.cyan.opacity(0.25), in: RoundedRectangle(cornerRadius: 3))
+                                        .foregroundStyle(.cyan)
+                                }
+                            }
+                            Text(target.airportName).font(.system(size: 13)).foregroundStyle(.white).lineLimit(1)
+                            HStack(spacing: 10) {
+                                Text(String(format: "DIS %.1f nm", target.distanceNM))
+                                Text(String(format: "BRG %03.0f°", target.bearingMag))
+                                if let radio = target.radio {
+                                    Text("\(radio.code) \(String(format: "%.3f", Double(radio.khz) / 1000))")
+                                        .foregroundStyle(.cyan)
+                                }
+                            }
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundStyle(.gray)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("ARRIVAL AGL").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray)
+                            Text(String(format: "%+.0f FT", target.marginFt))
+                                .font(.system(size: 22, weight: .heavy).monospacedDigit())
+                                .foregroundStyle(aglColor)
+                            Text("Glide IAS \(glide.vgKtInt) KT")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
                     }
-                    key(navigator.suspended ? "UNSUSP" : "OBS", lit: navigator.obsCourse != nil) {
-                        if navigator.suspended { navigator.unsuspend() } else { navigator.toggleOBS() }
+                    .padding(8)
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(magenta.opacity(0.7), lineWidth: 1))
+
+                    // Longest Runway + Wind Components card (Pilot's Guide p. 6-11)
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            let rwyTitle = target.wind.map { "RWY \($0.favoredEnd)" }
+                                ?? (target.runwayEnds.isEmpty ? "LONGEST RWY" : "RWY \(target.runwayEnds)")
+                            Text(rwyTitle).font(.system(size: 14, weight: .bold)).foregroundStyle(.cyan)
+                            Text("\(target.runwayFt) × \(target.runwayWidthFt) ft · \(target.surface)")
+                                .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white)
+                        }
+                        Spacer()
+                        if let w = target.wind {
+                            let hwColor: Color = w.headwindKt >= 0 ? .green : .yellow
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("\(w.headwindKt >= 0 ? "HW" : "TW") \(abs(w.headwindKt)) kt")
+                                    .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(hwColor)
+                                Text("XW \(w.crosswindKt) kt \(w.crosswindFromRight ? "←" : "→")")
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(.white)
+                            }
+                        }
                     }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
+                } else {
+                    Text("No reachable airport within glide range. Establish best glide (\(glide.vgKtInt) kt) and select a landing area.")
+                        .font(.subheadline).foregroundStyle(.yellow).multilineTextAlignment(.center)
+                        .padding(8)
+                        .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                // Action Row: Alternate Airport, Squawk 7700, Map, Cancel Glide
+                HStack(spacing: 6) {
+                    key("Alternate Apt", enabled: glide.candidates.count > 1) {
+                        show(.smartGlideAlternates)
+                    }
+                    key(glide.squawked7700 ? "7700 SET" : "Squawk 7700", lit: glide.squawked7700) {
+                        confirmSquawk7700 = true
+                    }
+                    key("Map") { show(.map) }
+                    key("Cancel Glide") { confirmCancelGlide = true }
                 }
             }
-            .frame(width: 150)
         }
     }
 
-    private func datum(_ name: String, _ value: String?) -> some View {
-        HStack {
-            Text(name).font(.system(size: 13)).foregroundStyle(.gray)
-            Spacer()
-            Text(value ?? "___").font(.system(size: 19, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Color(red: 1, green: 0.2, blue: 1))
+    var smartGlideAlternatesPage: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 5) {
+                    if glide.candidates.isEmpty {
+                        Text("No candidate airports within 50 NM").foregroundStyle(.gray).padding()
+                    }
+                    ForEach(Array(glide.candidates.enumerated()), id: \.offset) { idx, c in
+                        let selected = glide.activeAirport?.id == c.id
+                        let aglColor: Color = c.meetsMinAGL ? .cyan : c.isReachable ? .yellow : .red
+                        Button {
+                            glide.selectAlternate(c, navigator: navigator, set: set)
+                            back()
+                        } label: {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 5) {
+                                        Text(c.airport.ident)
+                                            .font(.system(size: 20, weight: .bold))
+                                            .foregroundStyle(selected ? magenta : .cyan)
+                                        if selected {
+                                            Text("ACTIVE").font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.black).padding(.horizontal, 4).padding(.vertical, 1)
+                                                .background(magenta, in: RoundedRectangle(cornerRadius: 3))
+                                        }
+                                        if c.isTowered {
+                                            Text("TWR").font(.system(size: 10, weight: .bold)).foregroundStyle(.cyan)
+                                        }
+                                    }
+                                    Text("\(c.airportName) · \(c.runwayFt) ft \(c.surface)")
+                                        .font(.system(size: 12)).foregroundStyle(.gray).lineLimit(1)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(String(format: "%+.0f ft AGL", c.marginFt))
+                                        .font(.system(size: 15, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(aglColor)
+                                    Text(String(format: "%03.0f° · %.1f nm", c.bearingMag, c.distanceNM))
+                                        .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white)
+                                }
+                            }
+                            .padding(.horizontal, 10).frame(height: 54)
+                            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(selected ? magenta : Color(white: 0.38), lineWidth: 1))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(idx)
+                    }
+                }
+                .padding(4)
+            }
+            .onChange(of: scrollTop) { _, top in withAnimation { proxy.scrollTo(top, anchor: .top) } }
         }
-        .padding(.horizontal, 6)
-        .frame(maxHeight: .infinity)
-        .background(Color.black)
     }
 
     func clock(_ seconds: Double) -> String {
@@ -644,9 +810,12 @@ struct WindsPage: View {
         let airspeed = indicated ?? (values[.airspeed] ?? 0).rounded()
         let nose = heading ?? (values[.heading] ?? 0).rounded()
         let altitude = values[.altitude] ?? 0
-        let temperature = (values[.airTemp] ?? 15) + 273.15
+        let oatC = values[.airTemp] ?? 15
+        let temperature = oatC + 273.15
         let pressure = pow(1 - 6.8756e-6 * altitude, 5.2559)
         let density = pressure / (temperature / 288.15)
+        let isaC = 15.0 - 0.00198 * altitude
+        let densityAlt = altitude + 120.0 * (oatC - isaC)
         let trueSpeed = airspeed / max(density, 0.3).squareRoot()
         let ground = values[.groundSpeed] ?? 0
         let track = values[.groundTrack] ?? nose
@@ -658,7 +827,8 @@ struct WindsPage: View {
         return VStack(spacing: 8) {
             stepper("Indicated airspeed", String(format: "%.0f kt", airspeed)) { indicated = max(airspeed + Double($0), 0) }
             stepper("Heading", String(format: "%03.0f°", nose)) { heading = normalized(nose + Double($0)) }
-            Text(String(format: "Altitude %.0f ft · TAS %.0f kt · GS %.0f kt", altitude, trueSpeed, ground))
+            Text(String(format: "ALT %.0f ft · DALT %.0f ft · TAS %.0f kt · GS %.0f kt", altitude, densityAlt, trueSpeed, ground))
+                .font(.system(size: 15).monospacedDigit())
                 .foregroundStyle(.gray)
             Text(ground > 30 ? String(format: "Wind %03.0f° at %.0f kt", from, speed) : "Wind ___")
                 .font(.system(size: 26))
@@ -841,5 +1011,328 @@ struct ParallelPage: View {
                 }
             }
         }
+    }
+}
+
+/// Authentic Garmin GTN Xi altitude constraint cell with overbar/underbar notation,
+/// optional snowflake (Cold Temp Comp) and pencil (pilot-modified) indicators.
+struct ConstraintAltitudeBadge: View {
+    let constraint: Constraint
+    let color: Color
+    var tempComp: Bool = false
+    var pilotEdited: Bool = false
+
+    private func bar(_ shown: Bool) -> some View {
+        Rectangle()
+            .fill(shown ? color : Color.clear)
+            .frame(height: 1.5)
+            .padding(.horizontal, 8)
+    }
+
+    private func altText(_ ft: Double) -> String {
+        if ft >= 18000 { return String(format: "FL%03.0f", ft / 100) }
+        return "\(Int(ft.rounded()))"
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if tempComp {
+                Text("❄").font(.system(size: 11)).foregroundStyle(.cyan)
+            }
+            VStack(spacing: 1) {
+                switch constraint.kind {
+                case .at:
+                    bar(true)
+                    Text(altText(constraint.altitude) + "ft")
+                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                    bar(true)
+                case .above:
+                    bar(false)
+                    Text(altText(constraint.altitude) + "ft")
+                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                    bar(true)
+                case .below:
+                    bar(true)
+                    Text(altText(constraint.altitude) + "ft")
+                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                    bar(false)
+                case .between:
+                    bar(true)
+                    Text(altText(constraint.altitude))
+                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    Text(altText(constraint.floor ?? constraint.altitude))
+                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    bar(true)
+                }
+            }
+            .foregroundStyle(color)
+            .lineLimit(1).minimumScaleFactor(0.65)
+            if pilotEdited {
+                Image(systemName: "pencil").font(.system(size: 9, weight: .bold)).foregroundStyle(color)
+            }
+        }
+    }
+}
+
+/// Authentic GTN 650Xi Default NAV Page (Pilot's Guide §3 p. 3-122–3-123):
+/// - Top GPS Nav Status Bar (`FROM -> TO -> NEXT` or `D-> IDENT`, tap to open FPL)
+/// - Center Onscreen CDI (horizontal deviation scale, sliding magenta needle, TO/FROM, scale, GP/VNAV)
+/// - 4 customizable User Data Fields (tap any tile to cycle)
+struct DefaultNav650View: View {
+    @ObservedObject var navigator: Navigator
+    @ObservedObject private var glide = SmartGlide.shared
+    let values: [DataRef: Double]
+    let unit: Int
+    let openFPL: () -> Void
+    let openVNAV: () -> Void
+    let openEmergency: () -> Void
+    let clock: (Double) -> String
+    let degrees: (Double) -> String
+
+    enum UserField: String, CaseIterable {
+        case dtk = "DTK"
+        case dis = "DIS"
+        case trk = "TRK"
+        case gs  = "GS"
+        case ete = "ETE"
+        case eta = "ETA"
+        case brg = "BRG"
+        case xtk = "XTK"
+        case vsr = "VSR"
+        case tod = "TOD"
+    }
+
+    @AppStorage("gtn650NavField0") private var f0 = UserField.dtk
+    @AppStorage("gtn650NavField1") private var f1 = UserField.dis
+    @AppStorage("gtn650NavField2") private var f2 = UserField.trk
+    @AppStorage("gtn650NavField3") private var f3 = UserField.ete
+
+    private let magenta = Color(red: 1, green: 0.2, blue: 1)
+
+    private func valueFor(_ field: UserField) -> String {
+        let g = navigator.guidance
+        let speed = values[.groundSpeed] ?? 0
+        switch field {
+        case .dtk: return g.map { degrees($0.course) } ?? "___°"
+        case .dis: return g.map { String(format: "%.1f nm", $0.distance) } ?? "___ nm"
+        case .trk: return speed > 5 ? (values[.groundTrack].map(degrees) ?? "___°") : "___°"
+        case .gs:  return String(format: "%.0f kt", speed)
+        case .ete:
+            guard let g, speed > 30 else { return "__:__" }
+            return clock(g.distance / speed * 3600)
+        case .eta:
+            guard let g, speed > 30 else { return "__:__" }
+            return Date().addingTimeInterval(g.distance / speed * 3600)
+                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        case .brg: return g.map { degrees($0.bearing) } ?? "___°"
+        case .xtk:
+            guard let g else { return "___ nm" }
+            let side = g.cross >= 0 ? "R" : "L"
+            return String(format: "%@ %.2f nm", side, abs(g.cross))
+        case .vsr:
+            guard let v = navigator.vertical else { return "___ fpm" }
+            return String(format: "%.0f fpm", v.required)
+        case .tod:
+            guard let v = navigator.vertical else { return "__:__" }
+            if let dev = v.deviation { return String(format: "%+.0f ft", dev) }
+            return v.toTop.map(clock) ?? "__:__"
+        }
+    }
+
+    private func cycle(_ binding: Binding<UserField>) {
+        let all = UserField.allCases
+        let idx = all.firstIndex(of: binding.wrappedValue) ?? 0
+        binding.wrappedValue = all[(idx + 1) % all.count]
+    }
+
+    var body: some View {
+        let g = navigator.guidance
+        let isGPS = Int(values[.source] ?? 2) == 2
+        let fromIdent: String? = {
+            guard navigator.offPlan == nil, let idx = navigator.active, idx > 0, navigator.plan.indices.contains(idx - 1)
+            else { return nil }
+            return navigator.plan[idx - 1].ident
+        }()
+        let nextIdent: String? = {
+            guard navigator.offPlan == nil, let idx = navigator.active, navigator.plan.indices.contains(idx + 1)
+            else { return nil }
+            return navigator.plan[idx + 1].ident
+        }()
+
+        VStack(spacing: 4) {
+            // 1. GPS Nav Status Bar (tap to open Active Flight Plan or Smart Glide)
+            Button {
+                if glide.isActive { openEmergency() } else { openFPL() }
+            } label: {
+                HStack(spacing: 8) {
+                    if glide.isActive, let target = glide.activeAirport {
+                        Text("GLIDE").font(.system(size: 13, weight: .heavy)).foregroundStyle(.black)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.yellow, in: RoundedRectangle(cornerRadius: 4))
+                        Text("→ \(target.airport.ident)").font(.system(size: 20, weight: .heavy)).foregroundStyle(magenta)
+                        Spacer()
+                        Text(String(format: "ARR %+.0f FT AGL", target.marginFt))
+                            .font(.system(size: 14, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                    } else if let g {
+                        if let fromIdent {
+                            Text(fromIdent).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                            Image(systemName: "arrow.right").font(.system(size: 13, weight: .bold)).foregroundStyle(magenta)
+                        } else {
+                            Text("D→").font(.system(size: 17, weight: .heavy)).foregroundStyle(magenta)
+                        }
+                        Text(g.to.ident).font(.system(size: 21, weight: .heavy)).foregroundStyle(magenta)
+                        if let nextIdent {
+                            Image(systemName: "arrow.right").font(.system(size: 12)).foregroundStyle(.gray)
+                            Text(nextIdent).font(.system(size: 15)).foregroundStyle(.gray)
+                        }
+                        Spacer()
+                        Text(g.phase).font(.system(size: 13, weight: .bold)).foregroundStyle(.green)
+                    } else {
+                        Text("NO ACTIVE WAYPOINT").font(.system(size: 16, weight: .semibold)).foregroundStyle(.gray)
+                        Spacer()
+                        Text("Tap for FPL").font(.system(size: 12)).foregroundStyle(.cyan)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+                .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(glide.isActive ? Color.yellow : Color(white: 0.38), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            // 2. Authentic Onscreen CDI Bar (horizontal deviation scale + sliding needle + TO/FROM)
+            VStack(spacing: 4) {
+                HStack {
+                    Text(isGPS ? "GPS" : (unit == 2 ? "VLOC2" : "VLOC"))
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(isGPS ? magenta : .green)
+                    Spacer()
+                    if let g {
+                        let scaleText = String(format: "%.2f NM", g.fullScale)
+                        Text("\(g.phase)  ·  \(scaleText)")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                    Spacer()
+                    if let g {
+                        HStack(spacing: 3) {
+                            Image(systemName: g.isFrom ? "arrowtriangle.down.fill" : "arrowtriangle.up.fill")
+                                .font(.system(size: 11))
+                            Text(g.isFrom ? "FROM" : "TO").font(.system(size: 12, weight: .bold))
+                        }
+                        .foregroundStyle(isGPS ? magenta : .green)
+                    }
+                }
+                .padding(.horizontal, 10)
+
+                GeometryReader { geo in
+                    let w = geo.size.width - 28
+                    let midX = geo.size.width / 2
+                    let midY = geo.size.height / 2
+                    let perDot = (g?.fullScale ?? 2.0) / 2.5
+                    let dots = g.map { min(max(-$0.cross / perDot, -2.5), 2.5) } ?? 0
+                    let needleX = midX + CGFloat(dots / 2.5) * (w / 2)
+                    let cdiColor: Color = isGPS ? magenta : .green
+
+                    ZStack {
+                        // Scale track
+                        Rectangle().fill(Color(white: 0.25)).frame(width: w, height: 2)
+                        // Center aircraft chevron + 4 scale dots (-2, -1, +1, +2)
+                        ForEach([-2, -1, 1, 2], id: \.self) { step in
+                            Circle().stroke(Color.white.opacity(0.8), lineWidth: 1.5)
+                                .frame(width: 9, height: 9)
+                                .position(x: midX + CGFloat(step) * (w / 5), y: midY)
+                        }
+                        // Center lubber triangle
+                        Image(systemName: "triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(.white)
+                            .position(x: midX, y: midY + 13)
+                        // Sliding CDI needle
+                        if g != nil {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(cdiColor)
+                                .frame(width: 6, height: 28)
+                                .position(x: needleX, y: midY)
+                        }
+                    }
+                }
+                .frame(height: 40)
+
+                // Optional vertical guidance strip (GP or VNAV)
+                if let gp = g?.glide {
+                    HStack(spacing: 6) {
+                        Text("GP").font(.system(size: 11, weight: .heavy)).foregroundStyle(magenta)
+                        Text(String(format: "%+.1f dots", gp)).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white)
+                        Spacer()
+                        Text(gp > 0.2 ? "FLY DOWN" : gp < -0.2 ? "FLY UP" : "ON PATH")
+                            .font(.system(size: 11, weight: .bold)).foregroundStyle(magenta)
+                    }
+                    .padding(.horizontal, 10)
+                } else if let v = navigator.vertical {
+                    HStack(spacing: 6) {
+                        Text("VNAV → \(v.ident)").font(.system(size: 11, weight: .bold)).foregroundStyle(.cyan)
+                        Text("\(Int(v.altitude)) ft").font(.system(size: 11).monospacedDigit()).foregroundStyle(.white)
+                        Spacer()
+                        if let dev = v.deviation {
+                            Text(String(format: "VDEV %+.0f ft", dev)).font(.system(size: 11, weight: .bold).monospacedDigit()).foregroundStyle(magenta)
+                        } else if let tod = v.toTop {
+                            Text("TOD \(clock(tod))").font(.system(size: 11, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+            }
+            .padding(.vertical, 6)
+            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.38), lineWidth: 1))
+
+            // 3. 4 Customizable GTN 650Xi Data Fields (2x2)
+            VStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    fieldTile($f0)
+                    fieldTile($f1)
+                }
+                HStack(spacing: 4) {
+                    fieldTile($f2)
+                    fieldTile($f3)
+                }
+            }
+            .frame(maxHeight: .infinity)
+
+            // 4. Quick softkeys
+            HStack(spacing: 6) {
+                PageKey(title: "CDI: \(isGPS ? "GPS" : "VLOC")") {
+                    navigator.toggleCDI(unit: unit)
+                }
+                PageKey(title: navigator.suspended ? "UNSUSP" : "OBS", lit: navigator.obsCourse != nil) {
+                    if navigator.suspended { navigator.unsuspend() } else { navigator.toggleOBS() }
+                }
+                PageKey(title: "VNAV", lit: navigator.vnavOn && navigator.vertical != nil) {
+                    openVNAV()
+                }
+            }
+        }
+        .padding(4)
+    }
+
+    private func fieldTile(_ binding: Binding<UserField>) -> some View {
+        Button { cycle(binding) } label: {
+            VStack(spacing: 1) {
+                HStack {
+                    Text(binding.wrappedValue.rawValue)
+                        .font(.system(size: 12, weight: .bold)).foregroundStyle(.gray)
+                    Spacer()
+                }
+                Text(valueFor(binding.wrappedValue))
+                    .font(.system(size: 24, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(magenta)
+                    .lineLimit(1).minimumScaleFactor(0.65)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 }

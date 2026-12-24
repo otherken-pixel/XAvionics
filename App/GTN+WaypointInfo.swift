@@ -32,7 +32,7 @@ extension GTNView {
             ForEach(rows, id: \.self) { row in
                 HStack(spacing: 4) {
                     ForEach(row.map { String($0) }, id: \.self) { letter in
-                        key(letter) { if typed.count < 5 { typed += letter } }
+                        key(letter) { if typed.count < 6 { typed += letter } }
                     }
                 }
             }
@@ -65,9 +65,15 @@ extension GTNView {
                 .foregroundStyle(.gray).lineLimit(1)
             Spacer()
             if let position = navigator.position {
-                Text(degrees(normalized(position.bearing(to: waypoint.point) - navigator.variation)))
+                let brgMag = normalized(position.bearing(to: waypoint.point) - navigator.variation)
+                let hdgMag = values[.heading] ?? values[.magHeading] ?? 0
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.cyan)
+                    .rotationEffect(.degrees(brgMag - hdgMag))
+                Text(degrees(brgMag))
                 Text(String(format: "%.1f nm", position.distance(to: waypoint.point)))
-                    .frame(width: 80, alignment: .trailing)
+                    .frame(width: 74, alignment: .trailing)
             }
         }
         .padding(.horizontal, 10)
@@ -87,7 +93,8 @@ extension GTNView {
             key("Activate Direct-To", enabled: navigator.position != nil) {
                 navigator.directTo(waypoint, course: directCourse)
                 typed = ""
-                stack = [.flightPlan]
+                // Pilot's Guide §3 (p. 3-127): Activating Direct-To automatically opens the Map page.
+                stack = [.map]
             }
             HStack(spacing: 8) {
                 key("Remove", enabled: navigator.offPlan != nil) {
@@ -303,9 +310,19 @@ extension GTNView {
             }
             switch waypoint.type == "A" ? infoTab : .info {
             case .info:
-                Text(String(format: "%.4f, %.4f", waypoint.lat, waypoint.lon)).foregroundStyle(.gray)
-                if waypoint.type == "A", let runway = waypoint.runway {
-                    Text("Longest runway \(runway) ft")
+                Text(Self.formatDegreesMinutes(lat: waypoint.lat, lon: waypoint.lon))
+                    .font(.system(size: 16, design: .monospaced))
+                    .foregroundStyle(.gray)
+                if waypoint.type == "A" {
+                    HStack(spacing: 12) {
+                        if let elev = runways.elevations[waypoint.ident] {
+                            Text("Elev \(Int(elev.rounded())) ft").foregroundStyle(.white)
+                        }
+                        if let runway = waypoint.runway {
+                            Text("Longest RWY \(runway) ft").foregroundStyle(.white)
+                        }
+                    }
+                    .font(.system(size: 15))
                 }
                 HStack(spacing: 8) {
                     key("Direct-To") { openDirectTo(waypoint) }
@@ -314,6 +331,14 @@ extension GTNView {
                         stack = [.flightPlan]
                     }
                     if waypoint.type == "A" {
+                        key("PROC") {
+                            procIdent = waypoint.ident
+                            procName = nil
+                            procTransition = nil
+                            procRunway = nil
+                            procOpen = nil
+                            show(.procedure(.approach))
+                        }
                         key("Charts") { show(.charts(waypoint.ident)) }
                     }
                 }
@@ -442,6 +467,18 @@ extension GTNView {
         let hw = Int((speed * cos(rel)).rounded())
         let xw = Int(abs(speed * sin(rel)).rounded())
         return "\(hw >= 0 ? "HW" : "TW")\(abs(hw)) XW\(xw)"
+    }
+
+    /// Garmin coordinate format: "N 34°59.27'  W 081°03.43'".
+    static func formatDegreesMinutes(lat: Double, lon: Double) -> String {
+        func part(_ value: Double, pos: String, neg: String, degWidth: Int) -> String {
+            let hemi = value >= 0 ? pos : neg
+            let absVal = abs(value)
+            let deg = Int(absVal)
+            let min = (absVal - Double(deg)) * 60.0
+            return String(format: "%@ %0*d°%05.2f'", hemi, degWidth, deg, min)
+        }
+        return "\(part(lat, pos: "N", neg: "S", degWidth: 2))   \(part(lon, pos: "E", neg: "W", degWidth: 3))"
     }
 
     func fetchMetar(_ ident: String) {

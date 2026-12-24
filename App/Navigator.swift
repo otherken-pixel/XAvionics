@@ -41,7 +41,9 @@ final class Navigator: ObservableObject {
     @Published var obsCourse: Double?  // magnetic; sequencing is suspended
     @Published private(set) var guidance: Guidance?
     @Published private(set) var database = NavDatabase.none
+    @Published private(set) var runwayElevations: [String: Double] = [:]
     @Published private(set) var isLoading = true
+    private var lastDestinationIdent = ""
 
     /// Sequencing is held: at the missed approach point, a hold or vectors.
     @Published var suspended = false
@@ -110,7 +112,10 @@ final class Navigator: ObservableObject {
             plan = saved
         }
         Task {
-            database = await Task.detached { NavDatabase.load() }.value
+            async let dbTask = Task.detached { NavDatabase.load() }.value
+            async let rwyTask = Task.detached { RunwayDatabase.load().elevations }.value
+            database = await dbTask
+            runwayElevations = await rwyTask
             isLoading = false
         }
     }
@@ -730,8 +735,17 @@ final class Navigator: ObservableObject {
         // The final approach: the runway (missed approach point) is next.
         let onFinal = leg?.role == .map && !suspended
         let airports = [plan.first, plan.last, offPlan].compactMap { $0 }.filter { $0.type == "A" }
-        let nearProcedure = leg != nil || airports.contains { position.distance(to: $0.point) < 30 }
-        var fullScale = nearProcedure ? 1.0 : 2.0
+        let minAirportDist = airports.map { position.distance(to: $0.point) }.min() ?? 999
+        let nearProcedure = leg != nil || minAirportDist < 30
+        // Pilot's Guide §3: ENR (2.0 NM) ramps linearly to TERM (1.0 NM) between 31 NM and 30 NM.
+        var fullScale: Double
+        if nearProcedure {
+            fullScale = 1.0
+        } else if minAirportDist < 31 {
+            fullScale = 1.0 + (minAirportDist - 30.0)
+        } else {
+            fullScale = 2.0
+        }
         var phase = nearProcedure ? "TERM" : "ENR"
         if onFinal {
             phase = approachMode(leg)
@@ -744,8 +758,12 @@ final class Navigator: ObservableObject {
             }
         } else if leg?.kind == .departure {
             phase = "DPRT"
+            // Pilot's Guide §3 (p. 3-138): Departure full-scale CDI deflection is 0.30 NM.
+            fullScale = 0.3
         } else if leg?.missed == true {
             phase = "MAPR"
+            // Pilot's Guide §3 (p. 3-139): Missed Approach full-scale CDI deflection is 0.30 NM.
+            fullScale = 0.3
         } else if leg?.kind == .approach && leg?.role == .faf && distance < 2 && track.remaining > 0 {
             // The needle tightens over the last 2 NM to the final approach fix.
             fullScale = 0.3 + 0.7 * distance / 2
@@ -781,6 +799,19 @@ final class Navigator: ObservableObject {
         message = advice(leg, link: link)
         if new.lowAltitude { message = "LOW ALT" }
         updateVNAV()
+        // GTN Xi: "Vertical Track" voice callout at 60 seconds prior to TOD (works even without PFD mounted).
+        if vnavOn, speed > 40, let toTop = vertical?.toTop, toTop <= 60 && toTop > 45 {
+            CockpitAudio.shared.callVerticalTrack()
+        }
+        // Reset Cold Temperature Compensation if the destination airport changed (Pilot's Guide p. 3-94).
+        let currentDest = destinationIdent
+        if !currentDest.isEmpty && !lastDestinationIdent.isEmpty && currentDest != lastDestinationIdent {
+            if tempCompEnabled {
+                tempCompEnabled = false
+                destTempC = nil
+            }
+        }
+        if !currentDest.isEmpty { lastDestinationIdent = currentDest }
         flyVNAV()
         drive(new, speed: speed)
     }
@@ -848,10 +879,10 @@ final class Navigator: ObservableObject {
         drive(new, speed: speed)
     }
 
-    /// GTN pilot guide: auto-switches CDI from GPS to VLOC when:
+    /// GTN pilot guide (p. 3-137): auto-switches CDI from GPS to VLOC when:
     /// - CDI Auto-Switch is enabled
     /// - Active NAV1 is tuned to the localizer AND signal is received
-    /// - Within 1.2 NM of final approach course, 1.5 to 15 NM from FAF
+    /// - Within 1.2 NM of final approach course, 2.0 to 15.0 NM from FAF
     /// - Aircraft heading is within 90° of the final approach course.
     private func switchToLocalizer(_ leg: LegInfo?, course: Double, cross: Double,
                                    distance: Double, link: XPlaneLink) {
@@ -860,7 +891,7 @@ final class Navigator: ObservableObject {
               Int(link.values[.source] ?? -1) == 2,
               link.values[.nav1Active] == Double(frequency),
               (link.values[.nav1Received] ?? 0) >= 1,
-              abs(cross) < 1.2, distance > 1.5, distance < 15 else { return }
+              abs(cross) < 1.2, distance > 2.0, distance < 15 else { return }
         let heading = link.values[.heading] ?? course
         let angleDiff = abs(normalized(heading - course + 180) - 180)
         guard angleDiff < 90 else { return }

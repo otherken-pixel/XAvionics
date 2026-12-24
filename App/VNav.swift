@@ -39,6 +39,30 @@ struct VerticalPath {
 }
 
 extension Navigator {
+    /// Active destination airport identifier (en route destination or loaded approach airport).
+    var destinationIdent: String {
+        let saved = UserDefaults.standard.string(forKey: "destination") ?? ""
+        if hasApproach && !saved.isEmpty { return saved }
+        if let lastApt = plan.last(where: { $0.type == "A" && $0.leg == nil }) { return lastApt.ident }
+        return saved
+    }
+
+    /// Destination airport field elevation in feet MSL (for accurate ICAO Cold Temp Compensation).
+    var destinationElevationFt: Double {
+        let dest = destinationIdent
+        if !dest.isEmpty, let elev = runwayElevations[dest] { return elev }
+        // Fallback: loaded approach runway threshold (TCH - 50 ft)
+        if let mapLeg = plan.first(where: { $0.leg?.role == .map }), let alt = mapLeg.leg?.altitude {
+            return max(0, alt - 50)
+        }
+        // Fallback: DEM terrain elevation at destination airport
+        if let apt = plan.last(where: { $0.type == "A" }),
+           let m = TerrainStore.shared.elevationMeters(lat: apt.lat, lon: apt.lon) {
+            return max(0, Double(m) * 3.28084)
+        }
+        return 0
+    }
+
     /// ICAO cold-temperature altitude correction (feet added above field elevation when OAT < 0°C).
     func compensatedAltitude(_ published: Double, fieldElevation: Double = 0) -> Double {
         guard tempCompEnabled, let tempC = destTempC, tempC < 0 else { return published }
@@ -50,16 +74,17 @@ extension Navigator {
 
     /// The active VNAV constraint at a waypoint: pilot-entered, or published on a STAR or Approach (up to FAF).
     func activeConstraint(_ waypoint: Waypoint) -> Constraint? {
+        let fieldElev = destinationElevationFt
         if let target = waypoint.target {
-            let alt = compensatedAltitude(target)
-            let flr = waypoint.floor.map { compensatedAltitude($0) }
+            let alt = compensatedAltitude(target, fieldElevation: fieldElev)
+            let flr = waypoint.floor.map { compensatedAltitude($0, fieldElevation: fieldElev) }
             return Constraint(kind: waypoint.targetKind ?? .at, altitude: alt, floor: flr)
         }
         guard let leg = waypoint.leg,
               leg.kind == .arrival || (leg.kind == .approach && leg.role != .map && !leg.missed),
               let rawAlt = leg.altitude else { return nil }
-        let alt = compensatedAltitude(rawAlt)
-        let alt2 = leg.altitude2.map { compensatedAltitude($0) }
+        let alt = compensatedAltitude(rawAlt, fieldElevation: fieldElev)
+        let alt2 = leg.altitude2.map { compensatedAltitude($0, fieldElevation: fieldElev) }
         switch leg.altitudeKind {
         case "+", "J", "H", "V": return Constraint(kind: .above, altitude: alt)
         case "-": return Constraint(kind: .below, altitude: alt)
@@ -75,14 +100,15 @@ extension Navigator {
 
     /// The same with its kind, for any waypoint that has an altitude to show.
     func shownConstraint(_ waypoint: Waypoint) -> Constraint? {
+        let fieldElev = destinationElevationFt
         if let target = waypoint.target {
-            let alt = compensatedAltitude(target)
-            let flr = waypoint.floor.map { compensatedAltitude($0) }
+            let alt = compensatedAltitude(target, fieldElevation: fieldElev)
+            let flr = waypoint.floor.map { compensatedAltitude($0, fieldElevation: fieldElev) }
             return Constraint(kind: waypoint.targetKind ?? .at, altitude: alt, floor: flr)
         }
         guard let rawAlt = waypoint.leg?.altitude else { return nil }
-        let alt = compensatedAltitude(rawAlt)
-        let alt2 = waypoint.leg?.altitude2.map { compensatedAltitude($0) }
+        let alt = compensatedAltitude(rawAlt, fieldElevation: fieldElev)
+        let alt2 = waypoint.leg?.altitude2.map { compensatedAltitude($0, fieldElevation: fieldElev) }
         switch waypoint.leg?.altitudeKind {
         case "+", "J", "H", "V": return Constraint(kind: .above, altitude: alt)
         case "-": return Constraint(kind: .below, altitude: alt)

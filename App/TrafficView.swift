@@ -123,7 +123,18 @@ struct TrafficView: View {
         .onChange(of: hasAlert) { _, active in
             if active && Date().timeIntervalSince(lastAlert) > 10 {
                 lastAlert = Date()
-                AudioServicesPlayAlertSound(1005)
+                if let position {
+                    let ownAlt = values[.altitude] ?? 0
+                    let hdg = values[.trueHeading] ?? 0
+                    if let (slot, t) = traffic.first(where: { position.distance(to: $0.value.point) < 1.2 && abs($0.value.elevation * 3.28084 - ownAlt) < 800 }) {
+                        let relBrg = normalized(position.bearing(to: t.point) - hdg)
+                        let clockPos = max(1, min(12, Int(((relBrg + 15).truncatingRemainder(dividingBy: 360)) / 30) == 0 ? 12 : Int(((relBrg + 15).truncatingRemainder(dividingBy: 360)) / 30)))
+                        let relFt = Int(t.elevation * 3.28084 - ownAlt)
+                        CockpitAudio.shared.callTraffic(slot: slot, clock: clockPos, relAltFt: relFt, distanceNM: position.distance(to: t.point))
+                    } else {
+                        AudioServicesPlayAlertSound(1005)
+                    }
+                }
             }
         }
     }

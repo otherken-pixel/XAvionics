@@ -107,6 +107,28 @@ final class CockpitAudio: ObservableObject {
         }
     }
 
+    func callSmartGlideActive(vgKt: Int, hasAirport: Bool) {
+        if ensureRunning() {
+            playChord(frequencies: [659.25, 987.77], duration: 0.28, gain: 0.30)
+        }
+        let phrase = hasAirport
+            ? "Smart Glide active. Pitch for \(vgKt) knots."
+            : "Smart Glide active. Pitch for \(vgKt) knots. No airport within glide range."
+        speak(phrase, key: "sg_active", cooldown: 5)
+    }
+
+    func callSmartGlideApproachingAirport() {
+        speak("Approaching airport", key: "sg_approaching", cooldown: 30)
+    }
+
+    func callSmartGlideBelowMinAGL() {
+        speak("Airport below minimum altitude", key: "sg_min_agl", cooldown: 30)
+    }
+
+    func callSmartGlideDeactivated() {
+        speak("Smart Glide deactivated", key: "sg_off", cooldown: 5)
+    }
+
     private func speak(_ phrase: String, key: String, cooldown: TimeInterval) {
         guard enabled, voiceEnabled else { return }
         let now = Date()

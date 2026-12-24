@@ -7,6 +7,7 @@ struct GTNView: View {
     @ObservedObject var navigator: Navigator
     @ObservedObject var computer: EngineComputer
     @EnvironmentObject var connext: ConnextBridge
+    @ObservedObject var glide = SmartGlide.shared
     var unit: Int = 1
     let traffic: [Int: Target]
     let values: [DataRef: Double]
@@ -38,6 +39,44 @@ struct GTNView: View {
         case charts(String)
         case utilities, timers, winds, userPoints, createUserPoint, checklists, weather, system, selfTest
         case connextSetup, connextPreview(UUID), sendToForeFlight
+        case emergency, smartGlideAlternates
+    }
+
+    enum KnobFocus: Equatable {
+        case pageNav, com, nav
+    }
+
+    /// 9-slot GTN 650Xi Page Locator bar anchored by NAV (slot 0) and NRST (slot 8).
+    enum LocatorSlot: Int, CaseIterable {
+        case nav, map, fpl, vnav, trfc, terr, wx, proc, nrst
+
+        var label: String {
+            switch self {
+            case .nav: return "NAV"
+            case .map: return "MAP"
+            case .fpl: return "FPL"
+            case .vnav: return "VNAV"
+            case .trfc: return "TRFC"
+            case .terr: return "TERR"
+            case .wx: return "WX"
+            case .proc: return "PROC"
+            case .nrst: return "NRST"
+            }
+        }
+
+        var page: Page {
+            switch self {
+            case .nav: return .defaultNav
+            case .map: return .map
+            case .fpl: return .flightPlan
+            case .vnav: return .vnav
+            case .trfc: return .trafficPage
+            case .terr: return .terrainPage
+            case .wx: return .weather
+            case .proc: return .procedures
+            case .nrst: return .nearestList("A")
+            }
+        }
     }
 
     enum HoldTarget: Equatable {
@@ -61,6 +100,8 @@ struct GTNView: View {
     @State private var airwayMenuName: String?
     @State private var collapsedAirways: Set<String> = []
     @State private var confirmDelete = false
+    @State var confirmSquawk7700 = false
+    @State var confirmCancelGlide = false
     @State var typed = ""
     @State var directCourse: Double?
     @State var holdCourse = ""
@@ -74,11 +115,20 @@ struct GTNView: View {
     @State private var findFreqTab = "Nearest"
     @State var loadedFreqKhz: Int?
     @State private var monitorStandby = false
+    @State private var comSquelchOpen = false
+    @State private var navIdentOn = false
+    @State private var radioVolume = 80
+    @State var mapMenuOpen = false
+    @State private var homePane = 0
+    @State private var directHoldCountdown: Int? = nil
+    @State private var directHoldTask: Task<Void, Never>? = nil
     @State var metarText: String = ""
     @State var metarLoading = false
     @AppStorage("autoScroll") private var autoScroll = true
     @AppStorage("destination") var destination = ""
+    @AppStorage("gtnFplLeftField") private var fplLeftField = FplField.dtk
     @AppStorage("gtnFplRightField") private var fplRightField = FplField.dis
+    @AppStorage("mapRange") private var mapRange = 20.0
     @AppStorage("com833") var com833 = false
     @AppStorage("displayBrightness") var brightness = 1.0
 
@@ -89,10 +139,16 @@ struct GTNView: View {
     @State var procRunway: String?
     @State var procOpen: Field?
 
-    /// Which radio the windows and knob work on; push the knob to change.
-    @State var knobOnNav = false
-    @State private var scrollTop = 0
+    /// 3-way GTN 650Xi Dual Concentric Knob focus: Page Nav -> COM STBY -> NAV STBY.
+    @State var knobFocus: KnobFocus = .com
+    @State var showNavRadio = false
+    var knobOnNav: Bool {
+        get { showNavRadio }
+        nonmutating set { showNavRadio = newValue }
+    }
+    @State var scrollTop = 0
     @State var book = AirportBook()
+    @State var runways = RunwayDatabase.empty
     @State var map = MapData()
 
     let magenta = Color(red: 1, green: 0.2, blue: 1)
@@ -108,14 +164,29 @@ struct GTNView: View {
         .foregroundStyle(.white)
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .task {
-            book = await Task.detached { AirportBook.load() }.value
-            map = await Task.detached { MapData.load() }.value
+            async let b = Task.detached { AirportBook.load() }.value
+            async let r = Task.detached { RunwayDatabase.load() }.value
+            async let m = Task.detached { MapData.load() }.value
+            book = await b
+            runways = await r
+            map = await m
+        }
+        .onChange(of: Int((values[.altitude] ?? 0) / 50)) { _, _ in
+            if glide.isActive {
+                glide.update(navigator: navigator, book: book, runways: runways, values: values)
+            }
+        }
+        .onChange(of: Int((values[.latitude] ?? 0) * 500)) { _, _ in
+            if glide.isActive {
+                glide.update(navigator: navigator, book: book, runways: runways, values: values)
+            }
         }
         .onChange(of: page == .selfTest) { _, testing in
             navigator.selfTest = testing
             if !testing { navigator.release() }
         }
         .onDisappear {
+            directHoldTask?.cancel()
             if navigator.selfTest {
                 navigator.selfTest = false
                 navigator.release()
@@ -128,6 +199,20 @@ struct GTNView: View {
                 stack = [.flightPlan]
             }
         }
+        .alert("Set Transponder to Squawk 7700?", isPresented: $confirmSquawk7700) {
+            Button("Cancel", role: .cancel) {}
+            Button("Squawk 7700", role: .destructive) {
+                glide.setEmergencySquawk(set: set)
+            }
+        } message: {
+            Text("Transponder will be tuned to emergency code 7700 in ALT mode.")
+        }
+        .alert("Cancel Smart Glide?", isPresented: $confirmCancelGlide) {
+            Button("Keep Active", role: .cancel) {}
+            Button("Cancel Smart Glide", role: .destructive) {
+                glide.deactivate(navigator: navigator)
+            }
+        }
         .confirmationDialog(header.map { "\($0.rawValue) options" } ?? "",
                             isPresented: Binding(get: { header != nil }, set: { if !$0 { header = nil } }),
                             titleVisibility: .visible) {
@@ -137,6 +222,7 @@ struct GTNView: View {
                     Button("Activate Vectors to Final") { navigator.vectorsToFinal(from: start) }
                     Button("Activate Missed Approach") { navigator.activateMissed() }
                 }
+                Button("View Charts") { show(.charts(airportIdent(kind))) }
                 Button("Select \(kind.rawValue)") { openProcedure(kind) }
                 Button("Remove \(kind.rawValue)", role: .destructive) { navigator.removeProcedure(kind) }
             }
@@ -181,47 +267,95 @@ struct GTNView: View {
         .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    /// Top-left physical VOL / SQ (Push ID / Hold 2s = 121.500) rotary knob on real GTN 650Xi.
+    /// Top-left physical VOL / SQ knob (Pilot's Guide §1 p. 1-5, §2 p. 2-38/2-58):
+    /// Tap toggles COM Open Squelch (SQ) or NAV IDENT (ID); rotate adjusts volume; hold 2s tunes 121.500.
     private var leftBezel: some View {
         VStack(spacing: 6) {
-            Spacer().frame(height: 34)
+            Spacer().frame(height: 30)
             ZStack {
                 Circle().fill(Color(white: 0.22)).frame(width: 44, height: 44)
                     .overlay(Circle().stroke(Color.gray, lineWidth: 2))
                 Text("VOL\nSQ").font(.system(size: 9, weight: .bold)).multilineTextAlignment(.center)
             }
             .onTapGesture {
-                monitorStandby.toggle()
+                toggleVolKnobPush()
             }
             .onLongPressGesture(minimumDuration: 1.5) {
                 set(.com1Active, 121500)
             }
-            Text("Hold\n121.5").font(.system(size: 9)).foregroundStyle(.gray).multilineTextAlignment(.center)
+            HStack(spacing: 2) {
+                Button { radioVolume = max(0, radioVolume - 10) } label: {
+                    Text("−").font(.system(size: 11, weight: .bold)).frame(width: 20, height: 18)
+                        .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 4))
+                }
+                Button { radioVolume = min(100, radioVolume + 10) } label: {
+                    Text("+").font(.system(size: 11, weight: .bold)).frame(width: 20, height: 18)
+                        .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer().frame(height: 18)
+            // Authentic GTN 650Xi left-bezel SD card slot cover
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Color(white: 0.08))
+                .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color(white: 0.26), lineWidth: 1))
+                .frame(width: 10, height: 120)
             Spacer()
         }
         .frame(width: 48, height: 403)
     }
 
+    private func toggleVolKnobPush() {
+        if showNavRadio {
+            navIdentOn.toggle()
+        } else {
+            comSquelchOpen.toggle()
+        }
+    }
+
     private var screen: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                AnyView(leftColumn).frame(width: 81)
-                VStack(spacing: 2) {
-                    if let title {
-                        Text(title).font(.system(size: 20, weight: .medium)).frame(height: 28)
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    AnyView(leftColumn).frame(width: 81)
+                    VStack(spacing: 2) {
+                        if let title {
+                            HStack(spacing: 6) {
+                                if page == .home {
+                                    Image(systemName: "house.fill").font(.system(size: 15)).foregroundStyle(.cyan)
+                                } else if page == .emergency {
+                                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 15)).foregroundStyle(.yellow)
+                                }
+                                Text(title).font(.system(size: 20, weight: .medium))
+                                if page == .home {
+                                    Text("\(homePane + 1)/2").font(.system(size: 12)).foregroundStyle(.gray)
+                                }
+                            }
+                            .frame(height: 28)
+                        }
+                        if scrollsItself {
+                            content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        } else {
+                            ScrollView { content.padding(4) }
+                        }
                     }
-                    if scrollsItself {
-                        content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    } else {
-                        ScrollView { content.padding(4) }
-                    }
+                    .frame(width: 499)
+                    .background(Color(white: 0.09))
+                    AnyView(rightColumn).frame(width: 143)
                 }
-                .frame(width: 499)
-                .background(Color(white: 0.09))
-                AnyView(rightColumn).frame(width: 143)
+                .frame(height: 297)
+                AnyView(annunciators)
             }
-            .frame(height: 297)
-            AnyView(annunciators)
+            if let seconds = directHoldCountdown {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.black)
+                    Text("Hold D→ for Smart Glide Activation in \(seconds)…")
+                        .font(.system(size: 15, weight: .heavy)).foregroundStyle(.black)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+                .padding(.top, 6)
+            }
         }
         .frame(width: 723, height: 321)
         .background(Color(red: 0.13, green: 0.13, blue: 0.18))
@@ -231,14 +365,21 @@ struct GTNView: View {
     private var scrollsItself: Bool {
         switch page {
         case .flightPlan, .nearestList, .catalog, .directFPL, .directNearest, .directRecent, .airwayExit,
-             .defaultNav, .map, .trafficPage, .findFreq, .checklists: return true
+             .defaultNav, .map, .trafficPage, .terrainPage, .findFreq, .checklists, .smartGlideAlternates: return true
         default: return false
         }
     }
 
     private var bezel: some View {
         VStack(spacing: 14) {
-            Spacer().frame(height: 62)
+            HStack {
+                Spacer()
+                // Photocell sensor (top-right bezel)
+                Circle().fill(Color(white: 0.06)).frame(width: 8, height: 8)
+                    .overlay(Circle().stroke(Color(white: 0.3), lineWidth: 1))
+                    .padding(.trailing, 8).padding(.top, 14)
+            }
+            Spacer().frame(height: 26)
             // Held, HOME goes to the Default Nav page (exact GTN Xi muscle memory!).
             Text("HOME").font(.system(size: 15, weight: .bold)).frame(width: 60, height: 40)
                 .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 8))
@@ -247,25 +388,66 @@ struct GTNView: View {
                     home()
                     show(.defaultNav)
                 }
-            Button {
-                // Real GTN Xi: D→ pre-populates with selected waypoint options, or active target!
-                if case .waypointOptions(let index) = page, navigator.plan.indices.contains(index) {
-                    openDirectTo(navigator.plan[index])
-                } else if let target = navigator.target {
-                    openDirectTo(target)
-                } else {
-                    show(.entry(.directTo))
+            // Tap D→ for Direct-To; Hold 2s for Smart Glide (Pilot's Guide §1 p. 1-6, §6 p. 6-8)!
+            Text("D→").font(.system(size: 22, weight: .bold)).frame(width: 60, height: 40)
+                .background(directHoldCountdown != nil ? Color.yellow : Color(white: 0.24),
+                            in: RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(directHoldCountdown != nil ? .black : .white)
+                .onTapGesture {
+                    triggerDirectToKey()
                 }
-            } label: {
-                Text("D→").font(.system(size: 22, weight: .bold)).frame(width: 60, height: 40)
-                    .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
+                .onLongPressGesture(minimumDuration: 2.0, pressing: { isPressing in
+                    if isPressing {
+                        startDirectHoldCountdown()
+                    } else {
+                        cancelDirectHoldCountdown()
+                    }
+                }, perform: {
+                    cancelDirectHoldCountdown()
+                    activateSmartGlideAndShow()
+                })
             Spacer()
             knob
         }
         .frame(width: 84, height: 403)
         .padding(.bottom, 0)
+    }
+
+    private func triggerDirectToKey() {
+        if case .waypointOptions(let index) = page, navigator.plan.indices.contains(index) {
+            openDirectTo(navigator.plan[index])
+        } else if let target = navigator.target {
+            openDirectTo(target)
+        } else {
+            show(.entry(.directTo))
+        }
+    }
+
+    private func startDirectHoldCountdown() {
+        directHoldTask?.cancel()
+        directHoldTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            directHoldCountdown = 2
+            try? await Task.sleep(for: .milliseconds(850))
+            guard !Task.isCancelled else { return }
+            directHoldCountdown = 1
+        }
+    }
+
+    private func cancelDirectHoldCountdown() {
+        directHoldTask?.cancel()
+        directHoldTask = nil
+        directHoldCountdown = nil
+    }
+
+    func activateSmartGlideAndShow() {
+        if !glide.isActive {
+            glide.activate(navigator: navigator, book: book, runways: runways, values: values, set: set)
+        }
+        if page != .emergency {
+            show(.emergency)
+        }
     }
 
     func openDirectTo(_ waypoint: Waypoint) {
@@ -286,15 +468,19 @@ struct GTNView: View {
 
     // MARK: - Knob
 
-    /// The lower right dual-concentric FMS knob: outer for MHz/coarse, inner for kHz/scroll, push for COM/NAV.
+    /// Lower-right dual-concentric FMS knob (Pilot's Guide §1 p. 1-16):
+    /// 3-way push cycle: Page Nav -> COM STBY -> NAV STBY -> Page Nav.
     private var knob: some View {
-        VStack(spacing: 4) {
-            knobPair("MHz") { turn(outer: $0) }
-            knobPair("kHz") { turn(inner: $0) }
-            Button { knobOnNav.toggle() } label: {
+        let outerLabel = knobFocus == .pageNav ? "PAGE" : "MHz"
+        let innerLabel = knobFocus == .pageNav ? (page == .map ? "RNG" : "SCRL") : "kHz"
+        let focusLabel = knobFocus == .pageNav ? "PAGE" : knobFocus == .com ? "COM" : "NAV"
+        return VStack(spacing: 4) {
+            knobPair(outerLabel) { turn(outer: $0) }
+            knobPair(innerLabel) { turn(inner: $0) }
+            Button { cycleKnobFocus() } label: {
                 VStack(spacing: 1) {
                     Text("PUSH").font(.system(size: 10, weight: .bold))
-                    Text(knobOnNav ? "NAV" : "COM").font(.system(size: 12, weight: .heavy)).foregroundStyle(.cyan)
+                    Text(focusLabel).font(.system(size: 12, weight: .heavy)).foregroundStyle(.cyan)
                 }
                 .frame(width: 56, height: 56)
                 .background(Color(white: 0.24), in: Circle())
@@ -303,6 +489,19 @@ struct GTNView: View {
             .buttonStyle(.plain)
         }
         .padding(.bottom, 8)
+    }
+
+    private func cycleKnobFocus() {
+        switch knobFocus {
+        case .pageNav:
+            knobFocus = .com
+            showNavRadio = false
+        case .com:
+            knobFocus = .nav
+            showNavRadio = true
+        case .nav:
+            knobFocus = .pageNav
+        }
     }
 
     private func knobPair(_ name: String, turn: @escaping (Int) -> Void) -> some View {
@@ -316,11 +515,42 @@ struct GTNView: View {
     }
 
     private func turn(outer: Int = 0, inner: Int = 0) {
-        let ref: DataRef = knobOnNav ? .nav1Standby : .com1Standby
+        if knobFocus == .pageNav {
+            if outer != 0 {
+                let all = LocatorSlot.allCases
+                let cur = currentLocatorSlot?.rawValue ?? 0
+                let next = (cur + outer + all.count) % all.count
+                jumpToLocator(all[next])
+                return
+            }
+            if inner != 0 {
+                switch page {
+                case .map:
+                    let ranges: [Double] = [1, 2, 5, 10, 20, 40, 80, 160, 320]
+                    let idx = ranges.firstIndex(of: mapRange) ?? 4
+                    mapRange = ranges[min(max(idx + inner, 0), ranges.count - 1)]
+                case .home:
+                    homePane = min(max(homePane + inner, 0), 1)
+                default:
+                    if let count = scrollCount {
+                        let maxTop = max(0, count - 2)
+                        scrollTop = min(max(scrollTop + inner, 0), maxTop)
+                    } else {
+                        let all = LocatorSlot.allCases
+                        let cur = currentLocatorSlot?.rawValue ?? 0
+                        let next = (cur + inner + all.count) % all.count
+                        jumpToLocator(all[next])
+                    }
+                }
+            }
+            return
+        }
+        let onNav = knobFocus == .nav
+        let ref: DataRef = onNav ? .nav1Standby : .com1Standby
         guard let now = values[ref].map({ Int($0.rounded()) }) else { return }
-        let step = knobOnNav ? 5 : (com833 ? 5 : 25)
-        let unitDiv = knobOnNav ? 100 : 1000
-        let low = knobOnNav ? 108 : 118, high = knobOnNav ? 117 : 136
+        let step = onNav ? 5 : (com833 ? 5 : 25)
+        let unitDiv = onNav ? 100 : 1000
+        let low = onNav ? 108 : 118, high = onNav ? 117 : 136
         var whole = now / unitDiv + outer
         whole = whole > high ? low : whole < low ? high : whole
         let part = ((now % unitDiv) / step * step + inner * step + unitDiv) % unitDiv
@@ -330,21 +560,46 @@ struct GTNView: View {
     // MARK: - Left column
 
     private var leftColumn: some View {
-        VStack(spacing: 6) {
-            Text(monitorStandby ? "Com Vol\nMON ON" : "Com Vol\nPsh Sq")
-                .font(.system(size: 12)).foregroundStyle(monitorStandby ? .green : .white)
+        let volText: String = showNavRadio
+            ? (navIdentOn ? "Nav Vol\nID ON" : "Nav Vol\nPsh ID")
+            : (comSquelchOpen ? "Com Vol\nSQ ON" : "Com Vol\nPsh Sq")
+        let volLit = showNavRadio ? navIdentOn : comSquelchOpen
+        return VStack(spacing: 6) {
+            Text(volText)
+                .font(.system(size: 12)).foregroundStyle(volLit ? .green : .white)
                 .multilineTextAlignment(.center)
                 .frame(height: 36)
-                .onTapGesture { monitorStandby.toggle() }
+                .onTapGesture { toggleVolKnobPush() }
                 .onLongPressGesture(minimumDuration: 1.5) { set(.com1Active, 121500) }
             if page == .flightPlan {
                 side("Menu", "list.bullet.rectangle") { show(.flightPlanMenu) }
-            } else if page == .defaultNav || page == .map {
+            } else if page == .map {
+                side("Menu", "list.bullet.rectangle", lit: mapMenuOpen) { mapMenuOpen.toggle() }
+            } else if page == .defaultNav {
                 side("Menu", "list.bullet.rectangle") { show(.vnav) }
+            } else if page == .emergency && glide.isActive {
+                side("Alt Apt", "airplane.arrival") { show(.smartGlideAlternates) }
             } else {
                 Color.clear.frame(height: 79)
             }
-            side("MSG", "m.square.fill", lit: navigator.unread) { if page != .messages { show(.messages) } }
+            if glide.isActive {
+                // Pilot's Guide §6 p. 6-10: Yellow "Glide" key replaces MSG while Smart Glide is active.
+                Button {
+                    if page != .emergency { show(.emergency) }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "airplane.departure").font(.system(size: 26, weight: .bold))
+                            .foregroundStyle(.black)
+                        Text("Glide").font(.system(size: 17, weight: .heavy)).foregroundStyle(.black)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 79)
+                    .background(Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white, lineWidth: 1.5))
+                }
+                .buttonStyle(.plain)
+            } else {
+                side("MSG", "m.square.fill", lit: navigator.unread) { if page != .messages { show(.messages) } }
+            }
             side("Back", "arrow.uturn.backward", enabled: stack.count > 1 || page != .home) { back() }
         }
         .padding(.horizontal, 2)
@@ -379,35 +634,100 @@ struct GTNView: View {
 
     private var rightColumn: some View {
         let airports = nearbyAirports
-        let name = knobOnNav ? "VLOC\(unit)" : "COM\(unit)"
-        let active: DataRef = knobOnNav ? .nav1Active : .com1Active
-        let standby: DataRef = knobOnNav ? .nav1Standby : .com1Standby
-        let radioFailed = knobOnNav
+        let onNav = showNavRadio
+        let name = onNav ? "VLOC\(unit)" : "COM\(unit)"
+        let active: DataRef = onNav ? .nav1Active : .com1Active
+        let standby: DataRef = onNav ? .nav1Standby : .com1Standby
+        let radioFailed = onNav
             ? ((values[unit == 2 ? .failNav2 : .failNav1] ?? 0) >= 6)
             : ((values[unit == 2 ? .failCom2 : .failCom1] ?? 0) >= 6)
+        let stbyFocused = (onNav && knobFocus == .nav) || (!onNav && knobFocus == .com)
         func shown(_ ref: DataRef) -> String {
             if radioFailed { return "FAIL" }
-            // FIX: Real GTN 650Xi shows 3 decimals for COM (e.g. 123.025) and 2 for VLOC (110.90).
-            return values[ref].map { String(format: knobOnNav ? "%.2f" : "%.3f", $0 / (knobOnNav ? 100 : 1000)) } ?? "---"
+            return values[ref].map { String(format: onNav ? "%.2f" : "%.3f", $0 / (onNav ? 100 : 1000)) } ?? "---"
         }
         func station(_ ref: DataRef) -> String {
-            guard !knobOnNav, let khz = values[ref] else { return "" }
-            return book.station(Int(khz.rounded()), at: airports)
+            guard let raw = values[ref] else { return "" }
+            if onNav {
+                let freqInt = Int(raw.rounded())
+                if let loc = navigator.loadedLocalizer, loc.frequency == freqInt, let id = loc.ident {
+                    return "\(id) LOC"
+                }
+                return navigator.database.navaidIdent(frequency: freqInt, near: navigator.position) ?? ""
+            }
+            return book.station(Int(raw.rounded()), at: airports)
         }
+        let activeBadge: String? = onNav ? (navIdentOn ? "ID" : nil) : (comSquelchOpen ? "SQ" : nil)
+        let stbyLabel = (!onNav && monitorStandby) ? "STBY MON" : "STBY"
+
         return VStack(spacing: 3) {
-            frequency(name, shown(active), station(active), radioFailed ? .red : .green) {
-                press(knobOnNav ? .swapNav1 : .swapCom1)
+            // Unified GTN 650Xi Active/STBY radio box with cyan STBY digits and cyan knob-focus border.
+            VStack(spacing: 0) {
+                Button { press(onNav ? .swapNav1 : .swapCom1) } label: {
+                    VStack(spacing: -2) {
+                        HStack(spacing: 4) {
+                            Text(name).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                            if let activeBadge {
+                                Text(activeBadge).font(.system(size: 10, weight: .heavy)).foregroundStyle(.green)
+                                    .padding(.horizontal, 3).background(Color.green.opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
+                            }
+                            Spacer(minLength: 2)
+                            Text("\(radioVolume)%").font(.system(size: 10).monospacedDigit()).foregroundStyle(.gray)
+                        }
+                        Text(shown(active)).font(.system(size: 27, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(radioFailed ? .red : .green)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                        Text(station(active)).font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .background(Color.black)
+                }
+                .buttonStyle(.plain)
+
+                ZStack {
+                    Rectangle().fill(Color(white: 0.25)).frame(height: 1)
+                    Image(systemName: "arrow.up.arrow.down").font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 6).background(Color.black)
+                }
+                .frame(height: 10)
+
+                Button { show(onNav ? .nav : .com) } label: {
+                    VStack(spacing: -2) {
+                        HStack {
+                            Text(stbyLabel).font(.system(size: 11)).foregroundStyle(monitorStandby && !onNav ? .green : .white)
+                            Spacer()
+                        }
+                        // Pilot's Guide Color Conventions (p. 1-19 & p. 1-3): Standby frequency is CYAN!
+                        Text(shown(standby)).font(.system(size: 26, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(radioFailed ? .red : .cyan)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                        Text(station(standby)).font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle(.cyan.opacity(0.85)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .background(Color.black)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(stbyFocused ? Color.cyan : Color.clear, lineWidth: 2))
+                }
+                .buttonStyle(.plain)
             }
-            frequency(monitorStandby && !knobOnNav ? "STBY MON" : "STBY  ⇅", shown(standby), station(standby),
-                      radioFailed ? .red : .white) {
-                show(knobOnNav ? .nav : .com)
-            }
+            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+
             transponder
             if let course = navigator.obsCourse {
                 VStack(spacing: 2) {
                     Text("OBS " + degrees(course)).font(.system(size: 13, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
                     HStack(spacing: 2) { compactKey("−10") { navigator.turnOBS(-10) }; compactKey("+10") { navigator.turnOBS(10) } }
                     HStack(spacing: 2) { compactKey("−1") { navigator.turnOBS(-1) }; compactKey("+1") { navigator.turnOBS(1) } }
+                }
+            } else if page == .home {
+                HStack(spacing: 1) {
+                    scrollKey("Up", "arrowtriangle.up.fill", enabled: homePane > 0) { homePane = 0 }
+                    scrollKey("Down", "arrowtriangle.down.fill", enabled: homePane < 1) { homePane = 1 }
                 }
             } else if let count = scrollCount {
                 let maxTop = max(0, count - 2)
@@ -425,6 +745,7 @@ struct GTNView: View {
         switch page {
         case .flightPlan: return navigator.plan.count + 1
         case .nearestList(let type): return type == "S" ? nearAirspaces.count : nearList(type).count
+        case .smartGlideAlternates: return glide.candidates.count
         default: return nil
         }
     }
@@ -560,50 +881,105 @@ struct GTNView: View {
 
     // MARK: - Annunciator bar
 
+    private var currentLocatorSlot: LocatorSlot? {
+        switch page {
+        case .defaultNav: return .nav
+        case .map: return .map
+        case .flightPlan: return .fpl
+        case .vnav: return .vnav
+        case .trafficPage: return .trfc
+        case .terrainPage: return .terr
+        case .weather: return .wx
+        case .procedures: return .proc
+        case .nearest, .nearestList: return .nrst
+        default: return nil
+        }
+    }
+
+    private func jumpToLocator(_ slot: LocatorSlot) {
+        if page != slot.page {
+            stack = [slot.page]
+        }
+    }
+
+    /// 3-slot sliding window across the 9-slot GTN 650Xi Page Locator bar (NAV .. NRST).
+    private var visibleLocatorSlots: [LocatorSlot] {
+        let all = LocatorSlot.allCases
+        let activeIdx = currentLocatorSlot?.rawValue ?? 1
+        let start = min(max(activeIdx - 1, 0), all.count - 3)
+        return Array(all[start..<(start + 3)])
+    }
+
+    private var knobIndicatorText: String {
+        switch knobFocus {
+        case .pageNav: return "PshCom"
+        case .com: return "Com/PshNav"
+        case .nav: return "Nav/PshPg"
+        }
+    }
+
     private var annunciators: some View {
         let isGPS = Int(values[.source] ?? 2) == 2
         let vlocLabel = unit == 2 ? "VLOC2" : "VLOC"
+        let procBadge: (String, Color) = {
+            if navigator.suspended { return ("SUSP", .yellow) }
+            if navigator.isVectored { return ("vtf", magenta) }
+            if navigator.guidance?.glide != nil { return ("GP", magenta) }
+            return ("", magenta)
+        }()
         return HStack(spacing: 1) {
             if !isLive {
-                field("NO DATA", 115, .red)
+                field("NO DATA", 104, .red)
             } else if navigator.isLoading {
-                field("Loading", 115, .gray)
+                field("Loading", 104, .gray)
             } else if navigator.database.isEmpty {
-                field("NO NAV DATA", 115, .red)
+                field("NO NAV DATA", 104, .red)
             } else if (values[.gpsFailure] ?? 0) >= 6 {
-                field("LOI", 115, .yellow)
+                field("LOI", 104, .yellow)
+            } else if glide.isActive {
+                field("GLIDE", 104, .yellow)
             } else {
                 if let turn = navigator.guidance?.turn {
-                    field(turn, 115, .white)
+                    field(turn, 104, .white)
                 } else if let top = navigator.vertical?.toTop, top < 60 {
-                    field(String(format: "TOD %.0fs", top), 115, .white)
+                    field(String(format: "TOD %.0fs", top), 104, .white)
                 } else {
-                    field(navigator.unread ? "MSG" : "", 115, .yellow)
+                    field(navigator.unread ? "MSG" : "", 104, .yellow)
                 }
             }
             if navigator.guidance?.lowAltitude == true {
-                field("LOW ALT", 107, .yellow)
+                field("LOW ALT", 92, .yellow)
             } else {
-                field(navigator.guidance?.phase ?? "", 107, .green)
+                field(navigator.guidance?.phase ?? "", 92, .green)
             }
-            field(navigator.isVectored ? "vtf" : navigator.guidance?.glide != nil ? "GP" : "", 58, magenta)
+            field(procBadge.0, 56, procBadge.1)
             Button { navigator.toggleCDI(unit: unit) } label: {
-                field(isGPS ? "GPS" : vlocLabel, 94, isGPS ? magenta : .green)
+                field(isGPS ? "GPS" : vlocLabel, 82, isGPS ? magenta : .green)
             }
             Button {
                 if navigator.suspended { navigator.unsuspend() } else { navigator.toggleOBS() }
             } label: {
-                field(navigator.suspended ? "UNSUSP" : "OBS", 87,
+                field(navigator.suspended ? "UNSUSP" : "OBS", 82,
                       navigator.suspended ? .white : navigator.obsCourse != nil ? .green : .gray)
             }
             HStack(spacing: 1) {
-                locater("MAP", selected: page == .map) { if page != .map { show(.map) } }
-                locater("FPL", selected: page == .flightPlan) { if page != .flightPlan { show(.flightPlan) } }
-                locater("TRFC", selected: page == .trafficPage) { if page != .trafficPage { show(.trafficPage) } }
+                ForEach(visibleLocatorSlots, id: \.self) { slot in
+                    locater(slot.label, selected: currentLocatorSlot == slot) {
+                        jumpToLocator(slot)
+                    }
+                }
             }
-            .frame(width: 146)
-            .overlay(Rectangle().stroke(.cyan, lineWidth: 1.5))
-            field(knobOnNav ? "PshCom" : "PshNav", 108, .gray)
+            .frame(width: 158)
+            .overlay(Rectangle().stroke(knobFocus == .pageNav ? Color.cyan : Color(white: 0.35),
+                                        lineWidth: knobFocus == .pageNav ? 1.8 : 1))
+            HStack(spacing: 3) {
+                Image(systemName: knobFocus == .pageNav ? (page == .map ? "plus.magnifyingglass" : "arrow.up.arrow.down") : "dial.medium")
+                    .font(.system(size: 11)).foregroundStyle(.cyan)
+                Text(knobIndicatorText).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.65)
+            }
+            .frame(width: 142, height: 24)
+            .background(Color(white: 0.14))
         }
         .buttonStyle(.plain)
         .frame(height: 24)
@@ -680,6 +1056,8 @@ struct GTNView: View {
         case .connextSetup: return "Connext · Flight Stream 510"
         case .connextPreview: return "Imported Flight Plan Preview"
         case .sendToForeFlight: return "Send to ForeFlight"
+        case .emergency: return "Emergency · Smart Glide"
+        case .smartGlideAlternates: return "Smart Glide · Alternate Airport"
         case .catalog: return "Flight Plan Catalog"
         case .nearest: return "Nearest"
         case .nearestList(let type): return "Nearest \(Self.categories.first { $0.code == type }?.name ?? "")"
@@ -762,6 +1140,8 @@ struct GTNView: View {
         case .connextSetup: return AnyView(connextSetupPage)
         case .connextPreview(let id): return AnyView(connextPreviewPage(id: id))
         case .sendToForeFlight: return AnyView(sendToForeFlightPage)
+        case .emergency: return AnyView(emergencyPage)
+        case .smartGlideAlternates: return AnyView(smartGlideAlternatesPage)
         }
     }
 
@@ -929,29 +1309,40 @@ struct GTNView: View {
         }
     }
 
-    // MARK: - Home
+    // MARK: - Home (Authentic GTN 650Xi 4x2 Paginated Grid)
 
     private var homePage: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
-            icon("Map", "globe.americas.fill") { show(.map) }
-            icon("Traffic", "airplane.circle") { show(.trafficPage) }
-            icon("Terrain", "mountain.2.fill") { show(.terrainPage) }
-            icon("Weather", "cloud.bolt.rain.fill") { show(.weather) }
-            icon("Flight Plan", "point.topleft.down.to.point.bottomright.curvepath") { show(.flightPlan) }
-            icon("PROC", "airplane.arrival") { show(.procedures) }
-            icon("Nearest", "location.circle") { show(.nearest) }
-            icon("Waypoint Info", "info.circle") { show(.entry(.info)) }
-            icon("Charts", "doc.text") { show(.charts("")) }
-            icon("Checklists", "checklist") { show(.checklists) }
-            icon("Utilities", "briefcase.fill") { show(.utilities) }
-            icon("System", "gearshape.2.fill") { show(.system) }
+        VStack(spacing: 6) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                if homePane == 0 {
+                    icon("Map", "globe.americas.fill") { show(.map) }
+                    icon("Traffic", "airplane.circle") { show(.trafficPage) }
+                    icon("Terrain", "mountain.2.fill") { show(.terrainPage) }
+                    icon("Weather", "cloud.bolt.rain.fill") { show(.weather) }
+                    icon("Default NAV", "location.north.line.fill") { show(.defaultNav) }
+                    icon("Flight Plan", "point.topleft.down.to.point.bottomright.curvepath") { show(.flightPlan) }
+                    icon("PROC", "airplane.arrival") { show(.procedures) }
+                    icon("Nearest", "location.circle") { show(.nearest) }
+                } else {
+                    icon("Emergency", "exclamationmark.triangle.fill", tint: glide.isActive ? .yellow : .red) {
+                        show(.emergency)
+                    }
+                    icon("Waypoint Info", "info.circle") { show(.entry(.info)) }
+                    icon("Charts", "doc.text") { show(.charts("")) }
+                    icon("Checklists", "checklist") { show(.checklists) }
+                    icon("Utilities", "briefcase.fill") { show(.utilities) }
+                    icon("System", "gearshape.2.fill") { show(.system) }
+                    icon("VNAV", "arrow.down.right.circle.fill") { show(.vnav) }
+                    icon("Connext", "antenna.radiowaves.left.and.right") { show(.connextSetup) }
+                }
+            }
         }
     }
 
-    private func icon(_ name: String, _ symbol: String, _ action: (() -> Void)?) -> some View {
+    private func icon(_ name: String, _ symbol: String, tint: Color = .cyan, _ action: (() -> Void)?) -> some View {
         Button { action?() } label: {
-            tile(name) { Image(systemName: symbol).font(.system(size: 30)).foregroundStyle(.cyan) }
-                .frame(height: 80)
+            tile(name) { Image(systemName: symbol).font(.system(size: 36)).foregroundStyle(tint) }
+                .frame(height: 118)
         }
         .buttonStyle(.plain)
         .disabled(action == nil)
@@ -1158,20 +1549,64 @@ struct GTNView: View {
         return navigator.plan.indices.contains(index + 1) && navigator.plan[index + 1].airway == name
     }
 
+    @ViewBuilder
     private var flightPlan: some View {
-        let totals = cumulative
-        return VStack(spacing: 2) {
-            HStack(spacing: 0) {
-                let from = airports.first?.ident ?? "______"
-                let to = navigator.hasApproach ? destination : (airports.count > 1 ? airports.last!.ident : "______")
-                Text("\(from) / \(to)").font(.system(size: 21, weight: .medium))
-                    .frame(width: 240, alignment: .leading)
-                Text("ALT").frame(width: 112)
-                Text("DTK / \(fplRightField.rawValue)").frame(maxWidth: .infinity)
+        // Pilot's Guide §6 (p. 6-12): Active Flight Plan is locked while Smart Glide is active.
+        if glide.isActive {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.black)
+                    Text("SMART GLIDE ACTIVE").font(.system(size: 16, weight: .heavy)).foregroundStyle(.black)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+                if let target = glide.activeAirport {
+                    Text("Glide → \(target.airport.ident)  ·  \(target.airportName)")
+                        .font(.system(size: 20, weight: .bold)).foregroundStyle(magenta)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                    Text(String(format: "%.1f nm · %03.0f° · Est. %+.0f ft AGL",
+                                target.distanceNM, target.bearingMag, target.marginFt))
+                        .font(.system(size: 16).monospacedDigit()).foregroundStyle(.cyan)
+                }
+                Text("Flight Plan Unavailable while Smart Glide is active.")
+                    .font(.system(size: 15)).foregroundStyle(.gray)
+                HStack(spacing: 8) {
+                    key("Smart Glide Status", lit: true) { show(.emergency) }
+                    key("Cancel Smart Glide") { confirmCancelGlide = true }
+                }
             }
-            .font(.system(size: 16))
+            .padding(12)
+        } else {
+        let totals = cumulative
+        VStack(spacing: 2) {
+            HStack(spacing: 0) {
+                if let off = navigator.offPlan {
+                    Text("D→ \(off.ident)").font(.system(size: 21, weight: .bold)).foregroundStyle(magenta)
+                        .frame(width: 224, alignment: .leading)
+                } else {
+                    let from = airports.first?.ident ?? "______"
+                    let to = navigator.hasApproach ? destination : (airports.count > 1 ? airports.last!.ident : "______")
+                    Text("\(from) / \(to)").font(.system(size: 20, weight: .medium))
+                        .frame(width: 224, alignment: .leading)
+                }
+                Text("ALT").frame(width: 102)
+                Button {
+                    let all = FplField.allCases
+                    fplLeftField = all[(all.firstIndex(of: fplLeftField)! + 1) % all.count]
+                } label: {
+                    Text(fplLeftField.rawValue).foregroundStyle(.cyan).frame(width: 78)
+                }.buttonStyle(.plain)
+                Button {
+                    let all = FplField.allCases
+                    fplRightField = all[(all.firstIndex(of: fplRightField)! + 1) % all.count]
+                } label: {
+                    Text(fplRightField.rawValue).foregroundStyle(.cyan).frame(maxWidth: .infinity)
+                }.buttonStyle(.plain)
+            }
+            .font(.system(size: 15, weight: .semibold))
             .padding(.horizontal, 10)
-            .frame(height: 32)
+            .frame(height: 30)
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1216,11 +1651,8 @@ struct GTNView: View {
                                 }
                             }
                             if !airwayHidden(index) {
-                                Button { show(.waypointOptions(index)) } label: {
-                                    row(waypoint, index: index, total: totals[index])
-                                }
-                                .buttonStyle(.plain)
-                                .id(index)
+                                row(waypoint, index: index, total: totals[index])
+                                    .id(index)
                             }
                         }
                         Button { show(.entry(.insert(navigator.plan.count))) } label: {
@@ -1240,6 +1672,7 @@ struct GTNView: View {
                 }
                 .onChange(of: scrollTop) { _, top in withAnimation { proxy.scrollTo(top, anchor: .top) } }
             }
+        }
         }
     }
 
@@ -1265,7 +1698,49 @@ struct GTNView: View {
         }
     }
 
-    /// One waypoint. `index` is nil for a Direct-To that is not in the plan.
+    private func formatFplField(_ field: FplField, legDtk: Double?, distance: Double?, total: Double?, speed: Double) -> String {
+        switch field {
+        case .dtk: return legDtk.map(degrees) ?? ""
+        case .dis: return distance.map { String(format: "%.1f", $0) } ?? ""
+        case .cum: return total.map { String(format: "%.1f", $0) } ?? ""
+        case .ete:
+            guard let d = distance, speed > 30 else { return "" }
+            return clock(d / speed * 3600)
+        case .eta:
+            guard let t = total, speed > 30 else { return "" }
+            return Date().addingTimeInterval(t / speed * 3600)
+                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        }
+    }
+
+    @ViewBuilder
+    private func rowWaypointIcon(_ waypoint: Waypoint, isDestination: Bool) -> some View {
+        if waypoint.type == "A" {
+            airportSymbol.scaleEffect(0.75).overlay(alignment: .topTrailing) {
+                if isDestination {
+                    Image(systemName: "flag.fill").font(.system(size: 13)).foregroundStyle(.cyan)
+                        .offset(x: 4, y: -5)
+                }
+            }
+        } else if waypoint.ident.hasPrefix("RW") {
+            Image(systemName: "diamond.fill").font(.system(size: 14)).foregroundStyle(.cyan)
+        } else if waypoint.type == "V" {
+            ZStack {
+                Image(systemName: "hexagon").font(.system(size: 16, weight: .bold))
+                Circle().frame(width: 3, height: 3)
+            }.foregroundStyle(.cyan)
+        } else if waypoint.type == "N" {
+            Image(systemName: "circle.dotted.circle").font(.system(size: 16)).foregroundStyle(magenta)
+        } else if waypoint.type == "U" {
+            Rectangle().fill(.orange).frame(width: 12, height: 12)
+        } else {
+            Image(systemName: "triangle.fill").font(.system(size: 13)).foregroundStyle(.cyan)
+        }
+    }
+
+    /// One waypoint row (Pilot's Guide §3 p. 3-78):
+    /// Active leg DTK/DIS in magenta, direct-tap ALT cell with Garmin overbar/underbar notation,
+    /// waypoint type icons, inline lowercase role tag (iaf/faf/map/mahp), and parallel track -p tag.
     func row(_ waypoint: Waypoint, index: Int?, total: Double?) -> some View {
         let current = navigator.offPlan == nil ? index != nil && navigator.active == index : index == nil
         let isFromRow = navigator.offPlan == nil && index != nil && navigator.active == (index! + 1)
@@ -1275,71 +1750,103 @@ struct GTNView: View {
         let legDtk: Double? = current ? navigator.guidance?.course
             : previous.map { normalized($0.bearing(to: waypoint.point) - navigator.variation) }
         let speed = values[.groundSpeed] ?? 0
-        let rightValue: String = {
-            switch fplRightField {
-            case .dtk: return legDtk.map(degrees) ?? ""
-            case .dis: return distance.map { String(format: "%.1f nm", $0) } ?? ""
-            case .cum: return total.map { String(format: "%.1f nm", $0) } ?? ""
-            case .ete:
-                guard let d = distance, speed > 30 else { return "" }
-                return clock(d / speed * 3600)
-            case .eta:
-                guard let t = total, speed > 30 else { return "" }
-                return Date().addingTimeInterval(t / speed * 3600)
-                    .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-            }
-        }()
+        let leftValue = formatFplField(fplLeftField, legDtk: legDtk, distance: distance, total: total, speed: speed)
+        let rightValue = formatFplField(fplRightField, legDtk: legDtk, distance: distance, total: total, speed: speed)
         let destinationRow = index == navigator.plan.count - 1 && waypoint.type == "A"
         var name = book.entries[waypoint.ident]?.name ?? waypoint.kind
         if waypoint.type != "A" { name = waypoint.kind }
-        if let role = waypoint.leg?.role { name = "\(role.rawValue)".uppercased() }
         if navigator.hold(for: waypoint) != nil { name += " · hold" }
+        let roleTag: String? = {
+            if let role = waypoint.leg?.role { return role.rawValue }
+            if waypoint.leg?.missed == true && navigator.hold(for: waypoint) != nil { return "mahp" }
+            return nil
+        }()
+        let isParallel = navigator.offsetMiles != 0 && index != nil && waypoint.leg?.kind != .approach && navigator.offPlan == nil
+        let shownC = navigator.shownConstraint(waypoint)
+        let activeC = navigator.activeConstraint(waypoint)
+        let isVnavTarget = index != nil && navigator.vertical?.waypointIndex == index
+        let altColor: Color = {
+            if isVnavTarget { return magenta }
+            if activeC != nil { return .cyan }
+            return .white
+        }()
+        let isTempComped = navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0 && shownC != nil
+        let isPilotEdited = waypoint.target != nil
 
         return HStack(spacing: 0) {
-            HStack(spacing: 4) {
-                // Authentic Garmin magenta active-leg bracket connecting FROM -> TO
-                if current {
-                    Text("↳").font(.system(size: 24, weight: .bold)).foregroundStyle(magenta)
-                } else if isFromRow {
-                    Rectangle().fill(magenta).frame(width: 4, height: 36).offset(y: 18)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(waypoint.ident).font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(current ? magenta : .cyan)
-                    Text(name).font(.system(size: 16)).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                if waypoint.type == "A" {
-                    airportSymbol.overlay(alignment: .topTrailing) {
-                        if destinationRow {
-                            Image(systemName: "flag.fill").font(.system(size: 18)).foregroundStyle(.cyan)
-                                .offset(x: 6, y: -8)
+            Button {
+                if let index { show(.waypointOptions(index)) }
+                else { openDirectTo(waypoint) }
+            } label: {
+                HStack(spacing: 4) {
+                    if current {
+                        Text(index == nil ? "D→" : "↳")
+                            .font(.system(size: index == nil ? 17 : 23, weight: .bold))
+                            .foregroundStyle(magenta)
+                    } else if isFromRow {
+                        Rectangle().fill(magenta).frame(width: 4, height: 34).offset(y: 17)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text(waypoint.ident + (isParallel ? "-p" : ""))
+                                .font(.system(size: 23, weight: .bold))
+                                .foregroundStyle(current ? magenta : .cyan)
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                            if let roleTag {
+                                Text(roleTag).font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(current ? magenta : .white.opacity(0.85))
+                            }
                         }
+                        Text(name).font(.system(size: 13)).foregroundStyle(.gray).lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                    rowWaypointIcon(waypoint, isDestination: destinationRow)
+                }
+                .padding(.horizontal, 8)
+                .frame(width: 224, height: 70)
+                .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(current ? magenta.opacity(0.85) : Color(white: 0.4), lineWidth: 1))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Direct-tap ALT cell with authentic Garmin overbar/underbar notation (Pilot's Guide §3 p. 3-78).
+            Button {
+                if let index { show(.constraint(index)) }
+            } label: {
+                VStack(spacing: 1) {
+                    if let c = shownC {
+                        ConstraintAltitudeBadge(constraint: c, color: altColor,
+                                                tempComp: isTempComped, pilotEdited: isPilotEdited)
+                    } else {
+                        Text("_____").font(.system(size: 14)).foregroundStyle(.gray.opacity(0.45))
+                    }
+                    if let limit = waypoint.speed {
+                        Text("\(limit)kt").font(.system(size: 12)).foregroundStyle(.cyan)
                     }
                 }
+                .frame(width: 102, height: 70)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .frame(width: 240, height: 74)
-            .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(current ? magenta.opacity(0.8) : Color(white: 0.4), lineWidth: 1))
-            VStack(spacing: 2) {
-                Text(navigator.shownConstraint(waypoint)?.label ?? "")
-                if let limit = waypoint.speed { Text("\(limit) kt").font(.system(size: 15)) }
-            }
-            .lineLimit(1).minimumScaleFactor(0.6)
-            .foregroundStyle(navigator.tempCompEnabled ? .yellow : .cyan).frame(width: 112)
-            Rectangle().fill(Color(white: 0.35)).frame(width: 1, height: 70)
-            VStack(spacing: 2) {
-                Text(legDtk.map(degrees) ?? "").foregroundStyle(.gray).font(.system(size: 16))
-                Text(rightValue)
-            }
-            .frame(maxWidth: .infinity)
+            .buttonStyle(.plain)
+            .disabled(index == nil)
+
+            Rectangle().fill(Color(white: 0.3)).frame(width: 1, height: 64)
+            Text(leftValue)
+                .font(.system(size: 18, weight: current ? .bold : .regular).monospacedDigit())
+                .foregroundStyle(current ? magenta : .white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .frame(width: 78)
+            Rectangle().fill(Color(white: 0.3)).frame(width: 1, height: 64)
+            Text(rightValue)
+                .font(.system(size: 18, weight: current ? .bold : .regular).monospacedDigit())
+                .foregroundStyle(current ? magenta : .white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity)
         }
-        .font(.system(size: 19).monospacedDigit())
-        .frame(height: 74)
+        .frame(height: 70)
         .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
-        .contentShape(Rectangle())
     }
 
     // MARK: - Menus

@@ -144,6 +144,60 @@ final class XAvionicsTests: XCTestCase {
         }
     }
 
+    // MARK: - Smart Glide & GTN 650Xi Parity
+
+    func testSmartGlideDistanceMath() {
+        // 6,076.12 ft AGL at 10:1 glide ratio in zero wind = 10.0 NM
+        let stillAir = SmartGlide.glideDistanceNM(aglFt: 6076.12, glideRatio: 10.0, vgKt: 100.0,
+                                                  courseTrue: 360.0, windFromTrue: 360.0, windKt: 0.0)
+        XCTAssertEqual(stillAir, 10.0, accuracy: 0.05)
+
+        // 20 kt direct headwind reduces groundspeed to 80 kt -> 8.0 NM
+        let headwind = SmartGlide.glideDistanceNM(aglFt: 6076.12, glideRatio: 10.0, vgKt: 100.0,
+                                                  courseTrue: 360.0, windFromTrue: 360.0, windKt: 20.0)
+        XCTAssertEqual(headwind, 8.0, accuracy: 0.05)
+
+        // 20 kt direct tailwind increases groundspeed to 120 kt -> 12.0 NM
+        let tailwind = SmartGlide.glideDistanceNM(aglFt: 6076.12, glideRatio: 10.0, vgKt: 100.0,
+                                                  courseTrue: 360.0, windFromTrue: 180.0, windKt: 20.0)
+        XCTAssertEqual(tailwind, 12.0, accuracy: 0.05)
+    }
+
+    func testSmartGlideBestRunwayWindFavorsHeadwindEnd() throws {
+        // Wind 210° at 15 kt on Runway 02/20 should pick RWY 20 with strong headwind & small right crosswind
+        let wind = try XCTUnwrap(SmartGlide.bestRunwayWind(ends: "02/20", windFromMag: 210, windKt: 15))
+        XCTAssertEqual(wind.favoredEnd, "20")
+        XCTAssertGreaterThan(wind.headwindKt, 13)
+        XCTAssertEqual(wind.crosswindKt, 3)
+        XCTAssertTrue(wind.crosswindFromRight)
+    }
+
+    func testGTNDegreesMinutesCoordinateFormat() {
+        let formatted = GTNView.formatDegreesMinutes(lat: 34.9878, lon: -81.0572)
+        XCTAssertTrue(formatted.contains("N 34°59.27'"))
+        XCTAssertTrue(formatted.contains("W 081°03.43'"))
+    }
+
+    @MainActor
+    func testApproachLoadPreservesDestinationAirportUntilActivated() {
+        let nav = Navigator()
+        let dep = Waypoint(ident: "KCLT", type: "A", lat: 35.214, lon: -80.943, region: "K7")
+        let dest = Waypoint(ident: "KUZA", type: "A", lat: 34.988, lon: -81.057, region: "K7")
+        nav.plan = [dep, dest]
+
+        var iafLeg = LegInfo(kind: .approach, name: "RNAV 02")
+        iafLeg.role = .iaf
+        let iaf = Waypoint(ident: "ZORRO", type: "F", lat: 34.85, lon: -81.10, region: "K7", leg: iafLeg)
+        var mapLeg = LegInfo(kind: .approach, name: "RNAV 02")
+        mapLeg.role = .map
+        let rwy = Waypoint(ident: "RW02", type: "F", lat: 34.98, lon: -81.06, region: "K7", leg: mapLeg)
+
+        nav.load([iaf, rwy], kind: .approach, airport: dest)
+        // Pilot's Guide p. 3-144: Loading without activating must NOT remove destination airport KUZA!
+        XCTAssertTrue(nav.plan.contains(where: { $0.ident == "KUZA" && $0.leg == nil }))
+        XCTAssertEqual(nav.plan.count, 4)
+    }
+
     // MARK: - Menu Shortcut Uniqueness (prevents macOS UIMenuBuilder launch crash)
 
     @MainActor

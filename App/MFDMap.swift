@@ -113,6 +113,9 @@ struct MFDMap: View {
     var traffic: [Int: Target] = [:]
     var book: AirportBook = AirportBook()
     var set: ((DataRef, Double) -> Void)? = nil
+    var externalMenuOpen: Binding<Bool>? = nil
+    var isGTN: Bool = false
+    var onDirectTo: ((Waypoint) -> Void)? = nil
     let openInfo: (Waypoint) -> Void
 
     @AppStorage("mapRange") private var range = 20.0
@@ -123,6 +126,7 @@ struct MFDMap: View {
     @AppStorage("mapAirways") private var airwaysShown = AirwayShown.off
     @AppStorage("mapAirspaces") private var airspacesShown = true
     @AppStorage("mapTraffic") private var trafficShown = true
+    @AppStorage("mapObstacles") private var obstaclesShown = true
     @AppStorage("mapTrackVector") private var trackVector = false
     @AppStorage("mapAltitudeArc") private var altitudeArc = true
     @AppStorage("mapFuelRing") private var fuelRing = false
@@ -199,8 +203,26 @@ struct MFDMap: View {
                         .simultaneousGesture(pinch)
                         .onTapGesture { tap($0, space.size) }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(effective.rawValue + (autoZoom ? " · AUTO" : "")).font(.caption.bold()).padding(6)
-                            .background(.black.opacity(0.75))
+                        if glide.isActive {
+                            // Pilot's Guide §6 (p. 6-15): Top-left DIS/BRG APT user field during Smart Glide.
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("DIS / BRG APT").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                                if let target = glide.activeAirport {
+                                    Text(String(format: "%@  %.1fnm  %03.0f°",
+                                                target.airport.ident, target.distanceNM, target.bearingMag))
+                                        .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(magenta)
+                                } else {
+                                    Text("NONE").font(.system(size: 12, weight: .bold)).foregroundStyle(.yellow)
+                                }
+                            }
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
+                        } else if isGTN {
+                            gtnCornerField("DTK", navigator.guidance.map { String(format: "%03.0f°", $0.course) } ?? "___°")
+                        }
+                        Text(effective.rawValue + (autoZoom ? " · AUTO" : "")).font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
                         if nexradShown {
                             HStack(spacing: 4) {
                                 Text(weather.radarAgeText()).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
@@ -213,38 +235,67 @@ struct MFDMap: View {
                         }
                         if glide.isActive {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("SMART GLIDE · Vg 88 KT").font(.system(size: 11, weight: .bold)).foregroundStyle(.black)
-                                if let best = glide.bestAirport {
-                                    Text("BEST: \(best.airport.ident)  \(String(format: "%.1fnm", best.distanceNM))  +\(Int(best.marginFt))ft")
-                                        .font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(.black)
-                                } else {
-                                    Text("No reachable runway within glide").font(.system(size: 11)).foregroundStyle(.black)
+                                Text(glide.alertBanner ?? "SMART GLIDE · Vg \(glide.vgKtInt) KT")
+                                    .font(.system(size: 11, weight: .heavy))
+                                    .foregroundStyle(glide.alertBanner != nil ? .white : .black)
+                                if let target = glide.activeAirport {
+                                    Text("GLIDE: \(target.airport.ident)  \(String(format: "%.1fnm", target.distanceNM))  \(String(format: "%+.0fft", target.marginFt))")
+                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(glide.alertBanner != nil ? .white : .black)
                                 }
                             }
                             .padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(Color.green, in: RoundedRectangle(cornerRadius: 6))
+                            .background(glide.alertBanner != nil ? Color.red : Color.yellow, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        Spacer()
+                        if isGTN && !glide.isActive {
+                            let speed = values[.groundSpeed] ?? 0
+                            gtnCornerField("GS", String(format: "%.0f kt", speed))
                         }
                     }
-                    .padding(8)
-                    VStack(alignment: .trailing) {
-                        key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 82)
-                            .padding(.top, 28)
+                    .padding(6)
+
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if glide.isActive {
+                            // Pilot's Guide §6 (p. 6-15): Top-right AGL field during Smart Glide.
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text("AGL").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                                Text(String(format: "%.0f FT", glide.ownshipAGL))
+                                    .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                            }
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
+                        } else if isGTN {
+                            gtnCornerField("DIS", navigator.guidance.map { String(format: "%.1f nm", $0.distance) } ?? "___ nm")
+                        }
+                        if !isGTN {
+                            key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 82)
+                                .padding(.top, 22)
+                        }
                         if panned != nil {
-                            key("Back") { panned = nil }.frame(width: 82)
+                            key("Back") { panned = nil }.frame(width: 72)
                         }
                         Spacer()
                         HStack(spacing: 6) {
-                            key("Out") { autoZoom = false; step(1) }.frame(width: 70)
-                            key("In") { autoZoom = false; step(-1) }.frame(width: 70)
+                            key("Out") { autoZoom = false; step(1) }.frame(width: isGTN ? 54 : 70)
+                            key("In") { autoZoom = false; step(-1) }.frame(width: isGTN ? 54 : 70)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .padding(8)
+                    .padding(6)
                     if !tapped.isEmpty { banner }
                 }
             }
             if flyout == .menu { menu }
             if flyout == .setup { setup }
+        }
+        .onChange(of: externalMenuOpen?.wrappedValue ?? false) { _, open in
+            if open && flyout == .none { flyout = .menu }
+            else if !open && flyout != .none { flyout = .none }
+        }
+        .onChange(of: flyout) { _, newValue in
+            externalMenuOpen?.wrappedValue = (newValue != .none)
         }
         .task {
             runways = await Task.detached { RunwayDatabase.load() }.value
@@ -331,8 +382,21 @@ struct MFDMap: View {
                 found.append(waypoint)
             }
         }
+        if found.isEmpty {
+            // Pilot's Guide §3 (p. 3-129): Tapping open map creates a MAPWPT for Direct-To or User WPT creation.
+            found = [Waypoint(ident: "MAPWPT", type: "U", lat: here.lat, lon: here.lon, region: "")]
+        }
         tapped = found.sorted { here.distance(to: $0.point) < here.distance(to: $1.point) }
         choice = 0
+    }
+
+    private func gtnCornerField(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(label).font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+            Text(value).font(.system(size: 13, weight: .bold).monospacedDigit()).foregroundStyle(magenta)
+        }
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
     }
 
     private func step(_ direction: Int) {
@@ -346,20 +410,49 @@ struct MFDMap: View {
     private var banner: some View {
         let waypoint = tapped[choice % tapped.count]
         let ship = navigator.position
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text(waypoint.ident).font(.headline.bold().monospaced()).foregroundStyle(.cyan)
             if let ship {
                 let distance = ship.distance(to: waypoint.point)
                 Text(String(format: "%03.0f° %.1fnm", normalized(ship.bearing(to: waypoint.point) - navigator.variation), distance))
                     .font(.subheadline)
             }
-            if tapped.count > 1 { key("Next") { choice += 1 }.frame(width: 60) }
-            key("Info") {
-                openInfo(waypoint)
-                tapped = []
+            if tapped.count > 1 { key("Next") { choice += 1 }.frame(width: 54) }
+            if glide.isActive && waypoint.type == "A" {
+                key("Glide To") {
+                    glide.selectAirportOnMap(waypoint, navigator: navigator, book: book,
+                                             runways: runways, values: values, set: { set?($0, $1) })
+                    tapped = []
+                }
+                .frame(width: 82)
+            } else if waypoint.ident == "MAPWPT" {
+                if let onDirectTo {
+                    key("D→") {
+                        onDirectTo(waypoint)
+                        tapped = []
+                    }
+                    .frame(width: 48)
+                }
+                key("Save WPT") {
+                    navigator.addUserWaypoint(name: nil, point: waypoint.point)
+                    tapped = []
+                }
+                .frame(width: 84)
+            } else {
+                if let onDirectTo {
+                    key("D→") {
+                        onDirectTo(waypoint)
+                        tapped = []
+                    }
+                    .frame(width: 46)
+                }
+                key("Info") {
+                    openInfo(waypoint)
+                    tapped = []
+                }
+                .frame(width: 56)
             }
-            .frame(width: 64)
-            key("✕") { tapped = [] }.frame(width: 40)
+            key("✕") { tapped = [] }.frame(width: 36)
         }
         .lineLimit(1).minimumScaleFactor(0.65)
         .monospacedDigit()
@@ -375,13 +468,21 @@ struct MFDMap: View {
                 Text("Map Menu").font(.headline)
                 key("TOPO", lit: topo) { topo.toggle() }
                 key("TRAFFIC", lit: trafficShown) { trafficShown.toggle() }
+                key("OBSTACLES", lit: obstaclesShown) { obstaclesShown.toggle() }
                 key("AIRWAYS: \(airwaysShown.rawValue)", lit: airwaysShown != .off) {
                     let all = AirwayShown.allCases
                     airwaysShown = all[(all.firstIndex(of: airwaysShown)! + 1) % all.count]
                 }
                 key("AIRSPACES", lit: airspacesShown) { airspacesShown.toggle() }
-                key("TERRAIN", lit: terrainShown) { terrainShown.toggle() }
-                key("NEXRAD", lit: nexradShown) { nexradShown.toggle() }
+                // Pilot's Guide §3 (p. 3-4): Terrain and NEXRAD overlays are mutually exclusive.
+                key("TERRAIN", lit: terrainShown) {
+                    terrainShown.toggle()
+                    if terrainShown { nexradShown = false }
+                }
+                key("NEXRAD", lit: nexradShown) {
+                    nexradShown.toggle()
+                    if nexradShown { terrainShown = false }
+                }
                 key("METAR DOTS", lit: metarsShown) { metarsShown.toggle() }
                 key("SMART GLIDE", lit: glide.isActive) {
                     glide.toggle(navigator: navigator, book: book, runways: runways,
@@ -394,7 +495,7 @@ struct MFDMap: View {
             }
             .padding(8)
         }
-        .frame(width: 200)
+        .frame(width: isGTN ? 175 : 200)
         .background(Color(white: 0.08))
     }
 
@@ -496,17 +597,34 @@ struct MFDMap: View {
                 }
             }
 
-            // Garmin Smart Glide wind-compensated glide range ring & best airport highlight
+            // Authentic Garmin Smart Glide map overlay (Pilot's Guide §6 p. 6-15, §1 p. 1-19):
+            // Dark beyond-reach shading OUTSIDE the glide ring, bright CYAN glide range ring,
+            // and black-backed Arrival AGL callout box next to the active glide airport!
             if glide.isActive && glide.ringPoints.count >= 3 {
                 var ring = Path()
                 ring.addLines(glide.ringPoints.map(map.screen))
                 ring.closeSubpath()
-                context.fill(ring, with: .color(Color.green.opacity(0.10)))
-                context.stroke(ring, with: .color(Color.green), style: StrokeStyle(lineWidth: 2.2, dash: [8, 5]))
-                if let best = glide.bestAirport {
-                    let bp = map.screen(best.airport.point)
+
+                var beyondReach = Path()
+                beyondReach.addRect(CGRect(origin: .zero, size: size))
+                beyondReach.addPath(ring)
+                context.fill(beyondReach, with: .color(Color.black.opacity(0.45)), style: FillStyle(eoFill: true))
+
+                context.stroke(ring, with: .color(Color.cyan), style: StrokeStyle(lineWidth: 2.4, dash: [8, 4]))
+
+                if let target = glide.activeAirport {
+                    let bp = map.screen(target.airport.point)
+                    let ringColor: Color = target.meetsMinAGL ? .cyan : target.isReachable ? .yellow : .red
                     let hl = Path(ellipseIn: CGRect(x: bp.x - 14, y: bp.y - 14, width: 28, height: 28))
-                    context.stroke(hl, with: .color(.green), lineWidth: 3)
+                    context.stroke(hl, with: .color(ringColor), lineWidth: 3)
+
+                    // Arrival AGL callout box next to target airport
+                    let aglLabel = String(format: "%+.0f FT AGL", target.marginFt)
+                    let boxRect = CGRect(x: bp.x + 16, y: bp.y - 11, width: 82, height: 20)
+                    context.fill(Path(roundedRect: boxRect, cornerRadius: 4), with: .color(.black.opacity(0.88)))
+                    context.stroke(Path(roundedRect: boxRect, cornerRadius: 4), with: .color(ringColor), lineWidth: 1)
+                    context.draw(Text(aglLabel).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(ringColor),
+                                 at: CGPoint(x: boxRect.midX, y: boxRect.midY))
                 }
             }
 
@@ -569,6 +687,23 @@ struct MFDMap: View {
             }
 
             drawPlan(context, map)
+
+            // FAA Obstacles overlay on Moving Map (amber within 1000 ft, red within 100 ft / above).
+            if obstaclesShown && curRange <= 20 {
+                let altFt = values[.elevation].map { $0 * 3.28084 } ?? (values[.altitude] ?? 0)
+                for obs in ObstacleDatabase.Store.shared.database.nearby(map.middle, radiusNM: min(curRange, 20), minAGL: 300).prefix(35) {
+                    let op = map.screen(obs.point)
+                    guard visible.contains(op) else { continue }
+                    let relFt = obs.mslFt - altFt
+                    let col: Color = relFt >= -100 ? .red : relFt >= -1000 ? .yellow : .gray
+                    var tri = Path()
+                    tri.move(to: CGPoint(x: op.x, y: op.y - 5))
+                    tri.addLine(to: CGPoint(x: op.x + 4, y: op.y + 4))
+                    tri.addLine(to: CGPoint(x: op.x - 4, y: op.y + 4))
+                    tri.closeSubpath()
+                    context.stroke(tri, with: .color(col), lineWidth: 1.4)
+                }
+            }
 
             // Traffic Overlay on Moving Map!
             if trafficShown && curRange <= 40 {
@@ -657,10 +792,31 @@ struct MFDMap: View {
         }
         if let start = navigator.pattern.map({ $0.points[$0.index] }) ?? navigator.legStart,
            let target = navigator.pattern?.end ?? navigator.target?.point {
-            var path = Path()
-            path.move(to: map.screen(start))
-            path.addLine(to: map.screen(target))
-            context.stroke(path, with: .color(magenta), lineWidth: 4)
+            let parallelActive = navigator.offsetMiles != 0 && navigator.pattern == nil
+                && navigator.offPlan == nil && navigator.obsCourse == nil
+                && navigator.target?.leg?.kind != .approach
+            if parallelActive {
+                // Pilot's Guide §3 (p. 3-101): Draw original course in gray and offset Parallel Track in magenta!
+                var origPath = Path()
+                origPath.move(to: map.screen(start))
+                origPath.addLine(to: map.screen(target))
+                context.stroke(origPath, with: .color(.gray.opacity(0.8)), style: StrokeStyle(lineWidth: 2, dash: [5, 5]))
+
+                let courseTrue = start.bearing(to: target)
+                let sideBearing = normalized(courseTrue + (navigator.offsetMiles >= 0 ? 90 : -90))
+                let dist = abs(navigator.offsetMiles)
+                let offStart = start.moved(dist, course: sideBearing)
+                let offEnd = target.moved(dist, course: sideBearing)
+                var offPath = Path()
+                offPath.move(to: map.screen(offStart))
+                offPath.addLine(to: map.screen(offEnd))
+                context.stroke(offPath, with: .color(magenta), lineWidth: 4)
+            } else {
+                var path = Path()
+                path.move(to: map.screen(start))
+                path.addLine(to: map.screen(target))
+                context.stroke(path, with: .color(magenta), lineWidth: 4)
+            }
         }
         for (index, waypoint) in (plan + (navigator.offPlan.map { [$0] } ?? [])).enumerated() {
             let at = map.screen(waypoint.point)
