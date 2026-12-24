@@ -110,12 +110,167 @@ private final class MetafileReader: NSObject, XMLParserDelegate {
     }
 }
 
+/// Georeferencing affine transform extracted from FAA d-TPP GeoPDF `/VP` dictionaries.
+/// Maps geographic `(lat, lon)` to PDF page coordinates `(x, y)` inside the chart's planview/diagram `/BBox`.
+struct ChartGeoReference {
+    let bbox: CGRect
+    // x = ax * lon + bx * lat + cx
+    // y = ay * lon + by * lat + cy
+    let ax: Double, bx: Double, cx: Double
+    let ay: Double, by: Double, cy: Double
+
+    /// Builds an affine georeference from GeoPDF tie points (`gpts`: lat/lon pairs, `lpts`: normalized [0..1] in `bbox`).
+    init?(bbox: CGRect, gpts: [(lat: Double, lon: Double)], lpts: [(Double, Double)]) {
+        let n = min(gpts.count, lpts.count)
+        guard n >= 3, bbox.width > 10, bbox.height > 10 else { return nil }
+
+        // Solve 3x3 normal equations for (lon, lat, 1) -> pdfX and pdfY
+        var sLL = 0.0, sLA = 0.0, sL1 = 0.0
+        var sAA = 0.0, sA1 = 0.0
+        var sLX = 0.0, sAX = 0.0, s1X = 0.0
+        var sLY = 0.0, sAY = 0.0, s1Y = 0.0
+
+        for i in 0..<n {
+            let lon = gpts[i].lon
+            let lat = gpts[i].lat
+            let px = Double(bbox.minX) + lpts[i].0 * Double(bbox.width)
+            let py = Double(bbox.minY) + lpts[i].1 * Double(bbox.height)
+            sLL += lon * lon; sLA += lon * lat; sL1 += lon
+            sAA += lat * lat; sA1 += lat
+            sLX += lon * px;  sAX += lat * px;  s1X += px
+            sLY += lon * py;  sAY += lat * py;  s1Y += py
+        }
+        let s11 = Double(n)
+        guard let solX = Self.solve3x3(
+            (sLL, sLA, sL1), (sLA, sAA, sA1), (sL1, sA1, s11), (sLX, sAX, s1X)
+        ), let solY = Self.solve3x3(
+            (sLL, sLA, sL1), (sLA, sAA, sA1), (sL1, sA1, s11), (sLY, sAY, s1Y)
+        ) else { return nil }
+
+        self.bbox = bbox
+        self.ax = solX.0; self.bx = solX.1; self.cx = solX.2
+        self.ay = solY.0; self.by = solY.1; self.cy = solY.2
+    }
+
+    /// Extracts the largest georeferenced `/VP` viewport from a `CGPDFPage`.
+    init?(page: CGPDFPage) {
+        guard let dict = page.dictionary else { return nil }
+        var vpArray: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(dict, "VP", &vpArray), let vpArray else { return nil }
+
+        var best: ChartGeoReference?
+        var bestArea: CGFloat = 0
+        let count = CGPDFArrayGetCount(vpArray)
+        for i in 0..<count {
+            var vpDict: CGPDFDictionaryRef?
+            guard CGPDFArrayGetDictionary(vpArray, i, &vpDict), let vpDict else { continue }
+            guard let bbox = Self.rect(in: vpDict, key: "BBox") else { continue }
+            var measure: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(vpDict, "Measure", &measure), let measure else { continue }
+            var subtype: UnsafePointer<CChar>?
+            if CGPDFDictionaryGetName(measure, "Subtype", &subtype), let subtype {
+                guard String(cString: subtype) == "GEO" else { continue }
+            }
+            let gNums = Self.numbers(in: measure, key: "GPTS")
+            guard gNums.count >= 6 else { continue }
+            var gpts: [(lat: Double, lon: Double)] = []
+            for j in stride(from: 0, to: gNums.count - 1, by: 2) {
+                gpts.append((lat: gNums[j], lon: gNums[j + 1]))
+            }
+            let lNums = Self.numbers(in: measure, key: "LPTS")
+            var lpts: [(Double, Double)] = []
+            if lNums.count >= gpts.count * 2 {
+                for j in stride(from: 0, to: lNums.count - 1, by: 2) {
+                    lpts.append((lNums[j], lNums[j + 1]))
+                }
+            } else {
+                lpts = [(0, 0), (0, 1), (1, 1), (1, 0)]
+            }
+            if let ref = ChartGeoReference(bbox: bbox, gpts: gpts, lpts: lpts) {
+                let area = bbox.width * bbox.height
+                if area > bestArea {
+                    bestArea = area
+                    best = ref
+                }
+            }
+        }
+        guard let best else { return nil }
+        self = best
+    }
+
+    /// Converts `(lat, lon)` to a PDF page point if it falls within the georeferenced viewport.
+    func pdfPoint(lat: Double, lon: Double) -> CGPoint? {
+        let x = ax * lon + bx * lat + cx
+        let y = ay * lon + by * lat + cy
+        guard x.isFinite, y.isFinite else { return nil }
+        let pt = CGPoint(x: x, y: y)
+        return bbox.contains(pt) ? pt : nil
+    }
+
+    /// Returns the on-page heading angle (radians, 0 = up on screen / +Y in PDF space, clockwise positive).
+    func pdfRotation(at point: GeoPoint, trueHeading: Double) -> CGFloat {
+        let step = 0.002 // ~0.12 NM step along true heading
+        let rad = trueHeading * .pi / 180
+        let cosLat = max(0.2, cos(point.lat * .pi / 180))
+        let dLat = step * cos(rad)
+        let dLon = step * sin(rad) / cosLat
+        let dx = ax * dLon + bx * dLat
+        let dy = ay * dLon + by * dLat
+        // In PDF space (+Y is up), atan2(dx, dy) is clockwise angle from page-up.
+        return CGFloat(atan2(dx, dy))
+    }
+
+    private static func rect(in dict: CGPDFDictionaryRef, key: String) -> CGRect? {
+        let nums = numbers(in: dict, key: key)
+        guard nums.count == 4 else { return nil }
+        let minX = min(nums[0], nums[2]), maxX = max(nums[0], nums[2])
+        let minY = min(nums[1], nums[3]), maxY = max(nums[1], nums[3])
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    private static func numbers(in dict: CGPDFDictionaryRef, key: String) -> [Double] {
+        var array: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(dict, key, &array), let array else { return [] }
+        let count = CGPDFArrayGetCount(array)
+        var out: [Double] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            var val: CGPDFReal = 0
+            if CGPDFArrayGetNumber(array, i, &val) {
+                out.append(Double(val))
+            }
+        }
+        return out
+    }
+
+    private static func solve3x3(
+        _ r0: (Double, Double, Double),
+        _ r1: (Double, Double, Double),
+        _ r2: (Double, Double, Double),
+        _ b: (Double, Double, Double)
+    ) -> (Double, Double, Double)? {
+        func det(_ a: (Double, Double, Double), _ c: (Double, Double, Double), _ d: (Double, Double, Double)) -> Double {
+            a.0 * (c.1 * d.2 - c.2 * d.1)
+            - a.1 * (c.0 * d.2 - c.2 * d.0)
+            + a.2 * (c.0 * d.1 - c.1 * d.0)
+        }
+        let d = det(r0, r1, r2)
+        guard abs(d) > 1e-18 else { return nil }
+        let dx = det((b.0, r0.1, r0.2), (b.1, r1.1, r1.2), (b.2, r2.1, r2.2))
+        let dy = det((r0.0, b.0, r0.2), (r1.0, b.1, r1.2), (r2.0, b.2, r2.2))
+        let dz = det((r0.0, r0.1, b.0), (r1.0, r1.1, b.1), (r2.0, r2.1, b.2))
+        return (dx / d, dy / d, dz / d)
+    }
+}
+
 /// Garmin FliteCharts-style chart browser with category tabs (APD/DP/STAR/IAP/MIN),
-/// auto-matching of loaded approach or Airport Diagram on ground, and Night Mode.
+/// auto-matching of loaded approach or Airport Diagram on ground, GeoPDF ownship overlay, and Night Mode.
 struct ChartsView: View {
     let airports: [String]
     var preferredProcedure: String? = nil
     var groundSpeed: Double = 0
+    var ownship: GeoPoint? = nil
+    var trueHeading: Double? = nil
 
     private static let categories = ["ALL", "APD", "DP", "STAR", "IAP", "MIN"]
 
@@ -126,8 +281,10 @@ struct ChartsView: View {
     @State private var cycle = ""
     @State private var chosen: Chart?
     @State private var document: PDFDocument?
+    @State private var geoRef: ChartGeoReference?
     @State private var status = ""
     @AppStorage("chartsNightMode") private var nightMode = false
+    @AppStorage("chartsShowOwnship") private var showOwnship = true
 
     private var filtered: [Chart] {
         category == "ALL" ? charts : charts.filter { $0.code == category }
@@ -156,9 +313,14 @@ struct ChartsView: View {
                     Button("‹ List") {
                         chosen = nil
                         document = nil
+                        geoRef = nil
                     }
                     Text("\(airport)  \(chosen?.name ?? "")").lineLimit(1).minimumScaleFactor(0.6)
                     Spacer()
+                    if geoRef != nil {
+                        Button(showOwnship ? "GEO ●" : "GEO ○") { showOwnship.toggle() }
+                            .foregroundStyle(showOwnship ? .green : .gray)
+                    }
                     Button(nightMode ? "Day" : "Night") { nightMode.toggle() }
                 } else {
                     ForEach(airports, id: \.self) { ident in
@@ -202,8 +364,11 @@ struct ChartsView: View {
                 Text(status).foregroundStyle(.yellow).multilineTextAlignment(.center)
             }
             if let document {
-                ChartPage(document: document)
-                    .colorInvert(enabled: nightMode)
+                ChartPage(document: document,
+                          geoRef: showOwnship ? geoRef : nil,
+                          ownship: ownship,
+                          trueHeading: trueHeading,
+                          nightMode: nightMode)
             } else {
                 ScrollView {
                     VStack(spacing: 5) {
@@ -254,8 +419,14 @@ struct ChartsView: View {
             do {
                 let file = try await ChartLibrary.pdf(chart, cycle: cycle)
                 guard chosen == chart else { return }
-                document = PDFDocument(url: file)
-                status = document == nil ? "Could not read the chart" : ""
+                let doc = PDFDocument(url: file)
+                document = doc
+                if let page = doc?.page(at: 0)?.pageRef {
+                    geoRef = ChartGeoReference(page: page)
+                } else {
+                    geoRef = nil
+                }
+                status = doc == nil ? "Could not read the chart" : ""
             } catch {
                 status = "Could not download the chart"
             }
@@ -270,18 +441,140 @@ private extension View {
     }
 }
 
-private struct ChartPage: UIViewRepresentable {
+private struct ChartPage: View {
     let document: PDFDocument
+    let geoRef: ChartGeoReference?
+    let ownship: GeoPoint?
+    let trueHeading: Double?
+    let nightMode: Bool
+
+    @State private var markerPoint: CGPoint?
+    @State private var markerRotation: CGFloat = 0
+
+    var body: some View {
+        ZStack {
+            ChartPDFView(document: document,
+                         geoRef: geoRef,
+                         ownship: ownship,
+                         trueHeading: trueHeading,
+                         onMarkerUpdate: { pt, rot in
+                             markerPoint = pt
+                             markerRotation = rot
+                         })
+                .colorInvert(enabled: nightMode)
+
+            if let pt = markerPoint {
+                Canvas { ctx, _ in
+                    ctx.translateBy(x: pt.x, y: pt.y)
+                    ctx.rotate(by: .radians(Double(markerRotation)))
+
+                    var track = Path()
+                    track.move(to: CGPoint(x: 0, y: -14))
+                    track.addLine(to: CGPoint(x: 0, y: -62))
+                    ctx.stroke(track,
+                               with: .color(Color(red: 1, green: 0.24, blue: 0.94).opacity(0.85)),
+                               style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+
+                    var plane = Path()
+                    plane.move(to: CGPoint(x: 0, y: -13))
+                    plane.addLine(to: CGPoint(x: 2.5, y: -4))
+                    plane.addLine(to: CGPoint(x: 13, y: 2))
+                    plane.addLine(to: CGPoint(x: 13, y: 5))
+                    plane.addLine(to: CGPoint(x: 2.5, y: 3))
+                    plane.addLine(to: CGPoint(x: 2, y: 10))
+                    plane.addLine(to: CGPoint(x: 6, y: 13))
+                    plane.addLine(to: CGPoint(x: 6, y: 15))
+                    plane.addLine(to: CGPoint(x: 0, y: 13.5))
+                    plane.addLine(to: CGPoint(x: -6, y: 15))
+                    plane.addLine(to: CGPoint(x: -6, y: 13))
+                    plane.addLine(to: CGPoint(x: -2, y: 10))
+                    plane.addLine(to: CGPoint(x: -2.5, y: 3))
+                    plane.addLine(to: CGPoint(x: -13, y: 5))
+                    plane.addLine(to: CGPoint(x: -13, y: 2))
+                    plane.addLine(to: CGPoint(x: -2.5, y: -4))
+                    plane.closeSubpath()
+
+                    ctx.fill(plane, with: .color(Color(red: 1, green: 0.24, blue: 0.94)))
+                    ctx.stroke(plane, with: .color(.white), lineWidth: 1.5)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+private struct ChartPDFView: UIViewRepresentable {
+    let document: PDFDocument
+    let geoRef: ChartGeoReference?
+    let ownship: GeoPoint?
+    let trueHeading: Double?
+    let onMarkerUpdate: (CGPoint?, CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onMarkerUpdate: onMarkerUpdate) }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
         view.backgroundColor = .black
         view.document = document
+        context.coordinator.attach(to: view)
         return view
     }
 
     func updateUIView(_ view: PDFView, context: Context) {
         if view.document !== document { view.document = document }
+        context.coordinator.onMarkerUpdate = onMarkerUpdate
+        context.coordinator.update(geoRef: geoRef, ownship: ownship, trueHeading: trueHeading)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var onMarkerUpdate: (CGPoint?, CGFloat) -> Void
+        private weak var pdfView: PDFView?
+        private var observers: [NSObjectProtocol] = []
+        private var geoRef: ChartGeoReference?
+        private var ownship: GeoPoint?
+        private var trueHeading: Double?
+
+        init(onMarkerUpdate: @escaping (CGPoint?, CGFloat) -> Void) {
+            self.onMarkerUpdate = onMarkerUpdate
+        }
+
+        func attach(to view: PDFView) {
+            self.pdfView = view
+            let center = NotificationCenter.default
+            for name: Notification.Name in [.PDFViewScaleChanged, .PDFViewVisiblePagesChanged, .PDFViewPageChanged] {
+                observers.append(center.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
+                    self?.refresh()
+                })
+            }
+            if let scroll = view.subviews.compactMap({ $0 as? UIScrollView }).first {
+                scroll.delegate = self
+            }
+        }
+
+        func update(geoRef: ChartGeoReference?, ownship: GeoPoint?, trueHeading: Double?) {
+            self.geoRef = geoRef
+            self.ownship = ownship
+            self.trueHeading = trueHeading
+            refresh()
+        }
+
+        func refresh() {
+            guard let pdfView, let geoRef, let ownship, let page = pdfView.document?.page(at: 0),
+                  let pdfPt = geoRef.pdfPoint(lat: ownship.lat, lon: ownship.lon) else {
+                DispatchQueue.main.async { self.onMarkerUpdate(nil, 0) }
+                return
+            }
+            let viewPt = pdfView.convert(pdfPt, from: page)
+            let rot = geoRef.pdfRotation(at: ownship, trueHeading: trueHeading ?? 0)
+            DispatchQueue.main.async { self.onMarkerUpdate(viewPt, rot) }
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) { refresh() }
+        func scrollViewDidZoom(_ scrollView: UIScrollView) { refresh() }
+
+        deinit {
+            for token in observers { NotificationCenter.default.removeObserver(token) }
+        }
     }
 }

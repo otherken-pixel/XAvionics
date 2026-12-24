@@ -15,6 +15,13 @@ final class Cockpit: ObservableObject {
 
     init() {
         navigator.attach(link)
+        link.benchNavGuidance = { [weak navigator] in
+            guard let g = navigator?.guidance else { return (nil, nil) }
+            let intercept = max(-45.0, min(45.0, -g.cross * 30.0))
+            let desired = (g.course + intercept + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let gpFpm = g.glide.map { -500.0 - $0 * 250.0 }
+            return (desired, gpFpm)
+        }
         connext.start(navigator: navigator, link: link)
         panelSync.start(navigator: navigator)
         midi.start(link: link, navigator: navigator)

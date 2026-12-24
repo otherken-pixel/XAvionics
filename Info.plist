@@ -6,6 +6,8 @@
 	<string>XAVIONICS</string>
 	<key>CFBundleName</key>
 	<string>XAVIONICS</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSBonjourServices</key>

@@ -1,0 +1,160 @@
+import XCTest
+import SwiftUI
+@testable import XAvionics
+
+final class XAvionicsTests: XCTestCase {
+
+    // MARK: - NavMath
+
+    func testGeoPointDistanceAndBearingRoundTrip() {
+        let kuza = GeoPoint(lat: 34.9878, lon: -81.0572)
+        let dest = kuza.moved(10.0, course: 90.0)
+        XCTAssertEqual(kuza.distance(to: dest), 10.0, accuracy: 0.02)
+        XCTAssertEqual(kuza.bearing(to: dest), 90.0, accuracy: 0.2)
+    }
+
+    func testGeoPointTrackCrossTrackAndRemaining() {
+        let to = GeoPoint(lat: 35.10, lon: -81.00)
+        // Position 5 NM south of `to` and 1 NM east (right of north-bound 360° course)
+        let abeam = to.moved(5.0, course: 180.0)
+        let ship = abeam.moved(1.0, course: 90.0)
+        let t = ship.track(to: to, inbound: 0.0)
+        XCTAssertEqual(t.remaining, 5.0, accuracy: 0.05)
+        XCTAssertEqual(t.cross, 1.0, accuracy: 0.05)
+    }
+
+    func testNormalizedAngleWrapping() {
+        XCTAssertEqual(normalized(-10), 350, accuracy: 1e-9)
+        XCTAssertEqual(normalized(370), 10, accuracy: 1e-9)
+        XCTAssertEqual(normalized(0), 0, accuracy: 1e-9)
+    }
+
+    // MARK: - Procedures & RF/AF Arcs
+
+    func testProcedureTitles() {
+        XCTAssertEqual(AirportProcedures.title("I18L"), "ILS 18L")
+        XCTAssertEqual(AirportProcedures.title("R18CY"), "RNAV Y 18C")
+        XCTAssertEqual(AirportProcedures.title("VIS-RW02"), "VISUAL RW02")
+    }
+
+    func testArcPointsRightAndLeftTurn() {
+        let center = GeoPoint(lat: 35.0, lon: -81.0)
+        let from = center.moved(5.0, course: 0.0)
+        let toRight = center.moved(5.0, course: 90.0)
+        let ptsRight = AirportProcedures.arcPoints(from: from, to: toRight, center: center, right: true, stepDeg: 5.0)
+        XCTAssertGreaterThanOrEqual(ptsRight.count, 16)
+        for p in ptsRight {
+            XCTAssertEqual(center.distance(to: p), 5.0, accuracy: 0.05)
+        }
+
+        let toLeft = center.moved(5.0, course: 270.0)
+        let ptsLeft = AirportProcedures.arcPoints(from: from, to: toLeft, center: center, right: false, stepDeg: 5.0)
+        XCTAssertGreaterThanOrEqual(ptsLeft.count, 16)
+        for p in ptsLeft {
+            XCTAssertEqual(center.distance(to: p), 5.0, accuracy: 0.05)
+        }
+    }
+
+    // MARK: - VNAV & Cold Temp Compensation
+
+    @MainActor
+    func testColdTemperatureCompensation() {
+        let nav = Navigator()
+        nav.tempCompEnabled = true
+        nav.destTempC = -20
+        // At -20°C (35°C below ISA), 2000 ft above field elev should add ~280 ft
+        let comp = nav.compensatedAltitude(2666, fieldElevation: 666)
+        XCTAssertGreaterThan(comp, 2900)
+        XCTAssertLessThan(comp, 3000)
+
+        // Disabled or positive OAT should return published altitude unchanged
+        nav.destTempC = 10
+        XCTAssertEqual(nav.compensatedAltitude(2666, fieldElevation: 666), 2666)
+    }
+
+    func testConstraintLabels() {
+        XCTAssertEqual(Constraint(kind: .at, altitude: 3000, floor: nil).label, "3000 ft")
+        XCTAssertEqual(Constraint(kind: .above, altitude: 3000, floor: nil).label, "≥3000 ft")
+        XCTAssertEqual(Constraint(kind: .below, altitude: 5000, floor: nil).label, "≤5000 ft")
+        XCTAssertEqual(Constraint(kind: .between, altitude: 5000, floor: 3000).label, "3000–5000 ft")
+    }
+
+    // MARK: - X-Plane UDP Protocol
+
+    func testRREFParseRoundTrip() {
+        var packet = Data("RREF,".utf8)
+        let pairs: [(DataRef, Float)] = [(.altitude, 4500.5), (.airspeed, 142.0), (.heading, 270.0)]
+        for (ref, val) in pairs {
+            var idx = ref.rawValue.littleEndian
+            var bits = val.bitPattern.littleEndian
+            withUnsafeBytes(of: &idx) { packet.append(contentsOf: $0) }
+            withUnsafeBytes(of: &bits) { packet.append(contentsOf: $0) }
+        }
+        let parsed = RREF.parse(packet)
+        XCTAssertEqual(parsed[.altitude] ?? 0, 4500.5, accuracy: 0.01)
+        XCTAssertEqual(parsed[.airspeed] ?? 0, 142.0, accuracy: 0.01)
+        XCTAssertEqual(parsed[.heading] ?? 0, 270.0, accuracy: 0.01)
+    }
+
+    func testDREFWritePacketLength() {
+        let packet = RREF.write(.headingBug, value: 180.0)
+        XCTAssertEqual(packet.count, 509) // 5 ("DREF\0") + 4 (float) + 500 (path)
+        XCTAssertTrue(packet.starts(with: Data("DREF\0".utf8)))
+    }
+
+    // MARK: - GeoPDF Chart Georeferencing
+
+    func testChartGeoReferenceAffineMapping() throws {
+        let bbox = CGRect(x: 50, y: 100, width: 400, height: 600)
+        let gpts: [(lat: Double, lon: Double)] = [
+            (35.0, -81.2), // bottom-left
+            (35.2, -81.2), // top-left
+            (35.2, -81.0), // top-right
+            (35.0, -81.0), // bottom-right
+        ]
+        let lpts: [(Double, Double)] = [(0, 0), (0, 1), (1, 1), (1, 0)]
+        let geo = try XCTUnwrap(ChartGeoReference(bbox: bbox, gpts: gpts, lpts: lpts))
+
+        // Center of box
+        let mid = try XCTUnwrap(geo.pdfPoint(lat: 35.1, lon: -81.1))
+        XCTAssertEqual(mid.x, 250, accuracy: 0.1)
+        XCTAssertEqual(mid.y, 400, accuracy: 0.1)
+
+        // Point outside chart bounds returns nil
+        XCTAssertNil(geo.pdfPoint(lat: 36.0, lon: -81.1))
+
+        // True north heading should point straight up (rotation ~0 rad)
+        let rotN = geo.pdfRotation(at: GeoPoint(lat: 35.1, lon: -81.1), trueHeading: 0)
+        XCTAssertEqual(Double(rotN), 0.0, accuracy: 0.02)
+        // True east heading should point right (+pi/2 rad)
+        let rotE = geo.pdfRotation(at: GeoPoint(lat: 35.1, lon: -81.1), trueHeading: 90)
+        XCTAssertEqual(Double(rotE), .pi / 2, accuracy: 0.02)
+    }
+
+    // MARK: - Aircraft Profiles
+
+    func testAircraftProfilesAreValid() {
+        XCTAssertEqual(AircraftProfile.all.count, 5)
+        for profile in AircraftProfile.all {
+            XCTAssertGreaterThan(profile.fuelFullGal, profile.fuelTabsGal)
+            XCTAssertGreaterThan(profile.vy, profile.vx)
+            XCTAssertGreaterThan(profile.vx, profile.vr)
+            XCTAssertGreaterThan(profile.glideRatio, 5.0)
+            XCTAssertGreaterThan(profile.cruiseIAS, Double(profile.vy))
+        }
+    }
+
+    // MARK: - Menu Shortcut Uniqueness (prevents macOS UIMenuBuilder launch crash)
+
+    @MainActor
+    func testCockpitCommandShortcutsAreUnique() {
+        let commands = CockpitCommands(link: XPlaneLink(), navigator: Navigator())
+        var seen: [String: String] = [:]
+        for s in commands.shortcuts {
+            let sig = "\(s.keyLabel)|shift:\(s.shift)"
+            XCTAssertNil(seen[sig], "Duplicate CockpitCommands shortcut \(sig): '\(s.title)' collides with '\(seen[sig] ?? "")'")
+            seen[sig] = s.title
+        }
+        XCTAssertGreaterThan(seen.count, 35, "Expected to audit all CockpitCommands shortcuts")
+    }
+}

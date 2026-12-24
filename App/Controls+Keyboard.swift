@@ -64,91 +64,110 @@ extension XPlaneLink {
 
 /// Keyboard control. A hardware knob box that types these keys works the same way.
 struct CockpitCommands: Commands {
+    struct Shortcut: Identifiable {
+        let menu: String
+        let title: String
+        let key: KeyEquivalent
+        let keyLabel: String
+        let shift: Bool
+        let action: () -> Void
+        var id: String { "\(menu)|\(title)|\(keyLabel)|\(shift)" }
+    }
+
     let link: XPlaneLink
     let navigator: Navigator
 
-    var body: some Commands {
-        CommandMenu("Knobs") {
-            item("Heading left", .leftArrow) { link.turn(.headingBug, -1) }
-            item("Heading right", .rightArrow) { link.turn(.headingBug, 1) }
-            item("Heading sync", "h") {
+    var shortcuts: [Shortcut] {
+        [
+            // Knobs
+            Shortcut(menu: "Knobs", title: "Heading left", key: .leftArrow, keyLabel: "leftArrow", shift: false) { link.turn(.headingBug, -1) },
+            Shortcut(menu: "Knobs", title: "Heading right", key: .rightArrow, keyLabel: "rightArrow", shift: false) { link.turn(.headingBug, 1) },
+            Shortcut(menu: "Knobs", title: "Heading sync", key: "h", keyLabel: "h", shift: false) {
                 if let heading = link.values[.heading] { link.set(.headingBug, to: heading.rounded()) }
-            }
-            item("Altitude down (100 ft)", .downArrow) { link.turnAltitude(-1) }
-            item("Altitude up (100 ft)", .upArrow) { link.turnAltitude(1) }
-            item("Altitude sync", "t", shift: true) {
+            },
+            Shortcut(menu: "Knobs", title: "Altitude down (100 ft)", key: .downArrow, keyLabel: "downArrow", shift: false) { link.turnAltitude(-1) },
+            Shortcut(menu: "Knobs", title: "Altitude up (100 ft)", key: .upArrow, keyLabel: "upArrow", shift: false) { link.turnAltitude(1) },
+            Shortcut(menu: "Knobs", title: "Altitude sync", key: "t", keyLabel: "t", shift: true) {
                 if let alt = link.values[.altitude] { link.set(.selectedAltitude, to: (alt / 100).rounded() * 100) }
-            }
-            item("Course / OBS left", .leftArrow, shift: true) {
+            },
+            Shortcut(menu: "Knobs", title: "Course / OBS left", key: .leftArrow, keyLabel: "leftArrow", shift: true) {
                 if Int(link.values[.source] ?? 2) == 2 && navigator.obsCourse != nil {
                     navigator.turnOBS(-1)
                 } else {
                     link.turn(.course, -1)
                 }
-            }
-            item("Course / OBS right", .rightArrow, shift: true) {
+            },
+            Shortcut(menu: "Knobs", title: "Course / OBS right", key: .rightArrow, keyLabel: "rightArrow", shift: true) {
                 if Int(link.values[.source] ?? 2) == 2 && navigator.obsCourse != nil {
                     navigator.turnOBS(1)
                 } else {
                     link.turn(.course, 1)
                 }
-            }
-            item("Nose down (Pitch wheel)", .downArrow, shift: true) { link.nudge(-1) }
-            item("Nose up (Pitch wheel)", .upArrow, shift: true) { link.nudge(1) }
-            item("Baro down", "-") { link.turnBaro(-1) }
-            item("Baro up", "=") { link.turnBaro(1) }
-            item("Baro standard (29.92)", "s") { link.set(.baro, to: 29.92) }
-            item("CDI cycle (GPS/VLOC)", "c") {
+            },
+            Shortcut(menu: "Knobs", title: "Nose down (Pitch wheel)", key: .downArrow, keyLabel: "downArrow", shift: true) { link.nudge(-1) },
+            Shortcut(menu: "Knobs", title: "Nose up (Pitch wheel)", key: .upArrow, keyLabel: "upArrow", shift: true) { link.nudge(1) },
+            Shortcut(menu: "Knobs", title: "Baro down", key: "-", keyLabel: "-", shift: false) { link.turnBaro(-1) },
+            Shortcut(menu: "Knobs", title: "Baro up", key: "=", keyLabel: "=", shift: false) { link.turnBaro(1) },
+            Shortcut(menu: "Knobs", title: "Baro standard (29.92)", key: "s", keyLabel: "s", shift: false) { link.set(.baro, to: 29.92) },
+            Shortcut(menu: "Knobs", title: "CDI cycle (GPS/VLOC)", key: "c", keyLabel: "c", shift: false) {
                 if let src = link.values[.source] { link.set(.source, to: Double((Int(src) + 1) % 3)) }
-            }
-            item("OBS / UNSUSP", "u") {
+            },
+            Shortcut(menu: "Knobs", title: "OBS / UNSUSP", key: "u", keyLabel: "u", shift: false) {
                 if navigator.suspended { navigator.unsuspend() } else { navigator.toggleOBS() }
-            }
-            item("COM MHz down", "[") { link.tuneCom(megahertz: -1, steps: 0) }
-            item("COM MHz up", "]") { link.tuneCom(megahertz: 1, steps: 0) }
-            item("COM kHz down", "[", shift: true) { link.tuneCom(megahertz: 0, steps: -1) }
-            item("COM kHz up", "]", shift: true) { link.tuneCom(megahertz: 0, steps: 1) }
-            item("COM swap", "x") { link.press(.swapCom1) }
-            item("NAV MHz down", ",") { link.tuneNav(megahertz: -1, steps: 0) }
-            item("NAV MHz up", ".") { link.tuneNav(megahertz: 1, steps: 0) }
-            item("NAV kHz down", ",", shift: true) { link.tuneNav(megahertz: 0, steps: -1) }
-            item("NAV kHz up", ".", shift: true) { link.tuneNav(megahertz: 0, steps: 1) }
-            item("NAV swap", "x", shift: true) { link.press(.swapNav1) }
-            item("XPDR IDENT", "i", shift: true) { link.press(.ident) }
-            item("Mute / Unmute Cockpit Audio", "m") { CockpitAudio.shared.enabled.toggle() }
-        }
-        CommandMenu("Autopilot") {
-            item("AP Toggle", "a") { link.press(.autopilot) }
-            item("AP DISC (Yoke)", "a", shift: true) { link.press(.apDisconnect) }
-            item("FD", "f") { if !link.isOn(.autopilot) { link.press(.flightDirector) } }
-            item("Yaw damper", "y") { link.press(.yawDamper) }
-            item("Level (LVL)", "l") { link.levelFlight() }
-            item("HDG", "g") { link.press(.heading) }
-            item("NAV", "n") { link.press(.nav) }
-            item("APR", "p") { link.press(.approach) }
-            item("ALT", "t") { link.press(.altitude) }
-            item("VS", "v") {
+            },
+            Shortcut(menu: "Knobs", title: "COM MHz down", key: "[", keyLabel: "[", shift: false) { link.tuneCom(megahertz: -1, steps: 0) },
+            Shortcut(menu: "Knobs", title: "COM MHz up", key: "]", keyLabel: "]", shift: false) { link.tuneCom(megahertz: 1, steps: 0) },
+            Shortcut(menu: "Knobs", title: "COM kHz down", key: "[", keyLabel: "[", shift: true) { link.tuneCom(megahertz: 0, steps: -1) },
+            Shortcut(menu: "Knobs", title: "COM kHz up", key: "]", keyLabel: "]", shift: true) { link.tuneCom(megahertz: 0, steps: 1) },
+            Shortcut(menu: "Knobs", title: "COM swap", key: "x", keyLabel: "x", shift: false) { link.press(.swapCom1) },
+            Shortcut(menu: "Knobs", title: "NAV MHz down", key: ",", keyLabel: ",", shift: false) { link.tuneNav(megahertz: -1, steps: 0) },
+            Shortcut(menu: "Knobs", title: "NAV MHz up", key: ".", keyLabel: ".", shift: false) { link.tuneNav(megahertz: 1, steps: 0) },
+            Shortcut(menu: "Knobs", title: "NAV kHz down", key: ",", keyLabel: ",", shift: true) { link.tuneNav(megahertz: 0, steps: -1) },
+            Shortcut(menu: "Knobs", title: "NAV kHz up", key: ".", keyLabel: ".", shift: true) { link.tuneNav(megahertz: 0, steps: 1) },
+            Shortcut(menu: "Knobs", title: "NAV swap", key: "x", keyLabel: "x", shift: true) { link.press(.swapNav1) },
+            Shortcut(menu: "Knobs", title: "XPDR IDENT", key: "i", keyLabel: "i", shift: true) { link.press(.ident) },
+            Shortcut(menu: "Knobs", title: "Mute / Unmute Cockpit Audio", key: "m", keyLabel: "m", shift: false) { CockpitAudio.shared.enabled.toggle() },
+
+            // Autopilot
+            Shortcut(menu: "Autopilot", title: "AP Toggle", key: "a", keyLabel: "a", shift: false) { link.press(.autopilot) },
+            Shortcut(menu: "Autopilot", title: "AP DISC (Yoke)", key: "a", keyLabel: "a", shift: true) { link.press(.apDisconnect) },
+            Shortcut(menu: "Autopilot", title: "FD", key: "f", keyLabel: "f", shift: false) { if !link.isOn(.autopilot) { link.press(.flightDirector) } },
+            Shortcut(menu: "Autopilot", title: "Yaw damper", key: "y", keyLabel: "y", shift: false) { link.press(.yawDamper) },
+            Shortcut(menu: "Autopilot", title: "Level (LVL)", key: "l", keyLabel: "l", shift: false) { link.levelFlight() },
+            Shortcut(menu: "Autopilot", title: "HDG", key: "g", keyLabel: "g", shift: false) { link.press(.heading) },
+            Shortcut(menu: "Autopilot", title: "NAV", key: "n", keyLabel: "n", shift: false) { link.press(.nav) },
+            Shortcut(menu: "Autopilot", title: "APR", key: "p", keyLabel: "p", shift: false) { link.press(.approach) },
+            Shortcut(menu: "Autopilot", title: "ALT", key: "t", keyLabel: "t", shift: false) { link.press(.altitude) },
+            Shortcut(menu: "Autopilot", title: "VS", key: "v", keyLabel: "v", shift: false) {
                 if !link.isOn(.vsMode, 2), let vs = link.values[.verticalSpeed] {
                     link.set(.selectedVerticalSpeed, to: (vs / 100).rounded() * 100)
                 }
                 link.press(.verticalSpeed)
-            }
-            item("IAS", "i") {
+            },
+            Shortcut(menu: "Autopilot", title: "IAS", key: "i", keyLabel: "i", shift: false) {
                 if !link.isOn(.speedMode, 2), let ias = link.values[.airspeed], ias > 40 {
                     link.set(.selectedAirspeed, to: ias.rounded())
                 }
                 link.press(.indicatedAirspeed)
-            }
-            item("VNAV", "b") { navigator.toggleVNAV() }
-            item("TO/GA (Go-Around)", "o") { link.press(.goAround) }
-            item("Ident", "d") { link.press(.ident) }
-        }
+            },
+            Shortcut(menu: "Autopilot", title: "VNAV", key: "b", keyLabel: "b", shift: false) { navigator.toggleVNAV() },
+            Shortcut(menu: "Autopilot", title: "TO/GA (Go-Around)", key: "o", keyLabel: "o", shift: false) { link.press(.goAround) },
+            Shortcut(menu: "Autopilot", title: "Ident", key: "d", keyLabel: "d", shift: false) { link.press(.ident) },
+        ]
     }
 
-    /// Every shortcut uses Option, so plain typing in a text box is left alone.
-    private func item(_ title: String, _ key: KeyEquivalent, shift: Bool = false,
-                      action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .keyboardShortcut(key, modifiers: shift ? [.option, .shift] : .option)
+    var body: some Commands {
+        CommandMenu("Knobs") {
+            ForEach(shortcuts.filter { $0.menu == "Knobs" }) { s in
+                Button(s.title, action: s.action)
+                    .keyboardShortcut(s.key, modifiers: s.shift ? [.option, .shift] : .option)
+            }
+        }
+        CommandMenu("Autopilot") {
+            ForEach(shortcuts.filter { $0.menu == "Autopilot" }) { s in
+                Button(s.title, action: s.action)
+                    .keyboardShortcut(s.key, modifiers: s.shift ? [.option, .shift] : .option)
+            }
+        }
     }
 }

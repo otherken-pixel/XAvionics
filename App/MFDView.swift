@@ -685,9 +685,15 @@ struct MFDView: View {
     // MARK: - Charts and system
 
     private var charts: some View {
-        ChartsView(airports: navigator.planAirports,
-                   preferredProcedure: navigator.loadedProcedureName,
-                   groundSpeed: values[.groundSpeed] ?? 0)
+        let ownship: GeoPoint? = {
+            guard isLive, let lat = values[.latitude], let lon = values[.longitude] else { return nil }
+            return GeoPoint(lat: lat, lon: lon)
+        }()
+        return ChartsView(airports: navigator.planAirports,
+                          preferredProcedure: navigator.loadedProcedureName,
+                          groundSpeed: values[.groundSpeed] ?? 0,
+                          ownship: ownship,
+                          trueHeading: values[.trueHeading] ?? values[.heading])
             .padding(10)
     }
 

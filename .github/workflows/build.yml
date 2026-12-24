@@ -7,4 +7,5 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: xcodebuild -project XPlaneAvionics.xcodeproj -target XPlaneAvionics -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
+      - run: xcodebuild -project XAvionics.xcodeproj -scheme XAvionics -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
+      - run: xcodebuild -project XAvionics.xcodeproj -scheme XAvionics -destination 'platform=iOS Simulator,name=iPad (10th generation)' CODE_SIGNING_ALLOWED=NO test

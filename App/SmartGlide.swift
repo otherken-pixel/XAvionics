@@ -23,9 +23,9 @@ final class SmartGlide: ObservableObject {
     @Published private(set) var candidates: [Candidate] = []
     @Published private(set) var ringPoints: [GeoPoint] = []
 
-    /// Cirrus SR22 G1 best glide constants
-    private let vgKt = 88.0
-    private let glideRatio = 9.6 // ~1.58 NM per 1,000 ft AGL still air
+    /// Active aircraft profile best-glide constants (defaults to SR22 G1: 88 kt, 9.6:1).
+    private var vgKt: Double { Double(AircraftProfile.current.vg) }
+    private var glideRatio: Double { AircraftProfile.current.glideRatio }
 
     private init() {}
 

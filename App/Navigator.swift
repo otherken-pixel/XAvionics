@@ -33,35 +33,35 @@ func approachMode(_ leg: LegInfo?) -> String {
 /// The GPS navigator. It flies the flight plan and drives X-Plane's GPS needles.
 @MainActor
 final class Navigator: ObservableObject {
-    @Published private(set) var plan: [Waypoint] = []
+    @Published var plan: [Waypoint] = []
     /// Index in `plan` of the waypoint being flown to.
-    @Published private(set) var active: Int?
+    @Published var active: Int?
     /// A Direct-To waypoint that is not in the flight plan.
-    @Published private(set) var offPlan: Waypoint?
-    @Published private(set) var obsCourse: Double?  // magnetic; sequencing is suspended
+    @Published var offPlan: Waypoint?
+    @Published var obsCourse: Double?  // magnetic; sequencing is suspended
     @Published private(set) var guidance: Guidance?
     @Published private(set) var database = NavDatabase.none
     @Published private(set) var isLoading = true
 
     /// Sequencing is held: at the missed approach point, a hold or vectors.
-    @Published private(set) var suspended = false
+    @Published var suspended = false
     /// What the pilot needs to do next.
-    @Published private(set) var message: String?
+    @Published var message: String?
 
     /// Vectors to final is active ("vtf").
-    @Published private(set) var isVectored = false
+    @Published var isVectored = false
     /// The pop-up shown on reaching the missed approach point.
     @Published var missedPrompt = false
     /// Pop-up asking whether to fly a published Hold-in-Lieu of Procedure Turn (HILPT).
     @Published var hilptPrompt = false
-    private var hilptDeclinedIndex: Int?
+    var hilptDeclinedIndex: Int?
     /// Missed approach was activated early: sequence through the missed approach
     /// point without suspending.
-    private var missedArmed = false
+    var missedArmed = false
     /// The hold or procedure turn being flown.
-    @Published private(set) var pattern: Pattern?
+    @Published var pattern: Pattern?
     /// The CDI switches to the localizer by itself once per approach.
-    private var switchedToVLOC = false
+    var switchedToVLOC = false
     /// Garmin GTN System -> CDI Setup -> Auto-Switch GPS to VLOC.
     @Published var cdiAutoSwitch: Bool {
         didSet { UserDefaults.standard.set(cdiAutoSwitch, forKey: "cdiAutoSwitch") }
@@ -93,10 +93,10 @@ final class Navigator: ObservableObject {
     /// True when this device is a Companion synced to a Master device (suppresses X-Plane GPS override).
     var isCompanionSlave = false
     /// Where the active leg starts after a Direct-To.
-    private var origin: GeoPoint?
-    private weak var link: XPlaneLink?
+    var origin: GeoPoint?
+    weak var link: XPlaneLink?
     private var timer: Timer?
-    private var overriding = false
+    var overriding = false
     private var lastSlewedCourse: Double?
 
     init() {
@@ -626,157 +626,13 @@ final class Navigator: ObservableObject {
         update()
     }
 
-    // MARK: - Procedures
-
-    /// Puts a procedure into the flight plan, replacing one of the same kind.
-    /// Returns the index of its first waypoint.
-    @discardableResult
-    func load(_ legs: [Waypoint], kind: ProcedureKind, airport: Waypoint) -> Int {
-        let target = self.target
-        plan.removeAll { $0.leg?.kind == kind }
-        var start: Int
-        switch kind {
-        case .departure:
-            if plan.first?.ident != airport.ident { plan.insert(airport, at: 0) }
-            start = 1
-        case .arrival:
-            start = plan.firstIndex { $0.leg?.kind == .approach }
-                ?? plan.lastIndex { $0.ident == airport.ident && $0.type == "A" } ?? plan.count
-        case .approach:
-            // The approach ends at the runway, so the airport itself comes out.
-            if plan.count > 1, plan.last?.ident == airport.ident { plan.removeLast() }
-            start = plan.count
-        }
-        plan.insert(contentsOf: legs, at: start)
-        if let target, let index = plan.firstIndex(of: target) {
-            active = index
-            offPlan = nil
-        } else if active != nil {
-            stop()
-        }
-        save()
-        if kind != .approach { activatePlan() }
-        return start
-    }
-
-    func activateProcedure(at start: Int) {
-        guard plan.indices.contains(start) else { return }
-        switchedToVLOC = false
-        missedArmed = false
-        hilptDeclinedIndex = nil
-        directTo(plan[start])
-    }
-
-    func removeProcedure(_ kind: ProcedureKind) {
-        if target?.leg?.kind == kind { stop() }
-        let target = self.target
-        plan.removeAll { $0.leg?.kind == kind }
-        if let target, active != nil { active = plan.firstIndex(of: target) }
-        save()
-    }
-
-    var hasApproach: Bool { plan.contains { $0.leg?.kind == .approach } }
-    var approachStart: Int? { plan.firstIndex { $0.leg?.kind == .approach } }
-
-    /// Pilot confirmed flying the Hold-in-Lieu of Procedure Turn.
-    func acceptHILPT() {
-        hilptPrompt = false
-    }
-
-    /// Pilot chose "NoPT / Continue" on the HILPT prompt: skip the course reversal and sequence inbound.
-    func skipHILPT() {
-        hilptPrompt = false
-        if let active { hilptDeclinedIndex = active }
-    }
-
-    /// GTN pilot guide: activated early, guidance stays on the final approach
-    /// course to the missed approach point and then sequences on by itself.
-    /// Automatically switches CDI from VLOC back to GPS!
-    func activateMissed() {
-        guard let index = plan.firstIndex(where: { $0.leg?.missed == true }) else { return }
-        missedPrompt = false
-        // Garmin GTN Xi automatically switches CDI back to GPS on Missed Approach activation.
-        if Int(liveValues[.source] ?? 2) != 2 {
-            command(.source, 2)
-        }
-        if let current = active, current < index, plan[current].leg?.kind == .approach, !suspended {
-            missedArmed = true
-        } else if suspended && target?.leg?.role == .map {
-            unsuspend()
-        } else {
-            offPlan = nil
-            obsCourse = nil
-            suspended = false
-            sequence(to: index)
-            update()
-        }
-    }
-
-    /// Called when the pilot presses TO/GA on the GFC 500 / yoke.
-    /// On a real GTN Xi + GFC 500, pressing TO/GA during an approach activates/unsuspends
-    /// the missed approach and switches CDI back to GPS.
-    func handleGoAround() {
-        guard hasApproach else { return }
-        if target?.leg?.kind == .approach || suspended || missedPrompt {
-            activateMissed()
-        }
-    }
-
-    /// Join the final approach course outside the final approach fix.
-    func vectorsToFinal(from start: Int) {
-        guard let faf = plan.indices.first(where: { $0 >= start && plan[$0].leg?.role == .faf }) else { return }
-        offPlan = nil
-        obsCourse = nil
-        origin = nil
-        suspended = false
-        switchedToVLOC = false
-        missedArmed = false
-        hilptPrompt = false
-        pattern = nil
-        isVectored = true
-        active = faf
-        update()
-    }
-
-    /// The UNSUSP key: let sequencing carry on.
-    func unsuspend() {
-        missedPrompt = false
-        suspended = false
-        // In a hold, sequencing carries on at the next crossing of the fix.
-        if pattern != nil { return update() }
-        if let index = active, index + 1 < plan.count { sequence(to: index + 1) }
-        update()
-    }
-
-    private func sequence(to index: Int) {
-        pattern = nil
-        isVectored = false
-        origin = plan[index].leg?.direct == true ? position : nil
-        active = index
-        if let directIdx = vnavDirectTargetIndex, index > directIdx {
-            vnavDirectTargetIndex = nil
-            vnavDirectAngle = nil
-        }
-    }
-
-    /// Hands the GPS needles back to X-Plane.
-    func release() {
-        guard overriding else { return }
-        link?.write("sim/operation/override/override_gps", 0)
-        overriding = false
-    }
-
-    private func save() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(plan), forKey: "plan")
-    }
-
     // MARK: - Guidance
 
     private func start(of index: Int) -> GeoPoint? {
         origin ?? (index > 0 ? plan[index - 1].point : nil)
     }
 
-    private func update() {
+    func update() {
         defer { refreshAdvisories() }
         if selfTest { return driveSelfTest() }
         guard let link, let position, let to = target else {

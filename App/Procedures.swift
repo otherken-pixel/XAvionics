@@ -368,12 +368,12 @@ struct AirportProcedures {
                 }
             }
 
-            // Arcs become a string of points, so they can be flown as short legs.
+            // Arcs (AF DME arc / RF constant-radius turn) become smooth 5° curve segments with fly-by turn anticipation.
             if let start = result.last?.point, path == "AF" || path == "RF" {
                 for point in arc(from: start, to: fix.point, row: row, database: database) {
                     var step = LegInfo(kind: kind, name: title)
                     step.missed = missed
-                    step.flyOver = true
+                    step.flyOver = false
                     result.append(made("ARC", point, step))
                 }
             }
@@ -411,12 +411,15 @@ struct AirportProcedures {
         Waypoint(ident: ident, type: "F", lat: point.lat, lon: point.lon, region: airport.region, leg: info)
     }
 
-    /// Points every 10° between the two ends of a DME arc (AF) or constant radius turn (RF).
+    /// Points every 5° between the two ends of a DME arc (AF) or constant-radius turn (RF).
     private func arc(from: GeoPoint, to: GeoPoint, row: [String], database: NavDatabase) -> [GeoPoint] {
         let right = row[9] == "R"
         let center: GeoPoint
         if row[11] == "AF", let navaid = database.fix(row[13], region: row[14], near: airport.point) {
             center = navaid.point
+        } else if row[11] == "RF", row.count > 31, !row[30].isEmpty,
+                  let centerFix = database.fix(row[30], region: row[31], near: airport.point) {
+            center = centerFix.point
         } else if let radius = Double(row[17]).map({ $0 / 1000 }), radius > 0 {
             let chord = from.distance(to: to)
             let middle = from.moved(chord / 2, course: from.bearing(to: to))
@@ -425,10 +428,17 @@ struct AirportProcedures {
         } else {
             return []
         }
+        return Self.arcPoints(from: from, to: to, center: center, right: right, stepDeg: 5.0)
+    }
+
+    /// Generates intermediate points along a circular arc from `from` to `to` around `center`.
+    static func arcPoints(from: GeoPoint, to: GeoPoint, center: GeoPoint,
+                          right: Bool, stepDeg: Double = 5.0) -> [GeoPoint] {
         let first = center.bearing(to: from), last = center.bearing(to: to)
         let sweep = normalized(right ? last - first : first - last)
+        guard sweep > stepDeg && sweep < 355 else { return [] }
         let radius = center.distance(to: from), end = center.distance(to: to)
-        return stride(from: 10.0, to: sweep - 4, by: 10).map { turned in
+        return stride(from: stepDeg, to: sweep - stepDeg * 0.4, by: stepDeg).map { turned in
             center.moved(radius + (end - radius) * turned / sweep,
                          course: first + (right ? turned : -turned))
         }

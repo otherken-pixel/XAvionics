@@ -20,34 +20,34 @@ struct PFDView: View {
     let set: (DataRef, Double) -> Void
 
     // SR22 G1 POH V-speed defaults (editable in PFD Menu and Settings)
-    @AppStorage("vr") private var vr = 70
-    @AppStorage("vx") private var vx = 78
-    @AppStorage("vy") private var vy = 101
-    @AppStorage("vg") private var vg = 88
-    @AppStorage("vref") private var vref = 80
-    @AppStorage("minimums") private var minimums = 0
-    @AppStorage("minimumsRA") private var minimumsRA = false
-    @AppStorage("pfdSkyPointer") private var skyPointer = true
-    @AppStorage("pfdTwoCueFD") private var twoCueFD = false
-    @AppStorage("pfdHsiArc") private var hsiArc = false
-    @AppStorage("pfdHsiMap") private var hsiMap = false
-    @AppStorage("pfdBaroHpa") private var baroHpa = false
-    @AppStorage("pfdWindStyle") private var windStyle = 1 // 1: arrow+spd+dir, 2: head/xwind, 3: off
-    @AppStorage("pfdReversionary") private var reversionary = false
-    @AppStorage("displayBrightness") private var brightness = 1.0
-    @AppStorage("pfdSvtEnabled") private var svtEnabled = true
-    @AppStorage("pfdSvtTaws") private var svtTaws = true
-    @AppStorage("pfdSvtRunways") private var svtRunways = true
-    @AppStorage("pfdSvtSigns") private var svtSigns = true
-    @AppStorage("pfdSvtPathways") private var svtPathways = true
-    @AppStorage("pfdSvtFpm") private var svtFpm = true
-    @AppStorage("pfdSvtHorizonHdg") private var svtHorizonHdg = true
-    @AppStorage("pfdSvtTraffic") private var svtTraffic = true
-    @AppStorage("pfdInsetMap") private var insetMap = false
+    @AppStorage("vr") var vr = 70
+    @AppStorage("vx") var vx = 78
+    @AppStorage("vy") var vy = 101
+    @AppStorage("vg") var vg = 88
+    @AppStorage("vref") var vref = 80
+    @AppStorage("minimums") var minimums = 0
+    @AppStorage("minimumsRA") var minimumsRA = false
+    @AppStorage("pfdSkyPointer") var skyPointer = true
+    @AppStorage("pfdTwoCueFD") var twoCueFD = false
+    @AppStorage("pfdHsiArc") var hsiArc = false
+    @AppStorage("pfdHsiMap") var hsiMap = false
+    @AppStorage("pfdBaroHpa") var baroHpa = false
+    @AppStorage("pfdWindStyle") var windStyle = 1 // 1: arrow+spd+dir, 2: head/xwind, 3: off
+    @AppStorage("pfdReversionary") var reversionary = false
+    @AppStorage("displayBrightness") var brightness = 1.0
+    @AppStorage("pfdSvtEnabled") var svtEnabled = true
+    @AppStorage("pfdSvtTaws") var svtTaws = true
+    @AppStorage("pfdSvtRunways") var svtRunways = true
+    @AppStorage("pfdSvtSigns") var svtSigns = true
+    @AppStorage("pfdSvtPathways") var svtPathways = true
+    @AppStorage("pfdSvtFpm") var svtFpm = true
+    @AppStorage("pfdSvtHorizonHdg") var svtHorizonHdg = true
+    @AppStorage("pfdSvtTraffic") var svtTraffic = true
+    @AppStorage("pfdInsetMap") var insetMap = false
 
-    @ObservedObject private var terrain = TerrainStore.shared
-    @ObservedObject private var audio = CockpitAudio.shared
-    @State private var runways = RunwayDatabase.empty
+    @ObservedObject var terrain = TerrainStore.shared
+    @ObservedObject var audio = CockpitAudio.shared
+    @State var runways = RunwayDatabase.empty
 
     @State private var leftSetsCourse = false
     @State private var rightMode = RightKnob.baro
@@ -59,10 +59,10 @@ struct PFDView: View {
     @State private var dragOuter = false
 
     // Direct-touch keypad & PFD Menu overlays
-    private enum KeypadKind: Equatable { case hdg, crs, alt, baro, min }
-    @State private var keypad: KeypadKind?
-    @State private var keypadText = ""
-    @State private var showMenu = false
+    enum KeypadKind: Equatable { case hdg, crs, alt, baro, min }
+    @State var keypad: KeypadKind?
+    @State var keypadText = ""
+    @State var showMenu = false
 
     // Smoothed airspeed trend & alert/capture tracking
     @State private var prevSpeed: Double?
@@ -78,7 +78,7 @@ struct PFDView: View {
     @State private var fiveHundredAnnounced = false
     @State private var vtrackAnnounced = false
 
-    private static let size = CGSize(width: 1180, height: 820)
+    static let size = CGSize(width: 1180, height: 820)
     private static let leftKnob = CGPoint(x: 96, y: 760)
     private static let rightKnob = CGPoint(x: 1084, y: 760)
 
@@ -306,7 +306,7 @@ struct PFDView: View {
         hypot(point.x - center.x, point.y - center.y) < 58
     }
 
-    private func centerCourseToStation() {
+    func centerCourseToStation() {
         let src = Int(values[.source] ?? 2)
         if src == 2 {
             // In GPS mode, centering CRS requires OBS; enable/sync OBS to bearing to active waypoint.
@@ -637,320 +637,6 @@ struct PFDView: View {
         if let cam, svtFpm {
             drawFlightPathMarker(context, cam: cam)
         }
-    }
-
-    // MARK: - Garmin G500 TXi SVT Conformal Overlays
-
-    private func drawSVTRunways(_ context: GraphicsContext, cam: SVTCamera) {
-        let nearby = runways.nearby(cam.position, radiusNM: 14)
-        guard !nearby.isEmpty else { return }
-        let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
-
-        for rwy in nearby {
-            let isDest = rwy.airport == destApt
-            let elevFt = rwy.elevationFt + 3.0 // slight lift so crisp above DEM triangles
-            let p1 = cam.enu(of: rwy.p1, altitudeFt: elevFt)
-            let p2 = cam.enu(of: rwy.p2, altitudeFt: elevFt)
-            let axis = p2 - p1
-            let horizLen = hypot(axis.x, axis.z)
-            guard horizLen > 50 else { continue }
-            // Perpendicular right unit vector in horizontal plane
-            let halfWidM = max(12.0, rwy.widthFt * 0.3048 * 0.5)
-            let perp = SIMD3<Double>(-axis.z / horizLen, 0, axis.x / horizLen) * halfWidM
-
-            guard let c1 = cam.projectENU(p1 - perp),
-                  let c2 = cam.projectENU(p1 + perp),
-                  let c3 = cam.projectENU(p2 + perp),
-                  let c4 = cam.projectENU(p2 - perp) else { continue }
-
-            var poly = Path()
-            poly.move(to: c1.screen)
-            poly.addLine(to: c2.screen)
-            poly.addLine(to: c3.screen)
-            poly.addLine(to: c4.screen)
-            poly.closeSubpath()
-
-            context.fill(poly, with: .color(Color(white: 0.14).opacity(0.88)))
-            context.stroke(poly, with: .color(isDest ? cyan : .white), lineWidth: isDest ? 2.2 : 1.5)
-
-            // Centerline & extended final approach centerline for destination airport runways
-            if let mid1 = cam.projectENU(p1), let mid2 = cam.projectENU(p2) {
-                var cl = Path()
-                cl.move(to: mid1.screen)
-                cl.addLine(to: mid2.screen)
-                context.stroke(cl, with: .color(.white.opacity(0.8)),
-                               style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
-            }
-            if isDest {
-                let unitAxis = SIMD3<Double>(axis.x / horizLen, 0, axis.z / horizLen)
-                let ext1 = p1 - unitAxis * 5500.0 // ~3 NM extended centerline from end 1
-                let ext2 = p2 + unitAxis * 5500.0 // ~3 NM extended centerline from end 2
-                if let a = cam.projectENU(ext1), let b = cam.projectENU(p1) {
-                    var ext = Path()
-                    ext.move(to: a.screen); ext.addLine(to: b.screen)
-                    context.stroke(ext, with: .color(cyan.opacity(0.65)),
-                                   style: StrokeStyle(lineWidth: 1.5, dash: [10, 8]))
-                }
-                if let a = cam.projectENU(ext2), let b = cam.projectENU(p2) {
-                    var ext = Path()
-                    ext.move(to: a.screen); ext.addLine(to: b.screen)
-                    context.stroke(ext, with: .color(cyan.opacity(0.65)),
-                                   style: StrokeStyle(lineWidth: 1.5, dash: [10, 8]))
-                }
-            }
-        }
-    }
-
-    private func drawSVTAirportSigns(_ context: GraphicsContext, cam: SVTCamera) {
-        let airports = navigator.database.nearby(cam.position, radius: 15)
-            .filter { $0.type == "A" }
-            .sorted { cam.position.distance(to: $0.point) < cam.position.distance(to: $1.point) }
-            .prefix(10)
-
-        var placed: [CGPoint] = []
-        let activeDest = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
-
-        for apt in airports {
-            let elevFt = runways.elevations[apt.ident]
-                ?? terrain.elevationMeters(lat: apt.lat, lon: apt.lon).map { Double($0) * 3.28084 }
-                ?? 0
-            guard let base = cam.project(apt.point, altitudeFt: elevFt + 5),
-                  let top = cam.project(apt.point, altitudeFt: elevFt + 650) else { continue }
-            let pt = top.screen
-            // Keep signposts inside the attitude viewport and clear of airspeed/altitude tapes
-            guard pt.x > 290, pt.x < 860, pt.y > 46, pt.y < 340 else { continue }
-            if placed.contains(where: { abs($0.x - pt.x) < 62 && abs($0.y - pt.y) < 24 }) { continue }
-            placed.append(pt)
-
-            let highlight = apt.ident == activeDest
-            line(context, CGPoint(x: pt.x, y: pt.y + 10), base.screen,
-                 width: 1.2, color: (highlight ? magenta : cyan).opacity(0.75))
-
-            let tagRect = CGRect(x: pt.x - 28, y: pt.y - 10, width: 56, height: 20)
-            fill(context, tagRect, Color.black.opacity(0.72))
-            context.stroke(Path(tagRect), with: .color(highlight ? magenta : cyan), lineWidth: 1.2)
-            text(context, apt.ident, at: pt, size: 12, color: highlight ? magenta : cyan)
-        }
-    }
-
-    private func drawSVTPathways(_ context: GraphicsContext, cam: SVTCamera) {
-        guard let g = navigator.guidance, !navigator.suspended else { return }
-        let trueCourse = normalized(g.course + navigator.variation)
-        let isApproach = g.to.leg?.kind == .approach && g.to.leg?.missed != true
-        let courseRad = trueCourse.radians
-        let dirHoriz = SIMD3<Double>(sin(courseRad), 0, cos(courseRad))
-        let rightVec = SIMD3<Double>(cos(courseRad), 0, -sin(courseRad))
-
-        // Target altitude along the pathway: glidepath/VNAV target or selected altitude
-        let targetAltFt: Double = {
-            if let legAlt = g.to.leg?.altitude { return legAlt }
-            if let v = navigator.vertical { return v.altitude }
-            return values[.selectedAltitude] ?? (cam.altitudeMeters * 3.28084)
-        }()
-        let glideDeg = g.to.leg?.glidepath ?? (navigator.vertical != nil ? navigator.vnavAngle : 0.0)
-
-        // Anchor pathway laterally to the active leg track passing through g.to
-        let toENU = cam.enu(of: g.to.point, altitudeFt: targetAltFt)
-        let alongDistM = toENU.x * dirHoriz.x + toENU.z * dirHoriz.z
-        let crossM = toENU.x * rightVec.x + toENU.z * rightVec.z
-        guard alongDistM > 180 else { return }
-
-        let halfW: Double = isApproach ? 42.0 : 95.0
-        let halfH: Double = isApproach ? 24.0 : 52.0
-        let distancesNM: [Double] = isApproach ? [0.4, 0.8, 1.3, 1.9, 2.6] : [0.6, 1.3, 2.1, 3.0, 4.0]
-
-        for (i, dNM) in distancesNM.enumerated() {
-            let aheadM = dNM * 1852.0
-            guard aheadM < alongDistM else { continue }
-            let remainingM = alongDistM - aheadM
-            let boxAltFt: Double = {
-                if glideDeg > 0.2 {
-                    let climbFt = remainingM * tan(glideDeg.radians) * 3.28084
-                    let selAlt = values[.selectedAltitude] ?? 99_999
-                    return min(targetAltFt + climbFt, isApproach ? targetAltFt + climbFt : max(targetAltFt, selAlt))
-                }
-                return values[.selectedAltitude] ?? (cam.altitudeMeters * 3.28084)
-            }()
-
-            let centerENU = dirHoriz * aheadM + rightVec * crossM
-                + SIMD3<Double>(0, boxAltFt * 0.3048 - cam.altitudeMeters, 0)
-
-            guard let tl = cam.projectENU(centerENU - rightVec * halfW + SIMD3<Double>(0, halfH, 0)),
-                  let tr = cam.projectENU(centerENU + rightVec * halfW + SIMD3<Double>(0, halfH, 0)),
-                  let br = cam.projectENU(centerENU + rightVec * halfW - SIMD3<Double>(0, halfH, 0)),
-                  let bl = cam.projectENU(centerENU - rightVec * halfW - SIMD3<Double>(0, halfH, 0)) else { continue }
-
-            let alpha = max(0.28, 0.90 - Double(i) * 0.14)
-            let boxColor = magenta.opacity(alpha)
-            // Garmin SVT Pathways: open corner brackets for a clean, uncluttered Highway-in-the-Sky
-            drawPathwayBracket(context, corner: tl.screen, a: tr.screen, b: bl.screen, color: boxColor)
-            drawPathwayBracket(context, corner: tr.screen, a: tl.screen, b: br.screen, color: boxColor)
-            drawPathwayBracket(context, corner: br.screen, a: bl.screen, b: tr.screen, color: boxColor)
-            drawPathwayBracket(context, corner: bl.screen, a: br.screen, b: tl.screen, color: boxColor)
-        }
-    }
-
-    private func drawPathwayBracket(_ context: GraphicsContext, corner: CGPoint,
-                                    a: CGPoint, b: CGPoint, color: Color) {
-        let p1 = CGPoint(x: corner.x + (a.x - corner.x) * 0.26, y: corner.y + (a.y - corner.y) * 0.26)
-        let p2 = CGPoint(x: corner.x + (b.x - corner.x) * 0.26, y: corner.y + (b.y - corner.y) * 0.26)
-        var path = Path()
-        path.move(to: p1)
-        path.addLine(to: corner)
-        path.addLine(to: p2)
-        context.stroke(path, with: .color(color), lineWidth: 2.2)
-    }
-
-    private func drawSVTHorizonHeading(_ context: GraphicsContext, cam: SVTCamera) {
-        let variation = navigator.variation
-        for magDeg in stride(from: 0, to: 360, by: 10) {
-            let trueBrg = normalized(Double(magDeg) + variation)
-            guard let pt = cam.projectDirection(trueBearing: trueBrg, elevationDeg: 0),
-                  pt.x > 260, pt.x < 890, pt.y > 52, pt.y < 365 else { continue }
-            let major = magDeg % 30 == 0
-            line(context, CGPoint(x: pt.x, y: pt.y - (major ? 7 : 4)),
-                 CGPoint(x: pt.x, y: pt.y + 2), width: major ? 1.8 : 1.1, color: .white.opacity(0.9))
-            if major {
-                let label = String(format: "%03d", magDeg == 0 ? 360 : magDeg)
-                text(context, label, at: CGPoint(x: pt.x, y: pt.y - 16), size: 12, color: .white.opacity(0.92))
-            }
-        }
-    }
-
-    private func drawFlightPathMarker(_ context: GraphicsContext, cam: SVTCamera) {
-        guard let gs = values[.groundSpeed], gs > 30 else { return }
-        let vsFpm = values[.verticalSpeed] ?? 0
-        let gsFpm = gs * 101.2686 // 1 kt = 101.2686 ft/min
-        let fpaDeg = atan2(vsFpm, gsFpm) * 180.0 / .pi
-        let trackMag = values[.groundTrack] ?? values[.heading] ?? 0
-        let trackTrue = normalized(trackMag + navigator.variation)
-        guard let rawPt = cam.projectDirection(trueBearing: trackTrue, elevationDeg: fpaDeg) else { return }
-        let pt = CGPoint(x: max(300, min(860, rawPt.x)), y: max(68, min(338, rawPt.y)))
-
-        // Draw crisp black backing then Garmin green FPM symbol (circle + wings + vertical tail)
-        for (color, width) in [(Color.black.opacity(0.75), 5.0), (green, 2.6)] {
-            context.stroke(Path(ellipseIn: CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20)),
-                           with: .color(color), lineWidth: width)
-            line(context, CGPoint(x: pt.x - 24, y: pt.y), CGPoint(x: pt.x - 10, y: pt.y), width: width, color: color)
-            line(context, CGPoint(x: pt.x + 10, y: pt.y), CGPoint(x: pt.x + 24, y: pt.y), width: width, color: color)
-            line(context, CGPoint(x: pt.x, y: pt.y - 10), CGPoint(x: pt.x, y: pt.y - 21), width: width, color: color)
-        }
-    }
-
-    /// Conformal 3D TCAS traffic targets in Synthetic Vision (amber TA, cyan proximate, white other).
-    private func drawSVTTraffic(_ context: GraphicsContext, cam: SVTCamera) {
-        let myAltFt = cam.altitudeMeters * 3.28084
-        for target in traffic.values where target.isThere {
-            let distNM = cam.position.distance(to: target.point)
-            guard distNM > 0.05, distNM <= 15.0 else { continue }
-            let tAltFt = target.elevation * 3.28084
-            guard let proj = cam.project(target.point, altitudeFt: tAltFt) else { continue }
-            let pt = proj.screen
-            guard pt.x > 260, pt.x < 890, pt.y > 50, pt.y < 360 else { continue }
-
-            let relFt = tAltFt - myAltFt
-            let isTA = distNM < 3.0 && abs(relFt) < 1000
-            let isProx = distNM < 6.0 && abs(relFt) < 1200
-            let sz: Double = max(6, min(14, 16 - distNM * 0.7))
-
-            if isTA {
-                let circle = Path(ellipseIn: CGRect(x: pt.x - sz, y: pt.y - sz, width: sz * 2, height: sz * 2))
-                context.fill(circle, with: .color(amber))
-                context.stroke(circle, with: .color(.black), lineWidth: 1.5)
-            } else {
-                var diamond = Path()
-                diamond.addLines([
-                    CGPoint(x: pt.x, y: pt.y - sz), CGPoint(x: pt.x + sz, y: pt.y),
-                    CGPoint(x: pt.x, y: pt.y + sz), CGPoint(x: pt.x - sz, y: pt.y)
-                ])
-                diamond.closeSubpath()
-                if isProx {
-                    context.fill(diamond, with: .color(cyan))
-                    context.stroke(diamond, with: .color(.black), lineWidth: 1.2)
-                } else {
-                    context.fill(diamond, with: .color(.black.opacity(0.55)))
-                    context.stroke(diamond, with: .color(.white), lineWidth: 1.8)
-                }
-            }
-            let hundreds = Int((relFt / 100.0).rounded())
-            let arrow = target.verticalSpeed > 500 ? "↑" : (target.verticalSpeed < -500 ? "↓" : "")
-            let tag = String(format: "%+03d%@", hundreds, arrow)
-            text(context, tag, at: CGPoint(x: pt.x, y: pt.y - sz - 9), size: 11,
-                 color: isTA ? amber : isProx ? cyan : .white)
-        }
-    }
-
-    /// 3D FAA Obstacle Towers in Synthetic Vision (amber within 1000 ft, red within 100 ft / above).
-    private func drawSVTObstacles(_ context: GraphicsContext, cam: SVTCamera) {
-        let obs = ObstacleDatabase.Store.shared.database.nearby(cam.position, radiusNM: 10, minAGL: 300)
-        guard !obs.isEmpty else { return }
-        let myAltFt = cam.altitudeMeters * 3.28084
-        for o in obs.prefix(25) {
-            let baseFt = o.mslFt - o.aglFt
-            guard let base = cam.project(o.point, altitudeFt: baseFt),
-                  let top = cam.project(o.point, altitudeFt: o.mslFt) else { continue }
-            let relFt = o.mslFt - myAltFt
-            let col: Color = relFt >= -100 ? .red : relFt >= -1000 ? amber : Color(white: 0.78)
-            line(context, base.screen, top.screen, width: 2.0, color: col)
-            let cap = Path(ellipseIn: CGRect(x: top.screen.x - 3, y: top.screen.y - 3, width: 6, height: 6))
-            context.fill(cap, with: .color(col))
-        }
-    }
-
-    /// Authentic Garmin G500 TXi lower-left PFD Inset Mini-Map (active route, airports, traffic).
-    private func drawInsetMap(_ context: GraphicsContext) {
-        guard let ship = navigator.position else { return }
-        let rect = CGRect(x: 16, y: 534, width: 186, height: 158)
-        fill(context, rect, Color.black.opacity(0.84))
-        context.stroke(Path(rect), with: .color(Color(white: 0.45)), lineWidth: 1.5)
-
-        var clipped = context
-        clipped.clip(to: Path(rect))
-        let rangeNM = 15.0
-        let anchor = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.68)
-        let hdgTrue = values[.trueHeading] ?? 0
-        let proj = Projection(middle: ship, anchor: anchor, scale: (rect.height * 0.55) / rangeNM, rotation: hdgTrue)
-
-        // Range ring
-        let ringR = rect.height * 0.36
-        clipped.stroke(Path(ellipseIn: CGRect(x: anchor.x - ringR, y: anchor.y - ringR, width: ringR * 2, height: ringR * 2)),
-                       with: .color(.white.opacity(0.28)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-
-        // Nearby airports
-        for apt in navigator.database.nearby(ship, radius: 18) where apt.type == "A" {
-            let p = proj.screen(apt.point)
-            guard rect.contains(p) else { continue }
-            clipped.fill(Path(ellipseIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)), with: .color(cyan))
-            text(clipped, apt.ident, at: CGPoint(x: p.x + 18, y: p.y), size: 9, color: cyan)
-        }
-
-        // Active flight plan
-        if navigator.plan.count >= 2 {
-            for i in 1..<navigator.plan.count {
-                let isAct = navigator.active == i && navigator.offPlan == nil
-                line(clipped, proj.screen(navigator.plan[i - 1].point), proj.screen(navigator.plan[i].point),
-                     width: isAct ? 2.4 : 1.4, color: isAct ? magenta : .white.opacity(0.7))
-            }
-        }
-        if let off = navigator.offPlan {
-            line(clipped, anchor, proj.screen(off.point), width: 2.2, color: magenta)
-        }
-
-        // Traffic dots
-        let myAltFt = values[.elevation].map { $0 * 3.28084 } ?? (values[.altitude] ?? 0)
-        for t in traffic.values where t.isThere {
-            let p = proj.screen(t.point)
-            guard rect.contains(p) else { continue }
-            let rel = abs(t.elevation * 3.28084 - myAltFt)
-            let c: Color = ship.distance(to: t.point) < 3 && rel < 1000 ? amber : .white
-            clipped.fill(Path(ellipseIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)), with: .color(c))
-        }
-
-        // Ownship chevron
-        triangle(clipped, CGPoint(x: anchor.x, y: anchor.y - 7),
-                 CGPoint(x: anchor.x - 5, y: anchor.y + 5),
-                 CGPoint(x: anchor.x + 5, y: anchor.y + 5), .white)
-        text(clipped, "INSET 15NM", at: CGPoint(x: rect.minX + 42, y: rect.minY + 11), size: 10, color: cyan)
     }
 
     private func chevron(_ context: GraphicsContext, at y: Double, pointingDown: Bool) {
@@ -1875,245 +1561,22 @@ struct PFDView: View {
         }
     }
 
-    // MARK: - Reversionary EIS Strip (G500 TXi single-screen emergency backup)
-
-    private var reversionaryStrip: some View {
-        HStack {
-            VStack(spacing: 6) {
-                Text("EIS REV").font(.caption2.bold()).foregroundStyle(.yellow)
-                GaugeBar(name: "RPM", value: isLive ? values[.rpm] : nil, range: 0...2700, limit: 2710)
-                GaugeBar(name: "MAN", value: isLive ? values[.manifold] : nil, format: "%.1f", range: 10...31)
-                GaugeBar(name: "GPH", value: isLive ? EngineComputer.gph(values) : nil, format: "%.1f", range: 0...30)
-                GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil, range: 0...250, limit: 240)
-                GaugeBar(name: "OIL PSI", value: isLive ? values[.oilPressure] : nil, range: 0...100)
-                GaugeBar(name: "CHT", value: isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil,
-                         range: 0...500, caution: 420, limit: 460)
-                GaugeBar(name: "FUEL L", value: isLive ? values[.fuelLeft].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...40.5)
-                GaugeBar(name: "FUEL R", value: isLive ? values[.fuelRight].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...40.5)
-                GaugeBar(name: "VOLTS", value: isLive ? values[.volts] : nil, format: "%.1f", range: 0...32, limit: 30)
-            }
-            .padding(8)
-            .frame(width: 120)
-            .background(Color.black.opacity(0.9))
-            .overlay(Rectangle().stroke(Color.gray, lineWidth: 1))
-            Spacer()
-        }
-        .padding(.vertical, 60)
-    }
-
-    // MARK: - G500 TXi Direct-Touch Keypad & PFD Menu
-
-    private func keypadOverlay(_ kind: KeypadKind) -> some View {
-        let title: String
-        switch kind {
-        case .hdg: title = "Selected Heading"
-        case .crs: title = "Selected Course / OBS"
-        case .alt: title = "Selected Altitude (ft)"
-        case .baro: title = baroHpa ? "Baro Setting (hPa)" : "Baro Setting (inHg)"
-        case .min: title = minimumsRA ? "RA Minimums (ft)" : "BARO Minimums (ft)"
-        }
-        return ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { keypad = nil }
-            ScrollView {
-                VStack(spacing: 8) {
-                    Text(title).font(.headline).foregroundStyle(.white)
-                    if kind == .crs && Int(values[.source] ?? 2) == 2 && navigator.obsCourse == nil {
-                        Text("GPS auto-slews DTK · Enable OBS to set manual course")
-                            .font(.caption).foregroundStyle(.yellow).multilineTextAlignment(.center)
-                    }
-                    Text(keypadText.isEmpty ? "____" : keypadText)
-                        .font(.title.bold().monospacedDigit()).foregroundStyle(cyan)
-                    ForEach(["123", "456", "789", ".0⌫"], id: \.self) { row in
-                        HStack(spacing: 6) {
-                            ForEach(row.map { String($0) }, id: \.self) { ch in
-                                Button {
-                                    if ch == "⌫" {
-                                        if !keypadText.isEmpty { keypadText.removeLast() }
-                                    } else if ch == "." {
-                                        if kind == .baro && !baroHpa && !keypadText.contains(".") { keypadText += "." }
-                                    } else if keypadText.count < 6 {
-                                        keypadText += ch
-                                    }
-                                } label: {
-                                    Text(ch).font(.title3.bold())
-                                        .frame(maxWidth: .infinity, minHeight: 38)
-                                        .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 8))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        if kind == .hdg {
-                            padAction("Sync HDG") {
-                                if let h = values[.heading] { set(.headingBug, h.rounded()) }
-                                keypad = nil
-                            }
-                        } else if kind == .crs {
-                            padAction("Center CDI") {
-                                centerCourseToStation()
-                                keypad = nil
-                            }
-                        } else if kind == .alt {
-                            padAction("Sync ALT") {
-                                if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100) }
-                                keypad = nil
-                            }
-                        } else if kind == .baro {
-                            padAction("STD 29.92") {
-                                set(.baro, 29.92)
-                                keypad = nil
-                            }
-                        } else if kind == .min {
-                            padAction(minimumsRA ? "Switch BARO" : "Switch RA") { minimumsRA.toggle() }
-                            padAction("MIN Off") { minimums = 0; keypad = nil }
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        padAction("Cancel") { keypad = nil }
-                        padAction("Enter", accent: cyan) { commitKeypad(kind) }
-                    }
-                }
-                .padding(14)
-            }
-            .frame(maxWidth: 310, maxHeight: 380)
-            .foregroundStyle(.white)
-            .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(cyan.opacity(0.6), lineWidth: 1.5))
-        }
-    }
-
-    private func padAction(_ title: String, accent: Color = .white, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.headline).foregroundStyle(accent)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func commitKeypad(_ kind: KeypadKind) {
-        defer { keypad = nil }
-        guard let val = Double(keypadText) else { return }
-        switch kind {
-        case .hdg: set(.headingBug, wrapped(val))
-        case .crs:
-            let w = wrapped(val)
-            if Int(values[.source] ?? 2) == 2 {
-                if navigator.obsCourse == nil { navigator.toggleOBS() }
-                navigator.setOBSCourse(w)
-            }
-            set(.course, w)
-        case .alt: set(.selectedAltitude, max(0, min(50000, val)))
-        case .baro:
-            if baroHpa {
-                let inHg = val / 33.8639
-                if inHg >= 27.5 && inHg <= 31.5 { set(.baro, inHg) }
-            } else {
-                let normalizedBaro = val > 100 ? val / 100.0 : val
-                if normalizedBaro >= 27.5 && normalizedBaro <= 31.5 { set(.baro, normalizedBaro) }
-            }
-        case .min: minimums = max(0, Int(val))
-        }
-    }
-
-    private var pfdMenuOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.45).ignoresSafeArea().onTapGesture { showMenu = false }
-            HStack {
-                Spacer()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("G500 TXi PFD Menu").font(.headline).foregroundStyle(cyan)
-                            Spacer()
-                            Button("Done") { showMenu = false }.foregroundStyle(.white)
-                        }
-                        menuToggle("HSI Mode: \(hsiArc ? "120° Arc" : "360° Rose")", lit: hsiArc) { hsiArc.toggle() }
-                        menuToggle("HSI Map Overlay", lit: hsiMap) { hsiMap.toggle() }
-                        menuToggle("PFD Inset Mini-Map", lit: insetMap) { insetMap.toggle() }
-                        menuToggle("Cockpit Audio & Voice", lit: audio.enabled) { audio.enabled.toggle() }
-                        menuToggle("Bank Pointer: \(skyPointer ? "Sky (Garmin)" : "Ground")", lit: skyPointer) { skyPointer.toggle() }
-                        menuToggle("Flight Director: \(twoCueFD ? "2-Cue Cross" : "1-Cue V-Bar")", lit: twoCueFD) { twoCueFD.toggle() }
-                        menuToggle("Baro Units: \(baroHpa ? "hPa" : "inHg")", lit: baroHpa) { baroHpa.toggle() }
-                        menuToggle("Wind: \(windStyle == 1 ? "Arrow/Spd" : windStyle == 2 ? "Head/Xwind" : "Off")", lit: windStyle != 3) {
-                            windStyle = windStyle % 3 + 1
-                        }
-                        menuToggle("Reversionary EIS Strip", lit: reversionary) { reversionary.toggle() }
-                        Divider()
-                        Text("Synthetic Vision (SVT)").font(.subheadline).foregroundStyle(cyan)
-                        menuToggle("SVT Terrain", lit: svtEnabled) { svtEnabled.toggle() }
-                        if svtEnabled {
-                            menuToggle("Pathways (HITS)", lit: svtPathways) { svtPathways.toggle() }
-                            menuToggle("3D Runways & Ext CL", lit: svtRunways) { svtRunways.toggle() }
-                            menuToggle("Airport Signposts", lit: svtSigns) { svtSigns.toggle() }
-                            menuToggle("3D Traffic Targets", lit: svtTraffic) { svtTraffic.toggle() }
-                            menuToggle("TAWS Terrain Shading", lit: svtTaws) { svtTaws.toggle() }
-                            menuToggle("Flight Path Marker", lit: svtFpm) { svtFpm.toggle() }
-                            menuToggle("Horizon Heading", lit: svtHorizonHdg) { svtHorizonHdg.toggle() }
-                        }
-                        Divider()
-                        Text("SR22 G1 V-Speed Bugs (kt)").font(.subheadline).foregroundStyle(.gray)
-                        vspeedRow("Vr", $vr)
-                        vspeedRow("Vx", $vx)
-                        vspeedRow("Vy", $vy)
-                        vspeedRow("Vg", $vg)
-                        vspeedRow("Vref", $vref)
-                        Divider()
-                        Text("Display Backlight: \(Int(brightness * 100))%").font(.subheadline).foregroundStyle(.gray)
-                        Slider(value: $brightness, in: 0.25...1.0)
-                    }
-                    .padding(14)
-                }
-                .frame(width: 300)
-                .background(Color(white: 0.11))
-                .overlay(Rectangle().stroke(Color.gray.opacity(0.5), lineWidth: 1))
-            }
-        }
-        .foregroundStyle(.white)
-    }
-
-    private func menuToggle(_ title: String, lit: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(title).font(.subheadline.bold())
-                Spacer()
-                Capsule().fill(lit ? green : Color(white: 0.3)).frame(width: 24, height: 6)
-            }
-            .padding(10)
-            .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func vspeedRow(_ name: String, _ binding: Binding<Int>) -> some View {
-        HStack {
-            Text(name).font(.subheadline).frame(width: 46, alignment: .leading)
-            Button("−") { binding.wrappedValue = max(0, binding.wrappedValue - 1) }
-                .frame(width: 36, height: 30).background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
-            Text("\(binding.wrappedValue)").monospacedDigit().foregroundStyle(cyan).frame(maxWidth: .infinity)
-            Button("+") { binding.wrappedValue = min(220, binding.wrappedValue + 1) }
-                .frame(width: 36, height: 30).background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
-        }
-        .buttonStyle(.plain)
-    }
-
     // MARK: - Helpers
 
-    private func wrapped(_ degrees: Double) -> Double {
+    func wrapped(_ degrees: Double) -> Double {
         (degrees.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
     }
 
-    private func degrees(_ value: Double) -> String {
+    func degrees(_ value: Double) -> String {
         let whole = Int(wrapped(value).rounded()) % 360
         return String(format: "%03d°", whole == 0 ? 360 : whole)
     }
 
-    private func whole(_ value: Double?) -> String {
+    func whole(_ value: Double?) -> String {
         value.map { "\(Int($0.rounded()))" } ?? "---"
     }
 
-    private func box(_ context: GraphicsContext, label: String, value: String,
+    func box(_ context: GraphicsContext, label: String, value: String,
                      in rect: CGRect, color: Color) {
         fill(context, rect, .black)
         context.stroke(Path(rect), with: .color(color), lineWidth: 1)
@@ -2121,7 +1584,7 @@ struct PFDView: View {
         text(context, value, at: CGPoint(x: rect.midX, y: rect.maxY - 13), size: 17, color: color)
     }
 
-    private func readout(_ context: GraphicsContext, _ string: String, tip: CGPoint, width: Double,
+    func readout(_ context: GraphicsContext, _ string: String, tip: CGPoint, width: Double,
                          pointsRight: Bool, background: Color) {
         let step: Double = pointsRight ? -1 : 1
         var path = Path()
@@ -2136,7 +1599,7 @@ struct PFDView: View {
         text(context, string, at: CGPoint(x: tip.x + step * (width + 16) / 2, y: tip.y), size: 26)
     }
 
-    private func flag(_ context: GraphicsContext, _ string: String, at point: CGPoint) {
+    func flag(_ context: GraphicsContext, _ string: String, at point: CGPoint) {
         let resolved = context.resolve(Text(string).font(.system(size: 24, weight: .bold))
             .foregroundColor(.white))
         let measured = resolved.measure(in: Self.size)
@@ -2145,17 +1608,17 @@ struct PFDView: View {
         context.draw(resolved, at: point)
     }
 
-    private func fill(_ context: GraphicsContext, _ rect: CGRect, _ color: Color) {
+    func fill(_ context: GraphicsContext, _ rect: CGRect, _ color: Color) {
         context.fill(Path(rect), with: .color(color))
     }
 
-    private func circle(_ context: GraphicsContext, _ center: CGPoint, radius: Double) {
+    func circle(_ context: GraphicsContext, _ center: CGPoint, radius: Double) {
         context.stroke(Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
                                               width: radius * 2, height: radius * 2)),
                        with: .color(.white), lineWidth: 2)
     }
 
-    private func triangle(_ context: GraphicsContext, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint,
+    func triangle(_ context: GraphicsContext, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint,
                           _ color: Color) {
         var path = Path()
         path.move(to: a)
@@ -2165,7 +1628,7 @@ struct PFDView: View {
         context.fill(path, with: .color(color))
     }
 
-    private func line(_ context: GraphicsContext, _ from: CGPoint, _ to: CGPoint,
+    func line(_ context: GraphicsContext, _ from: CGPoint, _ to: CGPoint,
                       width: Double, color: Color = .white) {
         var path = Path()
         path.move(to: from)
@@ -2173,7 +1636,7 @@ struct PFDView: View {
         context.stroke(path, with: .color(color), lineWidth: width)
     }
 
-    private func text(_ context: GraphicsContext, _ string: String, at point: CGPoint,
+    func text(_ context: GraphicsContext, _ string: String, at point: CGPoint,
                       size: Double, color: Color = .white) {
         context.draw(Text(string).font(.system(size: size, weight: .semibold, design: .monospaced))
             .foregroundColor(color), at: point)

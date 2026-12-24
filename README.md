@@ -42,7 +42,7 @@ python3 tools/build_obstacles.py path/to/DOF.CSV 300
 
 ## Setup & Run (Zero X-Plane Plugins Needed)
 
-1. Open `XPlaneAvionics.xcodeproj` in Xcode 16 or later.
+1. Open `XAvionics.xcodeproj` in Xcode 16 or later.
 2. Create `Local.xcconfig` next to `Config.xcconfig` with your own team and bundle ID (gitignored):
    ```
    DEVELOPMENT_TEAM = YOURTEAMID

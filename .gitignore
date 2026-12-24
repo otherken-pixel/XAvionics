@@ -5,3 +5,5 @@ DerivedData/
 App/NavData/
 project.xcworkspace/
 Local.xcconfig
+__pycache__/
+*.pyc
