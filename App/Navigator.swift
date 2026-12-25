@@ -104,7 +104,8 @@ final class Navigator: ObservableObject {
     var overriding = false
     private var lastSlewedCourse: Double?
     private var lastDriveWriteAt: Date = .distantPast
-    private var lastDrivenRadios: [String: Double] = [:]
+    var lastDrivenRadios: [String: Double] = [:]
+    private var lastFullDriveAt = Date.distantPast
 
     init() {
         if UserDefaults.standard.object(forKey: "cdiAutoSwitch") == nil {
@@ -118,9 +119,9 @@ final class Navigator: ObservableObject {
         }
         Task {
             async let dbTask = Task.detached { NavDatabase.load() }.value
-            async let rwyTask = Task.detached { RunwayDatabase.load().elevations }.value
+            async let rwyTask = NavLibrary.runways()
             database = await dbTask
-            runwayElevations = await rwyTask
+            runwayElevations = await rwyTask.elevations
             isLoading = false
         }
     }
@@ -863,10 +864,6 @@ final class Navigator: ObservableObject {
         message = advice(leg, link: link)
         if new.lowAltitude { message = "LOW ALT" }
         updateVNAV()
-        // GTN Xi: "Vertical Track" voice callout at 60 seconds prior to TOD (works even without PFD mounted).
-        if vnavOn, speed > 40, let toTop = vertical?.toTop, toTop <= 60 && toTop > 45 {
-            CockpitAudio.shared.callVerticalTrack()
-        }
         // Reset Cold Temperature Compensation if the destination airport changed (Pilot's Guide p. 3-94).
         let currentDest = destinationIdent
         if !currentDest.isEmpty && !lastDestinationIdent.isEmpty && currentDest != lastDestinationIdent {
@@ -1156,6 +1153,12 @@ final class Navigator: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(lastDriveWriteAt) >= 0.20 else { return }
         lastDriveWriteAt = now
+        // UDP packets get lost and X-Plane may have been restarted, so send everything now and then.
+        if now.timeIntervalSince(lastFullDriveAt) >= 5 {
+            lastFullDriveAt = now
+            lastDrivenRadios.removeAll()
+            link.write("sim/operation/override/override_gps", 1)
+        }
 
         let radios: [(String, Double)] = [
             ("gps_course_degtm", g.course),
@@ -1241,9 +1244,18 @@ final class Navigator: ObservableObject {
     static func formatETA(_ secondsFromNow: Double?, useUTC: Bool) -> String {
         guard let secondsFromNow, secondsFromNow.isFinite, secondsFromNow >= 0 else { return "--:--" }
         let arrival = Date().addingTimeInterval(secondsFromNow)
-        let df = DateFormatter()
-        df.dateFormat = useUTC ? "HH:mm'Z'" : "HH:mm"
-        df.timeZone = useUTC ? TimeZone(secondsFromGMT: 0) : TimeZone.current
-        return df.string(from: arrival)
+        return (useUTC ? utcETA : localETA).string(from: arrival)
+    }
+
+    /// Making a formatter is slow, and the ETA is drawn several times a second.
+    private static let utcETA = etaFormatter("HH:mm'Z'", TimeZone(secondsFromGMT: 0))
+    private static let localETA = etaFormatter("HH:mm", .autoupdatingCurrent)
+
+    private static func etaFormatter(_ format: String, _ zone: TimeZone?) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        formatter.timeZone = zone
+        return formatter
     }
 }

@@ -38,6 +38,7 @@ struct PortraitPFDView: View {
 
     @ObservedObject private var terrain = TerrainStore.shared
     @State private var runways = RunwayDatabase.empty
+    @EnvironmentObject private var alerts: AuralAlerts
 
     private enum PadKind: Equatable { case hdg, crs, alt, baro }
     @State private var keypad: PadKind?
@@ -145,9 +146,11 @@ struct PortraitPFDView: View {
         }
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .defersSystemGestures(on: .bottom)
+        .onAppear { alerts.visiblePFDs += 1 }
+        .onDisappear { alerts.visiblePFDs -= 1 }
         .task {
             if runways.byAirport.isEmpty {
-                runways = await Task.detached { RunwayDatabase.load() }.value
+                runways = await NavLibrary.runways()
             }
         }
     }

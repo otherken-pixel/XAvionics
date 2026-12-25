@@ -12,6 +12,7 @@ final class Cockpit: ObservableObject {
     let midi = MIDIKnobController()
     let rsgGfc500 = RealSimGearGFC500()
     let tracker = ApproachTracker()
+    let alerts = AuralAlerts()
     let simulator = FlightSimulator()
     let atc = ATCEngine()
     let keyboard = KeyboardShortcutManager()
@@ -49,13 +50,6 @@ final class Cockpit: ObservableObject {
                 if !UserDefaults.standard.bool(forKey: "bench") { self.navigator.restoreLivePlan() }
             }
         }
-        link.benchNavGuidance = { [weak navigator] in
-            guard let g = navigator?.guidance else { return (nil, nil) }
-            let intercept = max(-45.0, min(45.0, -g.cross * 30.0))
-            let desired = (g.course + intercept + 360.0).truncatingRemainder(dividingBy: 360.0)
-            let gpFpm = g.glide.map { -500.0 - $0 * 250.0 }
-            return (desired, gpFpm)
-        }
         // Closed while training, and since switched back to X-Plane.
         if !UserDefaults.standard.bool(forKey: "bench") { navigator.restoreLivePlan() }
         connext.start(navigator: navigator, link: link)
@@ -65,6 +59,7 @@ final class Cockpit: ObservableObject {
         keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
         rsgGfc500.start(link: link, navigator: navigator)
         tracker.start(link: link, navigator: navigator)
+        alerts.start(link: link, navigator: navigator)
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -92,6 +87,7 @@ struct AvionicsApp: App {
                 .environmentObject(cockpit.midi)
                 .environmentObject(cockpit.rsgGfc500)
                 .environmentObject(cockpit.tracker)
+                .environmentObject(cockpit.alerts)
                 .environmentObject(cockpit.simulator)
                 .environmentObject(cockpit.atc)
                 .environmentObject(cockpit.keyboard)

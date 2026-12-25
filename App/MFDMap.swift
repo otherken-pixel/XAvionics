@@ -196,7 +196,7 @@ struct MFDMap: View {
                 externalMenuOpen?.wrappedValue = (newValue != .none)
             }
             .task {
-                runways = await Task.detached { RunwayDatabase.load() }.value
+                runways = await NavLibrary.runways()
             }
             .onAppear {
                 updateTerrainOverlay()

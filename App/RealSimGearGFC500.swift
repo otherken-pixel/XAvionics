@@ -69,9 +69,11 @@ final class RealSimGearGFC500: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
-        enabled = d.object(forKey: "rsgGfc500Enabled") == nil ? true : d.bool(forKey: "rsgGfc500Enabled")
         physicalReplacesOnScreen = d.bool(forKey: "rsgReplaceOnScreenAP")
-        selectedPort = d.string(forKey: "rsgGfc500Port") ?? ""
+        let port = d.string(forKey: "rsgGfc500Port") ?? ""
+        selectedPort = port
+        // On from the start only for those who already use it.
+        enabled = d.object(forKey: "rsgGfc500Enabled") == nil ? !port.isEmpty : d.bool(forKey: "rsgGfc500Enabled")
         if let data = d.data(forKey: "rsgCustomBindings"),
            let saved = try? JSONDecoder().decode([GFCAction: String].self, from: data) {
             customBindings = saved
@@ -157,8 +159,9 @@ final class RealSimGearGFC500: ObservableObject {
         guard !isConnected else { return }
         if !selectedPort.isEmpty && availablePorts.contains(selectedPort) {
             connect(port: selectedPort)
-        } else if let first = availablePorts.first {
-            connect(port: first)
+        } else if !availablePorts.isEmpty {
+            // It could be any USB device: opening it and writing to it is the pilot's decision.
+            statusText = "Choose the GFC 500's USB port below"
         } else {
             statusText = "Plug in RealSimGear GFC 500 via USB"
         }

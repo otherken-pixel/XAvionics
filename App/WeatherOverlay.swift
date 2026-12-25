@@ -41,6 +41,8 @@ final class WeatherOverlayStore: ObservableObject {
     private let radarZoom = 6
     private var radarTiles: [String: RadarTile] = [:]
     private var radarInFlight: Set<String> = []
+    private var radarFailures: [String: (count: Int, at: Date)] = [:]
+    private var radarLastUsed: [String: Date] = [:]
     private var lastMetarCenter: GeoPoint?
     private var lastMetarFetch: Date = .distantPast
     private var metarInFlight = false
@@ -70,8 +72,11 @@ final class WeatherOverlayStore: ObservableObject {
             for y in minY...maxY {
                 let key = "\(radarZoom)_\(x)_\(y)"
                 if let cached = radarTiles[key] {
-                    ready.append(cached)
-                    if now.timeIntervalSince(cached.fetchedAt) > 300 {
+                    let age = now.timeIntervalSince(cached.fetchedAt)
+                    // Old weather that looks current is worse than none.
+                    if age < 1200 { ready.append(cached) }
+                    radarLastUsed[key] = now
+                    if age > 300 {
                         fetchRadarTile(x: x, y: y, key: key)
                     }
                 } else {
@@ -84,6 +89,9 @@ final class WeatherOverlayStore: ObservableObject {
 
     private func fetchRadarTile(x: Int, y: Int, key: String) {
         guard !radarInFlight.contains(key) else { return }
+        // The map asks again on every redraw: wait 15 s after a failure, then twice as long, up to 5 min.
+        if let failure = radarFailures[key],
+           Date().timeIntervalSince(failure.at) < min(300, 15 * pow(2, Double(failure.count - 1))) { return }
         radarInFlight.insert(key)
         let z = radarZoom
         let urlStr = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/\(z)/\(x)/\(y).png"
@@ -101,11 +109,28 @@ final class WeatherOverlayStore: ObservableObject {
                 guard let self else { return }
                 self.radarInFlight.remove(key)
                 if let img = finalImage {
+                    self.radarFailures[key] = nil
+                    self.radarLastUsed[key] = Date()
                     self.radarTiles[key] = RadarTile(key: key, image: img, nw: bounds.nw, se: bounds.se, fetchedAt: Date())
                     self.lastRadarUpdate = Date()
                     self.radarRevision &+= 1
+                    self.trimRadarTiles()
+                } else {
+                    let count = (self.radarFailures[key]?.count ?? 0) + 1
+                    self.radarFailures[key] = (count, Date())
+                    if count == 1 { Log.data.notice("Radar tile \(key, privacy: .public) failed") }
                 }
             }
+        }
+    }
+
+    /// Keeps the 48 tiles shown last.
+    private func trimRadarTiles() {
+        guard radarTiles.count > 48 else { return }
+        let old = radarTiles.keys.sorted { (radarLastUsed[$0] ?? .distantPast) < (radarLastUsed[$1] ?? .distantPast) }
+        for key in old.prefix(radarTiles.count - 48) {
+            radarTiles[key] = nil
+            radarLastUsed[key] = nil
         }
     }
 

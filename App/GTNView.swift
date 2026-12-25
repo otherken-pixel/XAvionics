@@ -201,9 +201,9 @@ struct GTNView: View {
         .foregroundStyle(.white)
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .task {
-            async let b = Task.detached { AirportBook.load() }.value
-            async let r = Task.detached { RunwayDatabase.load() }.value
-            async let m = Task.detached { MapData.load() }.value
+            async let b = NavLibrary.airports()
+            async let r = NavLibrary.runways()
+            async let m = NavLibrary.map()
             book = await b
             runways = await r
             map = await m

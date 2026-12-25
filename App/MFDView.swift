@@ -101,8 +101,8 @@ struct MFDView: View {
         .foregroundStyle(.white)
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .task {
-            mapData = await Task.detached { MapData.load() }.value
-            book = await Task.detached { AirportBook.load() }.value
+            mapData = await NavLibrary.map()
+            book = await NavLibrary.airports()
         }
     }
 

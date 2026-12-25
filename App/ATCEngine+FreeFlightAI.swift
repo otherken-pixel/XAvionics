@@ -422,6 +422,7 @@ extension ATCEngine {
                 response = res
             } catch {
                 guard session == aiSession else { return }
+                Log.ai.error("Controller turn failed: \(error.localizedDescription, privacy: .public)")
                 aiUsingOfflineFallback = true
                 frequencyWarning = "Gemini offline fallback: \(error.localizedDescription)"
                 response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
@@ -594,6 +595,7 @@ extension ATCEngine {
         aiStatusLine = "Live 1 lost · reconnecting"
         liveReconnect = Task { @MainActor in
             defer { liveReconnect = nil }
+            Log.ai.notice("Live session lost, reconnecting")
             for delay in [1, 3, 8] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled, session == aiSession, aiPipelineMode == .liveRealtime else { return }

@@ -376,8 +376,8 @@ final class ATCEngine: ObservableObject {
             databasesLoaded = true
             dbLoadTask = Task {
                 await simulator.ensureDatabasesLoaded()
-                self.book = simulator.book.entries.isEmpty ? await Task.detached { AirportBook.load() }.value : simulator.book
-                self.runways = simulator.runways.byAirport.isEmpty ? await Task.detached { RunwayDatabase.load() }.value : simulator.runways
+                self.book = await NavLibrary.airports()
+                self.runways = await NavLibrary.runways()
             }
         }
         startMonitor()
@@ -389,15 +389,8 @@ final class ATCEngine: ObservableObject {
             await task.value
         } else if book.entries.isEmpty {
             await simulator?.ensureDatabasesLoaded()
-            if let sim = simulator, !sim.book.entries.isEmpty {
-                self.book = sim.book
-                self.runways = sim.runways
-            } else {
-                async let b = Task.detached { AirportBook.load() }.value
-                async let r = Task.detached { RunwayDatabase.load() }.value
-                self.book = await b
-                self.runways = await r
-            }
+            self.book = await NavLibrary.airports()
+            self.runways = await NavLibrary.runways()
         }
     }
 

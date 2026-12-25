@@ -80,11 +80,7 @@ struct PFDView: View {
     @State private var lastVertActive: String?
     @State private var latCaptureAt: Date = .distantPast
     @State private var vertCaptureAt: Date = .distantPast
-    @State private var altAlertState = 0  // 0: far, 1: within 1000, 2: within 200, 3: captured, 4: deviated
-    @State private var altAlertFlashUntil: Date = .distantPast
-    @State private var minsAnnounced = false
-    @State private var fiveHundredAnnounced = false
-    @State private var vtrackAnnounced = false
+    @EnvironmentObject private var alerts: AuralAlerts
 
     static let size = CGSize(width: 1180, height: 820)
     private static let leftKnob = CGPoint(x: 96, y: 760)
@@ -180,11 +176,11 @@ struct PFDView: View {
         }
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .task {
-            runways = await Task.detached { RunwayDatabase.load() }.value
+            runways = await NavLibrary.runways()
         }
         .onChange(of: values[.airspeed]) { _, newSpeed in updateSpeedTrend(newSpeed) }
-        .onChange(of: values[.altitude]) { _, _ in updateAlerts() }
-        .onChange(of: values[.selectedAltitude]) { _, _ in altAlertState = 0 }
+        .onAppear { alerts.visiblePFDs += 1 }
+        .onDisappear { alerts.visiblePFDs -= 1 }
         .onChange(of: currentLateralActive) { old, new in
             if new != nil && new != old { latCaptureAt = Date() }
         }
@@ -252,14 +248,7 @@ struct PFDView: View {
     }
 
     /// Active minimums adjusted for Cold Temperature Compensation when enabled on BARO minimums.
-    var effectiveMinimums: Int {
-        guard minimums > 0 else { return 0 }
-        if !minimumsRA && navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0 {
-            return Int(navigator.compensatedAltitude(Double(minimums),
-                                                     fieldElevation: navigator.destinationElevationFt).rounded())
-        }
-        return minimums
-    }
+    var effectiveMinimums: Int { AuralAlerts.effectiveMinimums(navigator) }
 
     var isMinimumsTempComped: Bool {
         minimums > 0 && !minimumsRA && navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0
@@ -276,80 +265,6 @@ struct PFDView: View {
     nonisolated static func standardRateBankAngle(tasKt: Double) -> Double? {
         guard tasKt >= 60 else { return nil }
         return min(30.0, atan(tasKt / 364.0) * 180.0 / .pi)
-    }
-
-    private func updateAlerts() {
-        guard isLive, let alt = values[.altitude] else { return }
-        if let selected = values[.selectedAltitude], (values[.groundSpeed] ?? 0) > 40 {
-            let diff = abs(selected - alt)
-            if diff <= 100 {
-                altAlertState = 3
-            } else if diff <= 200 {
-                if altAlertState < 2 {
-                    altAlertState = 2
-                    altAlertFlashUntil = Date().addingTimeInterval(5)
-                    CockpitAudio.shared.playAltitudeAlert()
-                }
-            } else if diff <= 1000 {
-                if altAlertState == 0 {
-                    altAlertState = 1
-                    altAlertFlashUntil = Date().addingTimeInterval(5)
-                    CockpitAudio.shared.playAltitudeAlert()
-                } else if altAlertState == 3 {
-                    // Deviated > 200 ft from captured altitude!
-                    altAlertState = 4
-                    altAlertFlashUntil = Date().addingTimeInterval(6)
-                    CockpitAudio.shared.playAltitudeAlert()
-                }
-            } else {
-                altAlertState = 0
-            }
-        }
-        let vs = values[.verticalSpeed] ?? 0
-        let gs = values[.groundSpeed] ?? 0
-        let effMin = effectiveMinimums
-        // Pilot's Guide §2.7 (p. 2-27): Minimums arms at > +150 ft above minimums and inhibits on ground.
-        if effMin > 0 && gs > 30 {
-            let current = minimumsRA ? (values[.radioAltitude] ?? 9999) : alt
-            if current > Double(effMin) + 150 {
-                minsAnnounced = false
-            } else if current <= Double(effMin) && !minsAnnounced && vs < -100 {
-                minsAnnounced = true
-                CockpitAudio.shared.callMinimums()
-            }
-        }
-        // Garmin "Five hundred" AGL callout on descending approach
-        if let agl = values[.radioAltitude], gs > 40 {
-            if agl > 600 { fiveHundredAnnounced = false }
-            else if agl <= 505 && agl >= 420 && vs < -150 && !fiveHundredAnnounced {
-                fiveHundredAnnounced = true
-                CockpitAudio.shared.callFiveHundred()
-            }
-        }
-        // Garmin "Vertical track" 1-minute TOD callout
-        if let top = navigator.vertical?.toTop, gs > 40 {
-            if top > 75 { vtrackAnnounced = false }
-            else if top <= 60 && !vtrackAnnounced {
-                vtrackAnnounced = true
-                CockpitAudio.shared.callVerticalTrack()
-            }
-        }
-        // GTX 345 Traffic Advisory voice callout (< 2.5 NM and ±1000 ft)
-        if gs > 40, let ship = navigator.position {
-            let myAltFt = values[.elevation].map { $0 * 3.28084 } ?? alt
-            let myHdgTrue = values[.trueHeading] ?? 0
-            for (slot, target) in traffic where target.isThere {
-                let dist = ship.distance(to: target.point)
-                let relFt = Int((target.elevation * 3.28084 - myAltFt).rounded())
-                if dist <= 2.5 && abs(relFt) <= 1000 {
-                    let brgTrue = ship.bearing(to: target.point)
-                    let relBrg = normalized(brgTrue - myHdgTrue)
-                    var clock = Int(((relBrg + 15.0) / 30.0).rounded(.down)) % 12
-                    if clock == 0 { clock = 12 }
-                    CockpitAudio.shared.callTraffic(slot: slot, clock: clock, relAltFt: relFt, distanceNM: dist)
-                }
-            }
-        }
     }
 
     // MARK: - Touch & Knobs
@@ -1235,23 +1150,23 @@ struct PFDView: View {
         let middle = 199.0
 
         // Selected Altitude box with authentic G500 TXi Altitude Alerter colors (Pilot's Guide §2.7 p. 2-25):
-        // - Within 1000 ft (state 1): flashing black on WHITE
-        // - Within 200 ft (state 2): flashing CYAN on black
-        // - Deviation > 200 ft (state 4): flashing YELLOW on BLUE
+        // - Within 1000 ft : flashing black on WHITE
+        // - Within 200 ft : flashing CYAN on black
+        // - Deviation > 200 ft : flashing YELLOW on BLUE
         if !declutter {
             let selBox = CGRect(x: 784, y: 52, width: 96, height: 32)
-            let flashOn = now < altAlertFlashUntil && Int(now.timeIntervalSinceReferenceDate * 4) % 2 == 0
+            let flashOn = now < alerts.altitudeFlashUntil && Int(now.timeIntervalSinceReferenceDate * 4) % 2 == 0
             let bgColor: Color
             let fgColor: Color
             let strokeColor: Color
-            switch altAlertState {
-            case 1 where flashOn:
+            switch alerts.altitudeState {
+            case .within1000 where flashOn:
                 bgColor = .white; fgColor = .black; strokeColor = .white
-            case 4 where flashOn:
+            case .deviated where flashOn:
                 bgColor = Color(red: 0.08, green: 0.25, blue: 0.72); fgColor = .yellow; strokeColor = .yellow
-            case 4:
+            case .deviated:
                 bgColor = .black.opacity(0.85); fgColor = amber; strokeColor = amber
-            case 2 where flashOn:
+            case .within200 where flashOn:
                 bgColor = cyan.opacity(0.28); fgColor = cyan; strokeColor = cyan
             default:
                 bgColor = .black.opacity(0.85); fgColor = cyan; strokeColor = cyan

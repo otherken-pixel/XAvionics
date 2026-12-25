@@ -196,8 +196,12 @@ final class ApproachTracker: ObservableObject {
         guard let file = Self.file else { return }
         let reports = reports
         Task.detached(priority: .utility) {
-            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? JSONEncoder().encode(reports).write(to: file, options: .atomic)
+            do {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(reports).write(to: file, options: .atomic)
+            } catch {
+                Log.data.error("Approach reports not saved: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 }

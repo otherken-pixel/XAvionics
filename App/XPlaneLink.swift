@@ -50,7 +50,10 @@ final class CockpitSessionState: ObservableObject {
 @MainActor
 final class XPlaneLink: ObservableObject {
     let session = CockpitSessionState()
-    @Published private(set) var values: [DataRef: Double] = [:]
+    private(set) var values: [DataRef: Double] = [:] {
+        willSet { if !isBatching { objectWillChange.send() } }
+    }
+    private var isBatching = false
     @Published private(set) var isLive = false {
         didSet { if session.isLive != isLive { session.isLive = isLive } }
     }
@@ -76,6 +79,8 @@ final class XPlaneLink: ObservableObject {
     @Published private(set) var espActiveRoll = 0
     @Published private(set) var espActiveReason: String?
     private var espEngagedSince: Date?
+    private var wasFollowingLateral = false
+    private var wasFollowingVertical = false
     /// GFC 500 USP (MINSPD: 77/82 kt) & OSP (MAXSPD: Vne-10 / 186 kt) latched hysteresis states.
     @Published private(set) var minSpdActive = false
     @Published private(set) var maxSpdActive = false
@@ -109,8 +114,6 @@ final class XPlaneLink: ObservableObject {
     @Published private(set) var isBench = false {
         didSet { if session.isBench != isBench { session.isBench = isBench } }
     }
-    /// When true in Bench Mode, runs a 20 Hz kinematic flight model responding to GFC 500 & GTN.
-    @Published private(set) var isBenchFlying = false
     /// Auto-discovered X-Plane host IP from the BECN multicast beacon.
     @Published private(set) var discoveredHost: String? {
         didSet { if session.discoveredHost != discoveredHost { session.discoveredHost = discoveredHost } }
@@ -120,8 +123,6 @@ final class XPlaneLink: ObservableObject {
     var onGoAround: (() -> Void)?
     /// Optional callback fired when pitch wheel is moved so VNAV can hand off to VS cleanly.
     var onPitchWheel: (() -> Void)?
-    /// Optional callback supplying lateral steering bank/heading & glidepath target for Bench Auto-Fly.
-    var benchNavGuidance: (() -> (desiredHeadingMag: Double?, glidepathFpm: Double?))?
     /// Optional callback fired when Offline / Bench Mode starts or stops so FlightSimulator can take over.
     var onBenchStateChange: ((Bool) -> Void)?
     /// Companion relay mode: when true, telemetry comes from Mac Master via PanelSync
@@ -139,7 +140,6 @@ final class XPlaneLink: ObservableObject {
     private var beaconFD: Int32 = -1
     private var beaconReader: DispatchSourceRead?
     private var timer: Timer?
-    private var benchTimer: Timer?
     private var address = sockaddr_in()
     private var currentHost = ""
     /// What the pilot typed in Settings, with any port.
@@ -334,9 +334,6 @@ final class XPlaneLink: ObservableObject {
             2: Target(lat: 34.985, lon: -80.985, elevation: 900, verticalSpeed: 650, track: 310),
         ]
         syncPanelTelemetry(force: true)
-        if UserDefaults.standard.bool(forKey: "benchFly") {
-            setBenchFlying(true)
-        }
     }
 
     // MARK: - Offline Simulator Bridge (used by FlightSimulator & Navigator loopback)
@@ -350,6 +347,15 @@ final class XPlaneLink: ObservableObject {
     func setOfflineValue(_ ref: DataRef, _ value: Double) {
         guard isBench else { return }
         values[ref] = value
+    }
+
+    /// Announces many changes of `values` as one: the trainer changes about 45 of them 20 times a second.
+    func publishOnce(_ changes: () -> Void) {
+        guard !isBatching else { return changes() }
+        objectWillChange.send()
+        isBatching = true
+        changes()
+        isBatching = false
     }
 
     func setOfflineTraffic(_ targets: [Int: Target]) {
@@ -374,179 +380,7 @@ final class XPlaneLink: ObservableObject {
         syncPanelTelemetry(force: true)
     }
 
-    /// Toggles interactive 20 Hz kinematic flight in Bench Mode (for offline IFR / SVT / VNAV practice).
-    func setBenchFlying(_ fly: Bool) {
-        guard isBench else { return }
-        UserDefaults.standard.set(fly, forKey: "benchFly")
-        benchTimer?.invalidate()
-        benchTimer = nil
-        isBenchFlying = fly
-        if fly {
-            // Initialize airborne cruise near KUZA if currently parked on the ground.
-            if (values[.airspeed] ?? 0) < 60 {
-                let alt = max(values[.selectedAltitude] ?? 3000, 3000)
-                values[.altitude] = alt
-                values[.elevation] = alt * 0.3048
-                values[.radioAltitude] = max(0, alt - 666)
-                values[.altitudeHoldFt] = alt
-                values[.airspeed] = 140
-                values[.trueAirspeed] = 147
-                values[.groundSpeed] = 145
-                values[.rpm] = 2500
-                values[.manifold] = 23.5
-                values[.fuelFlow] = 0.0112 // ~14.8 GPH
-                values[.autopilot] = 1
-                values[.director] = 2
-                values[.headingMode] = 2
-                values[.altitudeMode] = 2
-                values[.rollMode] = 0
-                values[.pitchMode] = 0
-            }
-            benchTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.stepBenchFlight(dt: 0.05) }
-            }
-        } else {
-            values[.airspeed] = 0
-            values[.trueAirspeed] = 0
-            values[.groundSpeed] = 0
-            values[.verticalSpeed] = 0
-            values[.pitch] = 0
-            values[.roll] = 0
-            values[.turnRate] = 0
-            values[.rpm] = 1000
-            values[.manifold] = 14.2
-            values[.fuelFlow] = 0.0022
-        }
-        syncPanelTelemetry(force: true)
-    }
-
-    private func stepBenchFlight(dt: Double) {
-        guard isBench && isBenchFlying else { return }
-        let magVar = 8.0 // KUZA ~8°W variation (true = mag - 8)
-        var lat = values[.latitude] ?? 34.9878
-        var lon = values[.longitude] ?? -81.0572
-        var alt = values[.altitude] ?? 3000
-        var hdg = values[.heading] ?? 20
-        var ias = values[.airspeed] ?? 140
-        var roll = values[.roll] ?? 0
-        var pitch = values[.pitch] ?? 0
-        var vs = values[.verticalSpeed] ?? 0
-
-        // Lateral target heading (supports LVL, TRK with WCA, NAV/APR, and HDG)
-        let apOn = (values[.autopilot] ?? 0) >= 1
-        let guidance = benchNavGuidance?()
-        var targetBank = 0.0
-        if apOn {
-            if lvlActive || (values[.togaStatus] ?? 0) >= 1 {
-                targetBank = 0.0
-            } else if trackMode {
-                let bug = values[.headingBug] ?? hdg
-                let curTrk = values[.groundTrack] ?? hdg
-                let err = ((bug - curTrk + 540).truncatingRemainder(dividingBy: 360)) - 180
-                targetBank = max(-30, min(30, err * 1.4))
-            } else if (values[.navMode] ?? 0) >= 2 || (values[.approachMode] ?? 0) >= 2,
-                      let navHdg = guidance?.desiredHeadingMag {
-                let err = ((navHdg - hdg + 540).truncatingRemainder(dividingBy: 360)) - 180
-                targetBank = max(-30, min(30, err * 1.4))
-            } else if (values[.headingMode] ?? 0) >= 2 {
-                let bug = values[.headingBug] ?? hdg
-                let err = ((bug - hdg + 540).truncatingRemainder(dividingBy: 360)) - 180
-                targetBank = max(-30, min(30, err * 1.4))
-            }
-        }
-        roll += (targetBank - roll) * min(1, dt * 3.5)
-        let turnRateDegSec = tan(roll * .pi / 180) * 1091.0 / max(ias, 60)
-        hdg = (hdg + turnRateDegSec * dt + 360).truncatingRemainder(dividingBy: 360)
-
-        // Vertical mode: LVL (zero VS), GA (+7° pitch), GP, VS, IAS, ALT
-        let altSel = values[.selectedAltitude] ?? 3000
-        var targetVS = 0.0
-        var targetIAS = AircraftProfile.current.cruiseIAS
-        var overridePitch: Double? = nil
-        if lvlActive {
-            targetVS = 0.0
-        } else if (values[.togaStatus] ?? 0) >= 1 {
-            // AFMS §7 p. 7-5: Go-Around commands +7° nose-up pitch, wings level.
-            overridePitch = 7.0
-            targetVS = 850
-            targetIAS = 101
-        } else if (values[.glideslopeMode] ?? 0) >= 2, let gpFpm = guidance?.glidepathFpm {
-            targetVS = max(-1200, min(300, gpFpm))
-            targetIAS = 95
-        } else if (values[.vsMode] ?? 0) >= 2 {
-            targetVS = values[.selectedVerticalSpeed] ?? 0
-            if abs(altSel - alt) < 80 && (altSel - alt) * targetVS > 0 {
-                values[.vsMode] = 0
-                values[.altitudeMode] = 2
-                values[.altitudeHoldFt] = altSel
-                altHoldBaseFt = altSel
-                targetVS = 0
-            }
-        } else if (values[.speedMode] ?? 0) >= 2 {
-            targetIAS = values[.selectedAirspeed] ?? 101
-            targetVS = altSel > alt + 50 ? 700 : (altSel < alt - 50 ? -600 : 0)
-            if abs(altSel - alt) < 80 {
-                values[.speedMode] = 0
-                values[.altitudeMode] = 2
-                values[.altitudeHoldFt] = altSel
-                altHoldBaseFt = altSel
-                targetVS = 0
-            }
-        } else if (values[.altitudeMode] ?? 0) >= 2 {
-            let held = values[.altitudeHoldFt] ?? altSel
-            targetVS = max(-500, min(500, (held - alt) * 2.5))
-        }
-
-        vs += (targetVS - vs) * min(1, dt * 2.5)
-        ias += (targetIAS - ias) * min(1, dt * 0.8)
-        alt = max(666, alt + (vs / 60.0) * dt)
-
-        let targetPitch = overridePitch ?? max(-15, min(20, vs / 180.0))
-        pitch += (targetPitch - pitch) * min(1, dt * 3.0)
-
-        let tas = ias * (1.0 + alt * 0.00002)
-        let trueHdg = (hdg - magVar + 360).truncatingRemainder(dividingBy: 360)
-        let windFromTrue = ((values[.windFrom] ?? 220) - magVar + 360).truncatingRemainder(dividingBy: 360)
-        let windSpd = values[.windSpeed] ?? 8
-        let vx = tas * sin(trueHdg * .pi / 180) - windSpd * sin(windFromTrue * .pi / 180)
-        let vy = tas * cos(trueHdg * .pi / 180) - windSpd * cos(windFromTrue * .pi / 180)
-        let gs = hypot(vx, vy)
-        let track = (atan2(vx, vy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
-
-        let distNm = (gs / 3600.0) * dt
-        lat += (distNm * cos(track * .pi / 180)) / 60.0
-        lon += (distNm * sin(track * .pi / 180)) / (60.0 * max(0.2, cos(lat * .pi / 180)))
-
-        values[.latitude] = lat
-        values[.longitude] = lon
-        values[.altitude] = alt
-        values[.elevation] = alt * 0.3048
-        values[.radioAltitude] = max(0, alt - 666)
-        values[.heading] = hdg
-        values[.magHeading] = hdg
-        values[.trueHeading] = trueHdg
-        values[.groundTrack] = track
-        values[.airspeed] = ias
-        values[.trueAirspeed] = tas
-        values[.groundSpeed] = gs
-        values[.verticalSpeed] = vs
-        values[.pitch] = pitch
-        values[.roll] = roll
-        values[.directorPitch] = targetPitch
-        values[.directorRoll] = targetBank
-        values[.turnRate] = turnRateDegSec
-        // Gently burn fuel
-        let burnKg = (values[.fuelFlow] ?? 0.011) * dt
-        values[.fuelLeft] = max(0, (values[.fuelLeft] ?? 110) - burnKg * 0.5)
-        values[.fuelRight] = max(0, (values[.fuelRight] ?? 110) - burnKg * 0.5)
-        evaluateGFC500Protections(now: Date())
-        syncPanelTelemetry(force: false)
-    }
-
     func stop() {
-        benchTimer?.invalidate()
-        benchTimer = nil
-        isBenchFlying = false
         if isBench {
             onBenchStateChange?(false)
             isBench = false
@@ -845,7 +679,24 @@ final class XPlaneLink: ObservableObject {
         return min(base + 200.0, max(base - 200.0, next))
     }
 
+    /// The autopilot fell back to ROL or PIT because the signal it was following went away, as opposed to
+    /// the pilot choosing another mode.
+    private func noteModeReversions(now: Date) {
+        let lateral = [DataRef.navMode, .gpsMode, .approachMode].contains { (values[$0] ?? 0) >= 2 }
+        let vertical = (values[.glideslopeMode] ?? 0) >= 2
+        let engaged = (values[.director] ?? 0) >= 1 || (values[.autopilot] ?? 0) >= 1
+        if engaged, wasFollowingLateral, !lateral, (values[.rollMode] ?? 0) >= 2, (values[.hasLateral] ?? 0) < 1 {
+            abnormalLatRevertAt = now
+        }
+        if engaged, wasFollowingVertical, !vertical, (values[.pitchMode] ?? 0) >= 2, (values[.hasVertical] ?? 0) < 1 {
+            abnormalVertRevertAt = now
+        }
+        wasFollowingLateral = lateral
+        wasFollowingVertical = vertical
+    }
+
     private func evaluateGFC500Protections(now: Date) {
+        noteModeReversions(now: now)
         let apOn = (values[.autopilot] ?? 0) >= 1
         let pitch = values[.pitch] ?? 0
         let roll = values[.roll] ?? 0

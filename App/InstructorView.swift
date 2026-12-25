@@ -321,7 +321,7 @@ struct InstructorView: View {
                         get: { rsg.selectedPort },
                         set: { rsg.connect(port: $0) }
                     )) {
-                        Text("Auto").tag("")
+                        Text("None").tag("")
                         ForEach(rsg.availablePorts, id: \.self) { port in
                             Text(URL(fileURLWithPath: port).lastPathComponent).tag(port)
                         }

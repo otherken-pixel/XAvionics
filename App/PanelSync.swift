@@ -404,6 +404,7 @@ final class PanelSync: ObservableObject {
     private func dropSilentPeers(after limit: TimeInterval) {
         let now = Date()
         for conn in connections where now.timeIntervalSince(lastHeard[ObjectIdentifier(conn)] ?? now) > limit {
+            Log.sync.notice("Dropped a peer that went silent")
             conn.cancel()
             detach(conn)
         }
@@ -473,6 +474,7 @@ final class PanelSync: ObservableObject {
                 case .waiting(let error), .failed(let error):
                     // The handshake fails when the two codes differ.
                     if self.role == .companion, case .tls = error { self.status = Self.wrongCode }
+                    Log.sync.error("Connection: \(String(describing: error), privacy: .public)")
                     if case .failed = state { self.detach(conn) }
                 case .cancelled:
                     self.detach(conn)
@@ -519,7 +521,12 @@ final class PanelSync: ObservableObject {
     }
 
     nonisolated static func decodeMessage(_ line: Data) -> PanelSyncMessage? {
-        try? JSONDecoder().decode(PanelSyncMessage.self, from: line)
+        do {
+            return try JSONDecoder().decode(PanelSyncMessage.self, from: line)
+        } catch {
+            Log.sync.error("Unreadable message; do both devices have the same app version?")
+            return nil
+        }
     }
 
     private func handleMessage(_ message: PanelSyncMessage, from sender: NWConnection) {
