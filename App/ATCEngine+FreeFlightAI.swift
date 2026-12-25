@@ -726,7 +726,7 @@ extension ATCEngine {
         let sessionOK = await Task.detached(priority: .userInitiated) { () -> Bool in
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .bluetoothHeadset, .mixWithOthers])
                 try session.setActive(true)
                 return true
             } catch {

@@ -34,7 +34,7 @@ extension ATCEngine {
         let sessionOK = await Task.detached(priority: .userInitiated) { () -> Bool in
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+                try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .bluetoothHeadset])
                 try session.setActive(true, options: .notifyOthersOnDeactivation)
                 return true
             } catch {
@@ -124,3 +124,16 @@ extension ATCEngine {
         }
     }
 }
+
+#if os(iOS)
+extension AVAudioSession.CategoryOptions {
+    /// The option for Bluetooth headsets with a microphone, which Xcode 26 renamed.
+    static var bluetoothHeadset: Self {
+        #if compiler(>=6.2)
+        return .allowBluetoothHFP
+        #else
+        return .allowBluetooth
+        #endif
+    }
+}
+#endif

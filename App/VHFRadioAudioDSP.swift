@@ -1,5 +1,5 @@
 import Foundation
-import AVFoundation
+@preconcurrency import AVFoundation
 
 /// Authentic VHF AM aviation headset audio processor built on `AVAudioEngine`.
 /// Routes Gemini TTS WAV/PCM audio through a 320–3,000 Hz bandpass EQ, subtle analog
