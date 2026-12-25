@@ -183,10 +183,10 @@ struct MFDView: View {
             return Date().addingTimeInterval(g.distance / speed * 3600)
                 .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
         case .fuel:
-            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { (l + $0) / 2.72 } }
+            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
             return rem.map { String(format: "%.1f gal", $0) }
         case .endur:
-            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { (l + $0) / 2.72 } }
+            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
             guard let rem, let flow = EngineComputer.gph(values), flow > 0.5 else { return nil }
             return clock(rem / flow * 3600)
         case .oat: return values[.airTemp].map { String(format: "%.0f°C", $0) }
@@ -239,7 +239,7 @@ struct MFDView: View {
         let gph = isLive ? EngineComputer.gph(values).map { String(format: "%.1f", $0) } ?? "--.-" : "--.-"
         let chtVal = isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil
         let cht = chtVal.map { "\(Int($0.rounded()))°" } ?? "---"
-        let fuelGal = val(.fuelLeft).flatMap { l in val(.fuelRight).map { (l + $0) / 2.72 } }
+        let fuelGal = val(.fuelLeft).flatMap { l in val(.fuelRight).map { EngineComputer.tankGallons(l + $0) } }
         let fuel = fuelGal.map { String(format: "%.0fg", $0) } ?? "--"
         let volts = val(.volts).map { String(format: "%.1fV", $0) } ?? "--"
 
@@ -419,8 +419,8 @@ struct MFDView: View {
             GaugeBar(name: "OIL PSI", value: value(.oilPressure), range: 0...100)
             GaugeBar(name: "CHT °F", value: cht, range: 0...500, caution: 420, limit: 460)
             GaugeBar(name: "EGT °F", value: egt, range: 0...1800)
-            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
-            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
+            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map(EngineComputer.tankGallons), format: "%.1f", range: 0...tankMax)
+            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map(EngineComputer.tankGallons), format: "%.1f", range: 0...tankMax)
             GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
         }
         .padding(8)

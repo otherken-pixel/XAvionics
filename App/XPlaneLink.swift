@@ -3,7 +3,7 @@ import Darwin
 import AudioToolbox
 
 /// Snapshot of GFC 500 AFCS state driven by `XPlaneLink` for PFD FMA & ControlsView.
-struct GFC500Status: Equatable {
+struct GFC500Status: Equatable, Codable {
     var lvlActive = false
     var trackMode = false
     var apDisconnected: Date? = nil
@@ -38,6 +38,10 @@ final class CockpitSessionState: ObservableObject {
     @Published var isBench = false
     @Published var isLive = false
     @Published var discoveredHost: String?
+    @Published var connectedEndpoint: String = ""
+    @Published var lastCommandSent: String = ""
+    @Published var lastSendError: String?
+    @Published var commandsSent: Int = 0
 }
 
 /// Talks to X-Plane over an unconnected UDP socket, so replies are accepted
@@ -120,6 +124,15 @@ final class XPlaneLink: ObservableObject {
     var benchNavGuidance: (() -> (desiredHeadingMag: Double?, glidepathFpm: Double?))?
     /// Optional callback fired when Offline / Bench Mode starts or stops so FlightSimulator can take over.
     var onBenchStateChange: ((Bool) -> Void)?
+    /// Companion relay mode: when true, telemetry comes from Mac Master via PanelSync
+    /// and all button presses / dataref writes are relayed to Mac Master instead of opening a local X-Plane UDP socket.
+    var isCompanionRelayed = false
+    var onCompanionSet: ((DataRef, Double) -> Void)?
+    var onCompanionPress: ((XCommand) -> Void)?
+    var onCompanionLevel: (() -> Void)?
+    var onCompanionNudge: ((Double) -> Void)?
+    var onCompanionToggleTrack: (() -> Void)?
+    var onCompanionToggleESP: (() -> Void)?
 
     private var socketFD: Int32 = -1
     private var reader: DispatchSourceRead?
@@ -129,33 +142,57 @@ final class XPlaneLink: ObservableObject {
     private var benchTimer: Timer?
     private var address = sockaddr_in()
     private var currentHost = ""
+    private var currentPort: UInt16 = 49000
+    private var discoveredPort: UInt16 = 49000
     private var lastPacket = Date.distantPast
     private var lastSubscribe = Date.distantPast
 
-    /// `host` is the X-Plane computer's IPv4 address, such as 192.168.1.20.
+    /// `host` is the X-Plane computer's IPv4 address, such as 192.168.1.20 (optionally with :port).
     /// If empty, starts listening for X-Plane's BECN beacon and connects automatically.
     func start(host: String) {
         stop()
+        if isCompanionRelayed {
+            session.connectedEndpoint = "Waiting for Mac Master…"
+            return
+        }
         if UserDefaults.standard.bool(forKey: "bench") { return startBench() }
 
         startBeaconListener()
         let trimmed = host.trimmingCharacters(in: .whitespaces)
-        currentHost = trimmed
-        let chosen = trimmed.isEmpty ? (discoveredHost ?? "") : trimmed
-        connectSocket(to: chosen)
+        let (parsedHost, parsedPort) = Self.parseHostPort(trimmed)
+        currentHost = parsedHost
+        let chosen = parsedHost.isEmpty ? (discoveredHost ?? "") : parsedHost
+        let port = parsedPort ?? (parsedHost.isEmpty ? discoveredPort : 49000)
+        connectSocket(to: chosen, port: port)
     }
 
-    private func connectSocket(to ip: String) {
+    nonisolated static func parseHostPort(_ raw: String) -> (host: String, port: UInt16?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", nil) }
+        if let colon = trimmed.lastIndex(of: ":"),
+           let port = UInt16(trimmed[trimmed.index(after: colon)...]), port > 0 {
+            return (String(trimmed[..<colon]), port)
+        }
+        return (trimmed, nil)
+    }
+
+    private func connectSocket(to ip: String, port: UInt16 = 49000) {
         guard !ip.isEmpty else { return }
         var target = sockaddr_in()
         target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         target.sin_family = sa_family_t(AF_INET)
-        target.sin_port = in_port_t(49000).bigEndian
+        target.sin_port = in_port_t(port).bigEndian
         guard inet_pton(AF_INET, ip, &target.sin_addr) == 1 else { return }
         address = target
+        currentPort = port
+        session.connectedEndpoint = "\(ip):\(port)"
+        session.lastSendError = nil
 
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            session.lastSendError = "socket() failed: \(String(cString: strerror(errno)))"
+            return
+        }
         _ = fcntl(fd, F_SETFL, O_NONBLOCK)
         socketFD = fd
 
@@ -229,9 +266,11 @@ final class XPlaneLink: ObservableObject {
             var sinAddr = sender.sin_addr
             if inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
                 let ip = String(cString: ipBuf)
+                let port = BECN.parse(Data(buffer[0..<count]))?.port ?? 49000
+                discoveredPort = port
                 if discoveredHost != ip { discoveredHost = ip }
-                if currentHost.isEmpty && socketFD < 0 && !isBench {
-                    connectSocket(to: ip)
+                if currentHost.isEmpty && socketFD < 0 && !isBench && !isCompanionRelayed {
+                    connectSocket(to: ip, port: port)
                 }
             }
         }
@@ -524,22 +563,70 @@ final class XPlaneLink: ObservableObject {
         }
     }
 
+    // MARK: - Companion Sync Receiver (fed by PanelSync when role == .companion)
+
+    func applyCompanionTelemetry(values newValues: [DataRef: Double], isLive live: Bool,
+                                 traffic newTraffic: [Int: Target], gfc: GFC500Status,
+                                 endpoint: String) {
+        guard isCompanionRelayed else { return }
+        values = newValues
+        if isLive != live { isLive = live }
+        if traffic != newTraffic { traffic = newTraffic }
+        lvlActive = gfc.lvlActive
+        trackMode = gfc.trackMode
+        apDisconnected = gfc.apDisconnected
+        apAbnormalDisconnect = gfc.apAbnormalDisconnect
+        ydDisconnected = gfc.ydDisconnected
+        ydAbnormalDisconnect = gfc.ydAbnormalDisconnect
+        espEnabled = gfc.espEnabled
+        espActiveRoll = gfc.espActiveRoll
+        espActiveReason = gfc.espActiveReason
+        minSpdActive = gfc.minSpdActive
+        maxSpdActive = gfc.maxSpdActive
+        abnormalLatRevertAt = gfc.abnormalLatRevertAt
+        abnormalVertRevertAt = gfc.abnormalVertRevertAt
+        if session.connectedEndpoint != endpoint { session.connectedEndpoint = endpoint }
+        syncPanelTelemetry(force: true)
+    }
+
+    func clearCompanionTelemetry() {
+        guard isCompanionRelayed else { return }
+        isLive = false
+        values = [:]
+        traffic = [:]
+        session.connectedEndpoint = "Searching for Mac Master…"
+        syncPanelTelemetry(force: true)
+    }
+
     /// Changes a value in X-Plane, and shows it at once without waiting for the echo.
     func set(_ ref: DataRef, to value: Double) {
         guard isLive else { return }
         values[ref] = value
         syncPanelTelemetry(force: true)
+        if isCompanionRelayed {
+            onCompanionSet?(ref, value)
+            session.lastCommandSent = "DREF \(ref.path) = \(String(format: "%.2f", value))"
+            session.commandsSent += 1
+            return
+        }
         send(RREF.write(ref, value: value))
     }
 
     /// Writes a value that is not one of the subscribed ones.
     func write(_ path: String, _ value: Double) {
-        guard socketFD >= 0 else { return }
+        guard socketFD >= 0, !isCompanionRelayed else { return }
         send(RREF.write(path: path, value: value))
     }
 
     func press(_ command: XCommand) {
         guard isLive else { return }
+        if isCompanionRelayed {
+            if command == .ident { identUntil = Date().addingTimeInterval(18) }
+            onCompanionPress?(command)
+            session.lastCommandSent = "RELAY \(command.rawValue)"
+            session.commandsSent += 1
+            return
+        }
         if command == .ident { identUntil = Date().addingTimeInterval(18) }
         if command == .goAround {
             lvlActive = false
@@ -583,7 +670,7 @@ final class XPlaneLink: ObservableObject {
                 if (values[.yawDamper] ?? 0) >= 1 {
                     ydDisconnected = Date()
                     ydAbnormalDisconnect = false
-                    if !isBench { send(XCommand.yawDamper.packet) }
+                    if !isBench { sendCommand(.yawDamper) }
                 }
             }
         }
@@ -608,20 +695,41 @@ final class XPlaneLink: ObservableObject {
             let engaging = (values[.autopilot] ?? 0) < 1
             apDisconnected = nil
             apAbnormalDisconnect = false
-            // AFMS §4 (p. 4-2): Engaging AP automatically engages Yaw Damper; pressing AP key leaves YD on!
-            if engaging && (values[.yawDamper] ?? 0) < 1 {
-                send(XCommand.yawDamper.packet)
-                ydDisconnected = nil
+            if engaging {
+                // On X-Plane 12 G1000 / GFC 700 (e.g. SR22), ensure Flight Director is active before engaging servos.
+                if (values[.director] ?? 0) < 1 {
+                    sendCommand(.flightDirectorOn)
+                }
+                sendCommand(.servosOn)
+                // AFMS §4 (p. 4-2): Engaging AP automatically engages Yaw Damper; pressing AP key off leaves YD on.
+                if (values[.yawDamper] ?? 0) < 1 {
+                    sendCommand(.yawDamper)
+                    ydDisconnected = nil
+                }
+            } else {
+                lvlActive = false
+                sendCommand(.servosOff)
             }
-            if !engaging { lvlActive = false }
+            syncPanelTelemetry(force: true)
+            return
         }
         syncPanelTelemetry(force: true)
-        send(effectiveCommand.packet)
+        sendCommand(effectiveCommand)
+    }
+
+    private func sendCommand(_ command: XCommand) {
+        session.lastCommandSent = command.rawValue
+        session.commandsSent += 1
+        send(command.packet)
     }
 
     /// Toggles GMC 507 Track Mode (TRK): tracks the selected bug as magnetic ground track (AFMS §4 p. 4-5).
     func toggleTrackMode() {
         guard isLive else { return }
+        if isCompanionRelayed {
+            onCompanionToggleTrack?()
+            return
+        }
         lvlActive = false
         if trackMode {
             trackMode = false
@@ -629,7 +737,7 @@ final class XPlaneLink: ObservableObject {
                 values[.headingMode] = 0
                 values[.rollMode] = 2
             } else {
-                send(XCommand.level.packet)
+                sendCommand(.level)
             }
         } else {
             trackMode = true
@@ -643,7 +751,7 @@ final class XPlaneLink: ObservableObject {
                 values[.headingMode] = 2
                 values[.director] = max(values[.director] ?? 0, 1)
             } else {
-                send(XCommand.heading.packet)
+                sendCommand(.heading)
             }
         }
         syncPanelTelemetry(force: true)
@@ -651,6 +759,10 @@ final class XPlaneLink: ObservableObject {
 
     /// Disables ESP via 5-second airborne AP DISC hold or PFD/GI 275 menu (AFMS §4 p. 4-12).
     func toggleESP() {
+        if isCompanionRelayed {
+            onCompanionToggleESP?()
+            return
+        }
         espEnabled.toggle()
         if !espEnabled {
             espActiveRoll = 0
@@ -951,13 +1063,18 @@ final class XPlaneLink: ObservableObject {
     private func send(_ packet: Data) {
         guard socketFD >= 0 else { return }
         var target = address
-        packet.withUnsafeBytes { buffer in
+        let sent: Int = packet.withUnsafeBytes { buffer in
             withUnsafePointer(to: &target) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    _ = sendto(socketFD, buffer.baseAddress, buffer.count, 0, $0,
-                               socklen_t(MemoryLayout<sockaddr_in>.size))
+                    sendto(socketFD, buffer.baseAddress, buffer.count, 0, $0,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
+        }
+        if sent < 0 {
+            session.lastSendError = String(cString: strerror(errno))
+        } else if session.lastSendError != nil {
+            session.lastSendError = nil
         }
     }
 

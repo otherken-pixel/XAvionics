@@ -770,4 +770,94 @@ final class XAvionicsTests: XCTestCase {
         let rampPoly = camRamp.clipPolygonENU([fp1 - perp, fp1 + perp, fp2 + perp, fp2 - perp], nearZ: 2.0)
         XCTAssertGreaterThanOrEqual(rampPoly.count, 4, "Runway must be visible in SVT from the Ramp spawn")
     }
+
+    // MARK: - X-Plane UDP CMND, BECN, Oil Temp, PanelSync & 2-Way FMS Bridge
+
+    func testCMNDPacketIsNullTerminated() {
+        for cmd in XCommand.allCases {
+            let pkt = cmd.packet
+            XCTAssertTrue(pkt.starts(with: Data("CMND\0".utf8)), "\(cmd) must start with CMND\\0")
+            XCTAssertEqual(pkt.last, 0, "\(cmd) must end with trailing null byte")
+            let body = Data(pkt.dropFirst(5).dropLast(1))
+            XCTAssertEqual(String(data: body, encoding: .utf8), cmd.rawValue)
+        }
+    }
+
+    func testBECNPortParsingAndHostPortSplit() throws {
+        var packet = Data("BECN\0".utf8)
+        packet.append(contentsOf: [1, 2]) // major/minor
+        packet.append(contentsOf: [UInt8](repeating: 0, count: 12)) // host_id, version, role
+        let port: UInt16 = 49010
+        packet.append(UInt8(port & 0xFF))
+        packet.append(UInt8(port >> 8))
+        packet.append(contentsOf: "Kens-Mac\0".utf8)
+
+        let info = try XCTUnwrap(BECN.parse(packet))
+        XCTAssertEqual(info.port, 49010)
+        XCTAssertEqual(info.hostName, "Kens-Mac")
+
+        let parsed = XPlaneLink.parseHostPort("192.168.1.25:49010")
+        XCTAssertEqual(parsed.host, "192.168.1.25")
+        XCTAssertEqual(parsed.port, 49010)
+        XCTAssertEqual(XPlaneLink.parseHostPort("127.0.0.1").port, nil)
+    }
+
+    @MainActor
+    func testOilTempUnitHandlingForSR22AndBench() {
+        let d = UserDefaults.standard
+        let prevUnit = d.object(forKey: "oilTempSourceUnit")
+        let prevProfile = d.object(forKey: "aircraftProfile")
+        defer {
+            if let prevUnit { d.set(prevUnit, forKey: "oilTempSourceUnit") } else { d.removeObject(forKey: "oilTempSourceUnit") }
+            if let prevProfile { d.set(prevProfile, forKey: "aircraftProfile") } else { d.removeObject(forKey: "aircraftProfile") }
+        }
+        d.set(EngineComputer.OilTempSourceUnit.auto.rawValue, forKey: "oilTempSourceUnit")
+        d.set(AircraftProfile.sr22G1.id, forKey: "aircraftProfile")
+
+        // Live X-Plane SR22 sends 119°F on oil_temperature_deg_C[0] -> must NOT double-convert to 246°F
+        XCTAssertEqual(EngineComputer.oilTempF([.oilTemp: 119.0], isBench: false) ?? 0, 119.0, accuracy: 0.1)
+        // Offline Bench Mode sends 82°C -> converts to 179.6°F
+        XCTAssertEqual(EngineComputer.oilTempF([.oilTemp: 82.0], isBench: true) ?? 0, 179.6, accuracy: 0.1)
+    }
+
+    func testPanelSyncMessageRoundTrip() throws {
+        let cmdMsg = PanelSyncMessage.command(.heading)
+        let encodedCmd = try XCTUnwrap(PanelSync.encodeMessage(cmdMsg))
+        XCTAssertEqual(encodedCmd.last, 0x0A)
+        XCTAssertEqual(PanelSync.decodeMessage(Data(encodedCmd.dropLast())), cmdMsg)
+
+        let tel = TelemetrySyncSnapshot(
+            isLive: true,
+            values: [.altitude: 4500, .airspeed: 120, .autopilot: 1],
+            traffic: [:],
+            gfc: GFC500Status(lvlActive: false, trackMode: true),
+            endpoint: "127.0.0.1:49000"
+        )
+        let telMsg = PanelSyncMessage.telemetry(tel)
+        let encodedTel = try XCTUnwrap(PanelSync.encodeMessage(telMsg))
+        XCTAssertEqual(PanelSync.decodeMessage(Data(encodedTel.dropLast())), telMsg)
+    }
+
+    func testXPlaneFMSExportAndImportRoundTrip() throws {
+        let kuza = Waypoint(ident: "KUZA", type: "A", lat: 34.9878, lon: -81.0572, region: "K7")
+        let clt = Waypoint(ident: "CLT", type: "V", lat: 35.1903, lon: -80.9518, region: "K7", target: 4500)
+        let krdu = Waypoint(ident: "KRDU", type: "A", lat: 35.8776, lon: -78.7875, region: "K7")
+
+        let fmsText = FlightPlanImport.xplaneFMSString(from: [kuza, clt, krdu])
+        XCTAssertTrue(fmsText.contains("1100 Version"))
+        XCTAssertTrue(fmsText.contains("ADEP KUZA"))
+        XCTAssertTrue(fmsText.contains("ADES KRDU"))
+        XCTAssertTrue(fmsText.contains("NUMENR 3"))
+
+        let parsed = try XCTUnwrap(FlightPlanImport.parseXPlaneFMS(fmsText, source: "Test", database: .none, near: nil))
+        XCTAssertEqual(parsed.waypoints.map(\.ident), ["KUZA", "CLT", "KRDU"])
+        XCTAssertEqual(parsed.waypoints[1].target ?? 0, 4500, accuracy: 0.1)
+
+        let bridgePkt = XPlaneFMSBridge.makeOutboundPacket(plan: [kuza, clt, krdu], active: 1)
+        XCTAssertEqual(bridgePkt.op, "set_plan")
+        XCTAssertEqual(bridgePkt.active, 1)
+        XCTAssertEqual(bridgePkt.waypoints.count, 3)
+        XCTAssertEqual(bridgePkt.waypoints[0].type, 1)
+        XCTAssertEqual(bridgePkt.waypoints[1].type, 3)
+    }
 }

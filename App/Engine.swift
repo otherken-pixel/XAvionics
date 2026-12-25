@@ -5,8 +5,15 @@ import SwiftUI
 @MainActor
 final class EngineComputer: ObservableObject {
     enum LeanMode: String { case rop = "ROP LEAN", lop = "LOP LEAN", egt = "EGT LEAN" }
+    enum OilTempSourceUnit: String, CaseIterable {
+        case auto = "Auto (SR22 °F / Others °C)"
+        case fahrenheit = "Direct °F (X-Plane SR22)"
+        case celsius = "Convert °C → °F"
+    }
 
     static let cylinders = 6
+    /// X-Plane 12 100LL Avgas density (~5.87 lb/gal = 2.662 kg/US gal).
+    static let avgasKgPerGallon = 2.662
 
     /// US gallons. Nil until the pilot enters it.
     @Published private(set) var remaining: Double?
@@ -40,13 +47,34 @@ final class EngineComputer: ObservableObject {
 
     static func fahrenheit(_ celsius: Double) -> Double { celsius * 9 / 5 + 32 }
 
-    static func oilTempF(_ values: [DataRef: Double]) -> Double? {
-        values[.oilTemp].map(fahrenheit)
+    /// Converts X-Plane's `oil_temperature_deg_C[0]` into °F.
+    /// X-Plane's Cirrus SR22 (and some GA aircraft) report oil temperature directly in °F on that dataref,
+    /// whereas Offline Bench Mode outputs °C.
+    static func oilTempF(_ values: [DataRef: Double], isBench: Bool = UserDefaults.standard.bool(forKey: "bench")) -> Double? {
+        guard let raw = values[.oilTemp] else { return nil }
+        let modeRaw = UserDefaults.standard.string(forKey: "oilTempSourceUnit") ?? OilTempSourceUnit.auto.rawValue
+        let mode = OilTempSourceUnit(rawValue: modeRaw) ?? .auto
+        switch mode {
+        case .fahrenheit:
+            return raw
+        case .celsius:
+            return fahrenheit(raw)
+        case .auto:
+            if isBench { return fahrenheit(raw) }
+            if raw > 118 || AircraftProfile.current.id.hasPrefix("sr22") {
+                return raw
+            }
+            return fahrenheit(raw)
+        }
     }
 
-    /// Avgas weighs about 2.72 kg a US gallon.
+    /// Fuel flow in US gallons/hour using X-Plane 12's 100LL Avgas density.
     static func gph(_ values: [DataRef: Double]) -> Double? {
-        values[.fuelFlow].map { $0 * 3600 / 2.72 }
+        values[.fuelFlow].map { $0 * 3600 / avgasKgPerGallon }
+    }
+
+    static func tankGallons(_ kg: Double) -> Double {
+        kg / avgasKgPerGallon
     }
 
     static func cht(_ values: [DataRef: Double]) -> [Double?] {
@@ -91,6 +119,10 @@ final class EngineComputer: ObservableObject {
         guard let values else {
             history = []
             return
+        }
+        if remaining == nil, let l = values[.fuelLeft], let r = values[.fuelRight], (l + r) > 0.1 {
+            remaining = Self.tankGallons(l + r)
+            save()
         }
         if let flow = Self.gph(values), flow > 0 {
             let burned = flow * elapsed / 3600
@@ -501,8 +533,8 @@ struct EnginePage: View {
 
         let tankMax = max(10.0, AircraftProfile.current.fuelFullGal / 2.0)
         return VStack(spacing: 6) {
-            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
-            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map { $0 / 2.72 }, format: "%.1f", range: 0...tankMax)
+            GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map(EngineComputer.tankGallons), format: "%.1f", range: 0...tankMax)
+            GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map(EngineComputer.tankGallons), format: "%.1f", range: 0...tankMax)
             row("EST Fuel Remaining", remaining.map { String(format: "%.1f gal", $0) })
             row("Fuel Used", String(format: "%.1f gal", computer.used))
             row("Endurance", hours.map(clock))
@@ -562,6 +594,12 @@ struct EnginePage: View {
                 default:
                     Text("Engine Menu").font(.headline)
                     key("EST Fuel Remaining") { open(.remaining) }
+                    key("Sync Fuel from Tanks") {
+                        if let l = value(.fuelLeft), let r = value(.fuelRight) {
+                            computer.setRemaining(EngineComputer.tankGallons(l + r))
+                        }
+                        flyout = .none
+                    }
                     key("Calibrate FFLOW", enabled: false) {}
                     key("Set Full/Tabs") { open(.full) }
                     key("Engine Advisories") { flyout = .advisories }

@@ -910,7 +910,7 @@ struct MFDMap: View {
             context.stroke(path, with: .color(.cyan), lineWidth: 3)
         }
 
-        let tanks = values[.fuelLeft].flatMap { left in values[.fuelRight].map { (left + $0) / 2.72 } }
+        let tanks = values[.fuelLeft].flatMap { left in values[.fuelRight].map { EngineComputer.tankGallons(left + $0) } }
         if fuelRing, speed > 30, let flow = EngineComputer.gph(values), flow > 0.5,
            let gallons = computer.remaining ?? tanks {
             let miles = gallons / flow * speed

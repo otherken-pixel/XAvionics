@@ -841,7 +841,11 @@ struct SettingsView: View {
     let save: (String, Screen, Bool) -> Void
     @EnvironmentObject private var computer: EngineComputer
     @EnvironmentObject private var atc: ATCEngine
+    @EnvironmentObject private var panelSync: PanelSync
+    @EnvironmentObject private var fmsBridge: XPlaneFMSBridge
+    @EnvironmentObject private var link: XPlaneLink
     @AppStorage("aircraftProfile") private var profileID = AircraftProfile.sr22G1.id
+    @AppStorage("oilTempSourceUnit") private var oilTempSourceUnit = EngineComputer.OilTempSourceUnit.auto.rawValue
     @AppStorage("vr") private var vr = 70
     @AppStorage("vx") private var vx = 78
     @AppStorage("vy") private var vy = 101
@@ -885,13 +889,62 @@ struct SettingsView: View {
                     }
                 }
                 Section("X-Plane 12 Host (leave blank for automatic BECN discovery)") {
-                    TextField("Auto-discover or e.g. 192.168.1.20", text: $host)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled()
-                    if let found = discoveredHost {
-                        Button("Use discovered X-Plane at \(found)") { host = found }
+                    if panelSync.role == .companion {
+                        Text("Companion Mode active — X-Plane telemetry & autopilot commands route through your Mac Master.")
+                            .font(.caption)
                             .foregroundStyle(.cyan)
+                    } else {
+                        TextField("Auto-discover or e.g. 127.0.0.1 or 192.168.1.20:49000", text: $host)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                        if let found = discoveredHost {
+                            Button("Use discovered X-Plane at \(found)") { host = found }
+                                .foregroundStyle(.cyan)
+                        }
                     }
+                    LabeledContent("Connection", value: link.isLive
+                                   ? "LIVE (\(link.session.connectedEndpoint.isEmpty ? "X-Plane" : link.session.connectedEndpoint))"
+                                   : (link.session.connectedEndpoint.isEmpty ? "Disconnected" : link.session.connectedEndpoint))
+                    if !link.session.lastCommandSent.isEmpty {
+                        LabeledContent("Last Command (\(link.session.commandsSent))", value: link.session.lastCommandSent)
+                            .font(.caption.monospaced())
+                    }
+                    if let err = link.session.lastSendError {
+                        Text("UDP Error: \(err)").font(.caption).foregroundStyle(.red)
+                    }
+                }
+                Section("Multi-Device Sync (Mac ↔ iPad Mini)") {
+                    Picker("Sync Role", selection: $panelSync.role) {
+                        ForEach(PanelSync.Role.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    LabeledContent("Status", value: panelSync.status)
+                    if panelSync.role == .companion {
+                        TextField("Optional Mac IP (leave blank for Bonjour)", text: $panelSync.manualMasterHost)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                    }
+                    Text("Set Mac to Master and iPad Mini to Companion on the same Wi-Fi. All telemetry, autopilot buttons, knobs, and flight plans stay 100% synced.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("Engine Telemetry Units") {
+                    Picker("Oil Temp Dataref Unit", selection: $oilTempSourceUnit) {
+                        ForEach(EngineComputer.OilTempSourceUnit.allCases, id: \.rawValue) { unit in
+                            Text(unit.rawValue).tag(unit.rawValue)
+                        }
+                    }
+                }
+                Section("X-Plane 12 Flight Plan Sync (G1000 / FMS)") {
+                    LabeledContent("2-Way FMS Bridge", value: fmsBridge.status)
+                    HStack {
+                        Button("Push Plan to X-Plane") { fmsBridge.pushActivePlanNow() }
+                            .disabled(!fmsBridge.isBridgeConnected || panelSync.role == .companion)
+                        Spacer()
+                        Button("Export .fms File") { _ = fmsBridge.exportActivePlanToFMSFile() }
+                    }
+                    Text("Drop tools/XAvionics_FMS_Bridge.lua into X-Plane 12/Resources/plugins/FlyWithLua/Scripts/ for automatic 2-way G1000 flight plan sync.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Section("Aircraft Profile (V-speeds, Smart Glide & Fuel)") {
                     Picker("Aircraft", selection: $profileID) {

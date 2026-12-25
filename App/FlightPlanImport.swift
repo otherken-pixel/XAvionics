@@ -46,7 +46,14 @@ enum FlightPlanImport {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // 1. XML formats (.fpl or .gpx)
+        // 1. X-Plane .fms format (v3 or v1100)
+        if trimmed.hasPrefix("I\n") || trimmed.hasPrefix("I\r\n") || trimmed.hasPrefix("A\n") || trimmed.contains("1100 Version") || trimmed.contains("3 version") {
+            if let fms = parseXPlaneFMS(trimmed, source: source, database: database, near: near) {
+                return fms
+            }
+        }
+
+        // 2. XML formats (.fpl or .gpx)
         if trimmed.hasPrefix("<?xml") || trimmed.contains("<flight-plan") || trimmed.contains("<gpx") {
             if let data = trimmed.data(using: .utf8) {
                 return parseXML(data: data, source: source, database: database, near: near)
@@ -70,7 +77,11 @@ enum FlightPlanImport {
         defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
         let ext = fileURL.pathExtension.lowercased()
-        let label = ext == "fpl" ? "Garmin .fpl" : ext == "gpx" ? "ForeFlight GPX" : fileURL.lastPathComponent
+        let label = ext == "fpl" ? "Garmin .fpl" : ext == "gpx" ? "ForeFlight GPX" : ext == "fms" ? "X-Plane .fms" : fileURL.lastPathComponent
+        if ext == "fms" {
+            let text = String(decoding: data, as: UTF8.self)
+            return parseXPlaneFMS(text, source: label, database: database, near: near)
+        }
         if ext == "fpl" || ext == "gpx" || ext == "xml" {
             return parseXML(data: data, source: label, database: database, near: near)
         }
@@ -547,6 +558,102 @@ enum FlightPlanImport {
             return "\(first) – \(last)"
         }
         return String(fallback.prefix(24))
+    }
+
+    // MARK: - X-Plane v1100 .fms Export & Import
+
+    /// Exports a flight plan in X-Plane 12 v1100 `.fms` format (`Output/FMS plans/*.fms`).
+    static func xplaneFMSString(from waypoints: [Waypoint], cycle: String = "2601") -> String {
+        let enroute = waypoints.filter { $0.leg?.missed != true }
+        var lines: [String] = [
+            "I",
+            "1100 Version",
+            "CYCLE \(cycle)"
+        ]
+        if let dep = enroute.first, dep.type == "A" {
+            lines.append("ADEP \(dep.ident)")
+        }
+        if let dest = enroute.last, dest.type == "A", enroute.count > 1 {
+            lines.append("ADES \(dest.ident)")
+        }
+        lines.append("NUMENR \(enroute.count)")
+        for (idx, wp) in enroute.enumerated() {
+            let xpType: Int
+            switch wp.type {
+            case "A": xpType = 1
+            case "N": xpType = 2
+            case "V": xpType = 3
+            case "F": xpType = 11
+            default:  xpType = 28
+            }
+            let special: String
+            if idx == 0 && wp.type == "A" {
+                special = "ADEP"
+            } else if idx == enroute.count - 1 && wp.type == "A" {
+                special = "ADES"
+            } else {
+                special = "DRCT"
+            }
+            let alt = wp.target ?? wp.leg?.altitude ?? 0
+            lines.append(String(format: "%d %@ %@ %.6f %.6f %.6f",
+                                xpType, wp.ident, special, alt, wp.lat, wp.lon))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Parses an X-Plane v3 or v1100 `.fms` flight plan string.
+    static func parseXPlaneFMS(_ text: String, source: String, database: NavDatabase,
+                               near: GeoPoint?) -> ImportedFlightPlan? {
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        var waypoints: [Waypoint] = []
+        var anchor = near
+
+        for line in lines {
+            let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard parts.count >= 5, let xpType = Int(parts[0]),
+                  [1, 2, 3, 11, 28].contains(xpType) else { continue }
+            let ident = parts[1].uppercased()
+            // v1100: type ident special alt lat lon (6 fields); v3: type ident alt lat lon (5 fields)
+            let (altStr, latStr, lonStr): (String, String, String)
+            if parts.count >= 6, Double(parts[3]) != nil, Double(parts[4]) != nil, Double(parts[5]) != nil {
+                (altStr, latStr, lonStr) = (parts[3], parts[4], parts[5])
+            } else if Double(parts[2]) != nil, Double(parts[3]) != nil, Double(parts[4]) != nil {
+                (altStr, latStr, lonStr) = (parts[2], parts[3], parts[4])
+            } else {
+                continue
+            }
+            guard let lat = Double(latStr), let lon = Double(lonStr),
+                  abs(lat) <= 90, abs(lon) <= 180, (lat != 0 || lon != 0) else { continue }
+            let alt = Double(altStr) ?? 0
+            let coord = GeoPoint(lat: lat, lon: lon)
+            let typeCode: String = switch xpType {
+            case 1: "A"
+            case 2: "N"
+            case 3: "V"
+            case 11: "F"
+            default: "U"
+            }
+
+            if !ident.isEmpty && ident != "----",
+               let match = database.find(ident, near: coord).first,
+               match.point.distance(to: coord) < 5.0 {
+                var wp = match
+                if alt > 0 { wp.target = alt }
+                waypoints.append(wp)
+                anchor = wp.point
+            } else {
+                var wp = Waypoint(ident: ident.isEmpty ? shortCoordIdent(coord) : ident,
+                                  type: typeCode, lat: lat, lon: lon, region: "")
+                if alt > 0 { wp.target = alt }
+                waypoints.append(wp)
+                anchor = coord
+            }
+        }
+
+        guard !waypoints.isEmpty else { return nil }
+        let routeStr = waypoints.map(\.ident).joined(separator: " ")
+        return ImportedFlightPlan(name: makeTitle(waypoints: waypoints, fallback: routeStr),
+                                  source: source, rawRoute: routeStr, waypoints: waypoints)
     }
 }
 

@@ -22,8 +22,8 @@ extension PFDView {
                 GaugeBar(name: "OIL PSI", value: isLive ? values[.oilPressure] : nil, range: 0...100)
                 GaugeBar(name: "CHT", value: isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil,
                          range: 0...500, caution: 420, limit: 460)
-                GaugeBar(name: "FUEL L", value: isLive ? values[.fuelLeft].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...tankMax)
-                GaugeBar(name: "FUEL R", value: isLive ? values[.fuelRight].map { $0 / 2.72 } : nil, format: "%.1f", range: 0...tankMax)
+                GaugeBar(name: "FUEL L", value: isLive ? values[.fuelLeft].map(EngineComputer.tankGallons) : nil, format: "%.1f", range: 0...tankMax)
+                GaugeBar(name: "FUEL R", value: isLive ? values[.fuelRight].map(EngineComputer.tankGallons) : nil, format: "%.1f", range: 0...tankMax)
                 GaugeBar(name: "VOLTS", value: isLive ? values[.volts] : nil, format: "%.1f", range: 0...32, limit: 30)
             }
             .padding(8)

@@ -8,6 +8,11 @@ extension XPlaneLink {
 
     /// Wings level and zero vertical speed (blue LVL button, AFMS §7 p. 7-5–7-6), engaging AP + YD if off.
     func levelFlight() {
+        guard isLive else { return }
+        if isCompanionRelayed {
+            onCompanionLevel?()
+            return
+        }
         lvlActive = true
         trackMode = false
         if !isOn(.autopilot) { press(.autopilot) }
@@ -33,6 +38,11 @@ extension XPlaneLink {
     /// - ALT: ±10 ft clamped to ±200 ft from captured reference altitude
     /// - PIT: ±0.5° nose up/down
     func nudge(_ direction: Double) {
+        guard isLive else { return }
+        if isCompanionRelayed {
+            onCompanionNudge?(direction)
+            return
+        }
         onPitchWheel?()
         lvlActive = false
         if isOn(.vsMode, 2), let rate = values[.selectedVerticalSpeed] {

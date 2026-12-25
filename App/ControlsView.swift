@@ -214,38 +214,33 @@ struct ControlsView: View {
 
     private var yokeStrip: some View {
         HStack(spacing: 8) {
-            Text(apDiscHoldStart != nil ? "HOLD 5s · ESP" : "AP DISC (Yoke)")
-                .font(.subheadline.bold())
-                .foregroundStyle(.white)
-                .frame(width: 148, height: 36)
-                .background(apDiscHoldStart != nil ? Color.orange : Color(red: 0.72, green: 0.12, blue: 0.12),
-                            in: RoundedRectangle(cornerRadius: 8))
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard apDiscHoldStart == nil else { return }
+            Button {
+                CockpitHaptics.modeEngage()
+                press(.apDisconnect)
+            } label: {
+                Text(apDiscHoldStart != nil ? "HOLD 5s · ESP" : "AP DISC (Yoke)")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 148, height: 36)
+                    .background(apDiscHoldStart != nil ? Color.orange : Color(red: 0.72, green: 0.12, blue: 0.12),
+                                in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .simultaneousGesture(LongPressGesture(minimumDuration: 5.0)
+                .onChanged { pressing in
+                    if pressing && apDiscHoldStart == nil {
                         apDiscHoldStart = Date()
                         setESPInterrupted(true)
-                        if on(.autopilot) || on(.yawDamper) || gfc.apDisconnected != nil || gfc.ydDisconnected != nil {
-                            press(.apDisconnect)
-                        }
-                        apDiscHoldTask?.cancel()
-                        apDiscHoldTask = Task {
-                            try? await Task.sleep(nanoseconds: 5_000_000_000)
-                            guard !Task.isCancelled else { return }
-                            await MainActor.run {
-                                if gfc.espEnabled {
-                                    toggleESP()
-                                    CockpitAudio.shared.playChime()
-                                }
-                            }
-                        }
                     }
-                    .onEnded { _ in
-                        apDiscHoldTask?.cancel()
-                        apDiscHoldTask = nil
-                        apDiscHoldStart = nil
-                        setESPInterrupted(false)
-                    })
+                }
+                .onEnded { _ in
+                    apDiscHoldStart = nil
+                    setESPInterrupted(false)
+                    if gfc.espEnabled {
+                        toggleESP()
+                        CockpitAudio.shared.playChime()
+                    }
+                })
 
             key((values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA", lit: on(.togaStatus)) { press(.goAround) }
                 .frame(width: 78, height: 38)

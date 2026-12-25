@@ -21,7 +21,7 @@ extension Navigator {
         }
         if let leftKg = values[.fuelLeft], let rightKg = values[.fuelRight],
            (values[.autopilot] ?? 0) >= 1 {
-            let imbalanceGal = abs(leftKg - rightKg) / 2.72
+            let imbalanceGal = EngineComputer.tankGallons(abs(leftKg - rightKg))
             if imbalanceGal > 15.0 {
                 now.append(String(format: "GFC 500 Limit: Fuel imbalance %.1f gal (> 15 gal)", imbalanceGal))
             }

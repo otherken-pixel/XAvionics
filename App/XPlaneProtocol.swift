@@ -1,7 +1,7 @@
 import Foundation
 
 /// Values read from X-Plane. The raw value is the index echoed back by RREF.
-enum DataRef: Int32, CaseIterable {
+enum DataRef: Int32, CaseIterable, Codable {
     case pitch
     case roll
     case airspeed
@@ -290,10 +290,13 @@ enum DataRef: Int32, CaseIterable {
 }
 
 /// Buttons pressed in X-Plane with a UDP "CMND" message.
-enum XCommand: String {
+enum XCommand: String, Codable, CaseIterable {
     case autopilot = "sim/autopilot/servos_toggle"
+    case servosOn = "sim/autopilot/servos_on"
+    case servosOff = "sim/autopilot/servos_off"
     case apDisconnect = "sim/autopilot/servos_off_any"
     case flightDirector = "sim/autopilot/fdir_toggle"
+    case flightDirectorOn = "sim/autopilot/fdir_on"
     case yawDamper = "sim/systems/yaw_damper_toggle"
     case level = "sim/autopilot/wing_leveler"
     case heading = "sim/autopilot/heading"
@@ -313,7 +316,38 @@ enum XCommand: String {
     case swapNav2 = "sim/radios/nav2_standy_flip"
     case ident = "sim/transponder/transponder_ident"
 
-    var packet: Data { Data("CMND\0".utf8) + Data(rawValue.utf8) }
+    /// X-Plane UDP CMND format: "CMND\0" + null-terminated command path.
+    /// Trailing \0 prevents X-Plane from reading leftover bytes from prior RREF/DREF packets.
+    var packet: Data {
+        var data = Data("CMND\0".utf8)
+        data.append(contentsOf: rawValue.utf8)
+        data.append(0)
+        return data
+    }
+}
+
+/// X-Plane's UDP "BECN" multicast beacon (239.255.1.1:49707).
+enum BECN {
+    struct Info: Equatable {
+        let port: UInt16
+        let hostName: String?
+    }
+
+    /// Parses the UDP receive port (bytes 19..20, little-endian) and optional computer name.
+    static func parse(_ data: Data) -> Info? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 21, bytes.starts(with: Array("BECN".utf8)) else { return nil }
+        let rawPort = UInt16(bytes[19]) | (UInt16(bytes[20]) << 8)
+        let port = rawPort > 0 ? rawPort : 49000
+        var name: String? = nil
+        if bytes.count > 21 {
+            let tail = bytes[21...]
+            let end = tail.firstIndex(of: 0) ?? tail.endIndex
+            let str = String(bytes: tail[..<end], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let str, !str.isEmpty { name = str }
+        }
+        return Info(port: port, hostName: name)
+    }
 }
 
 /// X-Plane's UDP "RREF" messages. Numbers are little-endian.
@@ -376,7 +410,7 @@ enum RREF {
 }
 
 /// Another aircraft. Slot 0 is our own, so it is never asked for.
-struct Target: Equatable {
+struct Target: Equatable, Codable {
     var lat = 0.0, lon = 0.0
     var elevation = 0.0         // metres above sea level
     var verticalSpeed = 0.0     // fpm (estimated from elevation delta)

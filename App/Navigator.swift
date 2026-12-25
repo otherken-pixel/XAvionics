@@ -94,6 +94,9 @@ final class Navigator: ObservableObject {
     }()
     /// True when this device is a Companion synced to a Master device (suppresses X-Plane GPS override).
     var isCompanionSlave = false
+    /// True when `XPlaneFMSBridge` is connected to X-Plane's G1000/FMS so native G1000 GPS can drive the AP
+    /// without fighting `override_gps = 1` during normal en-route legs.
+    var fmsBridgeConnected = false
     /// Where the active leg starts after a Direct-To.
     var origin: GeoPoint?
     weak var link: XPlaneLink?
@@ -954,11 +957,44 @@ final class Navigator: ObservableObject {
         }
     }
 
+    /// Applies a flight plan received live from X-Plane's G1000 via `XPlaneFMSBridge`.
+    func applySyncedXPlanePlan(_ waypoints: [Waypoint], activeIndex: Int?) {
+        plan = waypoints
+        offPlan = nil
+        origin = nil
+        obsCourse = nil
+        pattern = nil
+        suspended = false
+        isVectored = false
+        if let idx = activeIndex, waypoints.indices.contains(idx) {
+            active = idx
+        } else if waypoints.count > 1 {
+            active = 1
+        } else {
+            active = waypoints.isEmpty ? nil : 0
+        }
+        if let lastAirport = waypoints.last(where: { $0.type == "A" }) {
+            UserDefaults.standard.set(lastAirport.ident, forKey: "destination")
+        }
+        save()
+        update()
+    }
+
     private func drive(_ g: Guidance, speed: Double) {
         guard !isCompanionSlave, let link else { return }
-        if !overriding && !link.isBench {
-            link.write("sim/operation/override/override_gps", 1)
-            overriding = true
+        // When the 2-way G1000 FMS bridge is live and we're flying a normal route (no custom GTN hold/OBS/offset),
+        // let X-Plane's native G1000 drive the GPS needles & AP without fighting override_gps.
+        let needsDirectOverride = !fmsBridgeConnected || pattern != nil || obsCourse != nil
+            || offsetMiles != 0 || offPlan != nil || g.to.leg != nil
+        if !link.isBench {
+            if !needsDirectOverride {
+                if overriding { release() }
+                return
+            }
+            if !overriding {
+                link.write("sim/operation/override/override_gps", 1)
+                overriding = true
+            }
         }
         // Auto-slew the PFD HSI course pointer to active GPS DTK when on GPS (non-OBS).
         if Int(link.values[.source] ?? 2) == 2 && obsCourse == nil {
