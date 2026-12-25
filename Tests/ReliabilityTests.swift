@@ -77,4 +77,12 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertTrue(text.hasSuffix("Z"))
         XCTAssertEqual(Navigator.formatETA(nil, useUTC: true), "--:--")
     }
+
+    func testVoiceOverDescribesTheFlight() {
+        XCTAssertEqual(PanelDescription.flight([:], isLive: false), "No data")
+        let text = PanelDescription.flight([.airspeed: 120.4, .altitude: 3010, .heading: 359.8, .verticalSpeed: -480,
+                                            .roll: -20, .autopilot: 1], isLive: true)
+        XCTAssertEqual(text, "airspeed 120 knots, altitude 3010 feet, heading 360, descending 500 feet per minute, "
+                       + "bank 20 degrees left, autopilot on")
+    }
 }

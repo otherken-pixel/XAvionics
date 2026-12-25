@@ -146,7 +146,7 @@ final class Navigator: ObservableObject {
     var planAirports: [String] {
         var seen: [String] = []
         let fields = plan.filter { $0.type == "A" && $0.leg == nil }.map(\.ident)
-        let destination = UserDefaults.standard.string(forKey: "destination") ?? ""
+        let destination = UserDefaults.standard.string(forKey: SettingKey.destination) ?? ""
         for ident in fields + (plan.contains { $0.leg?.kind == .approach } ? [destination] : [])
         where !ident.isEmpty && !seen.contains(ident) {
             seen.append(ident)
@@ -247,7 +247,7 @@ final class Navigator: ObservableObject {
         stop()
         plan = waypoints
         if let destination, !destination.isEmpty {
-            UserDefaults.standard.set(destination, forKey: "destination")
+            UserDefaults.standard.set(destination, forKey: SettingKey.destination)
         }
         save()
         if plan.count > 1 {
@@ -267,7 +267,7 @@ final class Navigator: ObservableObject {
     func setAsideLivePlan() {
         let defaults = UserDefaults.standard
         guard defaults.data(forKey: "livePlan") == nil else { return }
-        let live = LivePlan(plan: plan, destination: defaults.string(forKey: "destination") ?? "")
+        let live = LivePlan(plan: plan, destination: defaults.string(forKey: SettingKey.destination) ?? "")
         defaults.set(try? JSONEncoder().encode(live), forKey: "livePlan")
     }
 
@@ -279,7 +279,7 @@ final class Navigator: ObservableObject {
         defaults.removeObject(forKey: "livePlan")
         stop()
         plan = live.plan
-        defaults.set(live.destination, forKey: "destination")
+        defaults.set(live.destination, forKey: SettingKey.destination)
         tempCompEnabled = false
         destTempC = nil
         save()
@@ -611,7 +611,7 @@ final class Navigator: ObservableObject {
         stop()
         plan = imported.waypoints
         if let lastAirport = plan.last(where: { $0.type == "A" }) {
-            UserDefaults.standard.set(lastAirport.ident, forKey: "destination")
+            UserDefaults.standard.set(lastAirport.ident, forKey: SettingKey.destination)
         }
         save()
         activatePlan()
@@ -654,7 +654,7 @@ final class Navigator: ObservableObject {
             offsetMiles: offsetMiles,
             tempCompEnabled: tempCompEnabled,
             destTempC: destTempC,
-            destination: UserDefaults.standard.string(forKey: "destination") ?? "",
+            destination: UserDefaults.standard.string(forKey: SettingKey.destination) ?? "",
             pendingImports: pendingImports
         )
     }
@@ -686,7 +686,7 @@ final class Navigator: ObservableObject {
         tempCompEnabled = snap.tempCompEnabled
         destTempC = snap.destTempC
         if !snap.destination.isEmpty {
-            UserDefaults.standard.set(snap.destination, forKey: "destination")
+            UserDefaults.standard.set(snap.destination, forKey: SettingKey.destination)
         }
         pendingImports = snap.pendingImports
         save()
@@ -1024,7 +1024,7 @@ final class Navigator: ObservableObject {
             active = merged.count > 1 ? index.map { min($0, merged.count - 1) } ?? 1 : (merged.isEmpty ? nil : 0)
         }
         if let lastAirport = merged.last(where: { $0.type == "A" && $0.leg == nil }) {
-            UserDefaults.standard.set(lastAirport.ident, forKey: "destination")
+            UserDefaults.standard.set(lastAirport.ident, forKey: SettingKey.destination)
         }
         save()
         update()

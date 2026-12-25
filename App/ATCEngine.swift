@@ -448,7 +448,7 @@ final class ATCEngine: ObservableObject {
             navigator?.loadScenarioPlan(built.waypoints, destination: scenario.destination)
         } else if inTrainer && !preloadPlan {
             navigator?.clear()
-            UserDefaults.standard.set(scenario.destination, forKey: "destination")
+            UserDefaults.standard.set(scenario.destination, forKey: SettingKey.destination)
         }
 
         if case .coldTempComp(let tempC) = scenario.event, inTrainer {
@@ -1084,7 +1084,7 @@ final class ATCEngine: ObservableObject {
         let squawk = Int((v[.squawk] ?? 1200).rounded())
         let xpdr = Int((v[.transponderMode] ?? 1).rounded())
         let altSel = Int((v[.selectedAltitude] ?? 0).rounded())
-        let mins = UserDefaults.standard.integer(forKey: "minimums")
+        let mins = UserDefaults.standard.integer(forKey: SettingKey.minimums)
         let mic = Int((v[.micSelect] ?? 6).rounded())
         let activeFreq = Int((mic == 7 ? (v[.com2Active] ?? 0) : (v[.com1Active] ?? 0)).rounded())
         let freqTuned = abs(activeFreq - step.frequencyKhz) <= 10 || isListeningTo(frequencyKhz: step.frequencyKhz, values: v)

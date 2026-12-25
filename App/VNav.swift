@@ -41,7 +41,7 @@ struct VerticalPath {
 extension Navigator {
     /// Active destination airport identifier (en route destination or loaded approach airport).
     var destinationIdent: String {
-        let saved = UserDefaults.standard.string(forKey: "destination") ?? ""
+        let saved = UserDefaults.standard.string(forKey: SettingKey.destination) ?? ""
         if hasApproach && !saved.isEmpty { return saved }
         if let lastApt = plan.last(where: { $0.type == "A" && $0.leg == nil }) { return lastApt.ident }
         return saved

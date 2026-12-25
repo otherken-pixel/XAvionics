@@ -30,9 +30,9 @@ final class AuralAlerts: ObservableObject {
 
     /// The minimums the pilot set, adjusted for Cold Temperature Compensation when they are barometric.
     static func effectiveMinimums(_ navigator: Navigator) -> Int {
-        let minimums = UserDefaults.standard.integer(forKey: "minimums")
+        let minimums = UserDefaults.standard.integer(forKey: SettingKey.minimums)
         guard minimums > 0 else { return 0 }
-        guard !UserDefaults.standard.bool(forKey: "minimumsRA"), navigator.tempCompEnabled,
+        guard !UserDefaults.standard.bool(forKey: SettingKey.minimumsRA), navigator.tempCompEnabled,
               (navigator.destTempC ?? 15) < 0 else { return minimums }
         return Int(navigator.compensatedAltitude(Double(minimums),
                                                  fieldElevation: navigator.destinationElevationFt).rounded())
@@ -64,7 +64,7 @@ final class AuralAlerts: ObservableObject {
         // Pilot's Guide §2.7 (p. 2-27): Minimums arms at > +150 ft above minimums and inhibits on ground.
         let minimums = Double(Self.effectiveMinimums(navigator))
         if minimums > 0, speed > 30 {
-            let current = UserDefaults.standard.bool(forKey: "minimumsRA") ? (values[.radioAltitude] ?? 9999) : altitude
+            let current = UserDefaults.standard.bool(forKey: SettingKey.minimumsRA) ? (values[.radioAltitude] ?? 9999) : altitude
             if current > minimums + 150 {
                 minimumsCalled = false
             } else if current <= minimums, !minimumsCalled, descent > 100 {

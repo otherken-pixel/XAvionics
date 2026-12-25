@@ -82,6 +82,7 @@ struct CommsCoachView: View {
                         .font(.body)
                         .foregroundStyle(showPaceSettings ? .cyan : .gray)
                 }
+                .accessibilityLabel("Copy-by-ear and pace settings")
                 .buttonStyle(.plain)
                 .help("EFB Copy-by-Ear & Controller Pace settings")
 
@@ -93,6 +94,7 @@ struct CommsCoachView: View {
                         .font(.title3)
                         .foregroundStyle(showAllSteps ? .cyan : .gray)
                 }
+                .accessibilityLabel("Show all mission steps")
                 .buttonStyle(.plain)
                 .help("Show all mission steps")
 
@@ -105,6 +107,7 @@ struct CommsCoachView: View {
                             .font(.title3)
                             .foregroundStyle(.gray)
                     }
+                    .accessibilityLabel("Close")
                     .buttonStyle(.plain)
                 }
             }
@@ -467,6 +470,7 @@ struct CommsCoachView: View {
                         .frame(width: 36, height: 40)
                         .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
                 }
+                .accessibilityLabel("Say again")
                 .buttonStyle(.plain)
                 .help("Say Again (Replay ATC audio)")
 
@@ -478,6 +482,7 @@ struct CommsCoachView: View {
                         .frame(width: 36, height: 40)
                         .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
                 }
+                .accessibilityLabel("Skip to next step")
                 .buttonStyle(.plain)
                 .help("Skip to next ATC step")
             }

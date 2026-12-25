@@ -86,7 +86,7 @@ final class ApproachTracker: ObservableObject {
                 isRecording = true
                 startedAt = Date()
                 samples = []
-                let apt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? "APPCH"
+                let apt = UserDefaults.standard.string(forKey: SettingKey.destination) ?? navigator.planAirports.last ?? "APPCH"
                 let proc = navigator.loadedProcedureName ?? (Int(v[.source] ?? 2) == 2 ? "GPS Approach" : "ILS / LOC")
                 activeTitle = "\(apt) · \(proc)"
                 liveSampleCount = 0

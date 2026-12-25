@@ -17,24 +17,24 @@ struct PortraitPFDView: View {
     var traffic: [Int: Target] = [:]
     let set: (DataRef, Double) -> Void
 
-    @AppStorage("vr") private var vr = 70
-    @AppStorage("vx") private var vx = 78
-    @AppStorage("vy") private var vy = 101
-    @AppStorage("vg") private var vg = 88
-    @AppStorage("vref") private var vref = 80
-    @AppStorage("minimums") private var minimums = 0
-    @AppStorage("minimumsRA") private var minimumsRA = false
-    @AppStorage("pfdSkyPointer") private var skyPointer = true
-    @AppStorage("pfdTwoCueFD") private var twoCueFD = false
-    @AppStorage("pfdHsiArc") private var hsiArc = false
-    @AppStorage("pfdBaroHpa") private var baroHpa = false
-    @AppStorage("pfdBaroPreset") private var baroPreset = 29.92
-    @AppStorage("displayBrightness") private var brightness = 1.0
-    @AppStorage("pfdSvtEnabled") private var svtEnabled = true
-    @AppStorage("pfdSvtRunways") private var svtRunways = true
-    @AppStorage("pfdSvtTaws") private var svtTaws = true
-    @AppStorage("pfdSvtFpm") private var svtFpm = true
-    @AppStorage("pfdSvt60Fps") private var svt60Fps = false
+    @AppStorage(SettingKey.vr) private var vr = 70
+    @AppStorage(SettingKey.vx) private var vx = 78
+    @AppStorage(SettingKey.vy) private var vy = 101
+    @AppStorage(SettingKey.vg) private var vg = 88
+    @AppStorage(SettingKey.vref) private var vref = 80
+    @AppStorage(SettingKey.minimums) private var minimums = 0
+    @AppStorage(SettingKey.minimumsRA) private var minimumsRA = false
+    @AppStorage(SettingKey.pfdSkyPointer) private var skyPointer = true
+    @AppStorage(SettingKey.pfdTwoCueFD) private var twoCueFD = false
+    @AppStorage(SettingKey.pfdHsiArc) private var hsiArc = false
+    @AppStorage(SettingKey.pfdBaroHpa) private var baroHpa = false
+    @AppStorage(SettingKey.pfdBaroPreset) private var baroPreset = 29.92
+    @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
+    @AppStorage(SettingKey.pfdSvtEnabled) private var svtEnabled = true
+    @AppStorage(SettingKey.pfdSvtRunways) private var svtRunways = true
+    @AppStorage(SettingKey.pfdSvtTaws) private var svtTaws = true
+    @AppStorage(SettingKey.pfdSvtFpm) private var svtFpm = true
+    @AppStorage(SettingKey.pfdSvt60Fps) private var svt60Fps = false
 
     @ObservedObject private var terrain = TerrainStore.shared
     @State private var runways = RunwayDatabase.empty
@@ -128,6 +128,9 @@ struct PortraitPFDView: View {
                                 ctx.clip(to: Path(CGRect(origin: .zero, size: Self.canvasSize)))
                                 drawCanvas(ctx, now: timeline.date)
                             }
+                            .accessibilityElement()
+                            .accessibilityLabel("Primary flight display")
+                            .accessibilityValue(PanelDescription.flight(values, isLive: isLive))
                         }
                     }
                     .contentShape(Rectangle())
@@ -310,7 +313,7 @@ struct PortraitPFDView: View {
 
         if let cam {
             if svtRunways {
-                let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+                let destApt = UserDefaults.standard.string(forKey: SettingKey.destination) ?? navigator.planAirports.last ?? ""
                 SVTRunwayRenderer.draw(
                     ctx,
                     cam: cam,
@@ -617,8 +620,8 @@ struct PortraitPFDView: View {
         ctx.stroke(Path(bar), with: .color(pMagenta.opacity(0.65)), lineWidth: 1)
         let gs = values[.groundSpeed]
         let ete = Navigator.formatETE(navigator.activeETESeconds(gsKt: gs))
-        let useUTC = UserDefaults.standard.object(forKey: "navTimeUTC") == nil
-            ? true : UserDefaults.standard.bool(forKey: "navTimeUTC")
+        let useUTC = UserDefaults.standard.object(forKey: SettingKey.navTimeUTC) == nil
+            ? true : UserDefaults.standard.bool(forKey: SettingKey.navTimeUTC)
         let eta = Navigator.formatETA(navigator.activeETESeconds(gsKt: gs), useUTC: useUTC)
         let txt = String(format: "%@  %03.0f°  %.1fNM  %@  %@", g.to.ident, g.course, g.distance, ete, eta)
         drawText(ctx, txt, at: CGPoint(x: bar.midX, y: bar.midY), size: 13, color: pMagenta)

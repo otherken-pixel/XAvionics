@@ -22,34 +22,34 @@ struct PFDView: View {
     let set: (DataRef, Double) -> Void
 
     // SR22 G1 POH V-speed defaults (editable in PFD Menu and Settings)
-    @AppStorage("vr") var vr = 70
-    @AppStorage("vx") var vx = 78
-    @AppStorage("vy") var vy = 101
-    @AppStorage("vg") var vg = 88
-    @AppStorage("vref") var vref = 80
-    @AppStorage("minimums") var minimums = 0
-    @AppStorage("minimumsRA") var minimumsRA = false
-    @AppStorage("pfdSkyPointer") var skyPointer = true
-    @AppStorage("pfdTwoCueFD") var twoCueFD = false
-    @AppStorage("pfdHsiArc") var hsiArc = false
+    @AppStorage(SettingKey.vr) var vr = 70
+    @AppStorage(SettingKey.vx) var vx = 78
+    @AppStorage(SettingKey.vy) var vy = 101
+    @AppStorage(SettingKey.vg) var vg = 88
+    @AppStorage(SettingKey.vref) var vref = 80
+    @AppStorage(SettingKey.minimums) var minimums = 0
+    @AppStorage(SettingKey.minimumsRA) var minimumsRA = false
+    @AppStorage(SettingKey.pfdSkyPointer) var skyPointer = true
+    @AppStorage(SettingKey.pfdTwoCueFD) var twoCueFD = false
+    @AppStorage(SettingKey.pfdHsiArc) var hsiArc = false
     @AppStorage("pfdHsiMap") var hsiMap = false
-    @AppStorage("pfdBaroHpa") var baroHpa = false
-    @AppStorage("pfdBaroPreset") var baroPreset = 29.92
+    @AppStorage(SettingKey.pfdBaroHpa) var baroHpa = false
+    @AppStorage(SettingKey.pfdBaroPreset) var baroPreset = 29.92
     @AppStorage("pfdWindStyle") var windStyle = 1 // 1: arrow+spd+dir, 2: head/xwind, 3: off
     @AppStorage("pfdTempMode") var tempMode = 0   // 0: OAT, 1: ISA, 2: DALT
     @AppStorage("pfdShowUTC") var showUTC = false
     @AppStorage("pfdHsiRange") var hsiRange = 15.0
     @AppStorage("pfdReversionary") var reversionary = false
-    @AppStorage("displayBrightness") var brightness = 1.0
-    @AppStorage("pfdSvtEnabled") var svtEnabled = true
-    @AppStorage("pfdSvtTaws") var svtTaws = true
-    @AppStorage("pfdSvtRunways") var svtRunways = true
+    @AppStorage(SettingKey.displayBrightness) var brightness = 1.0
+    @AppStorage(SettingKey.pfdSvtEnabled) var svtEnabled = true
+    @AppStorage(SettingKey.pfdSvtTaws) var svtTaws = true
+    @AppStorage(SettingKey.pfdSvtRunways) var svtRunways = true
     @AppStorage("pfdSvtSigns") var svtSigns = true
     @AppStorage("pfdSvtPathways") var svtPathways = true
-    @AppStorage("pfdSvtFpm") var svtFpm = true
+    @AppStorage(SettingKey.pfdSvtFpm) var svtFpm = true
     @AppStorage("pfdSvtHorizonHdg") var svtHorizonHdg = true
     @AppStorage("pfdSvtTraffic") var svtTraffic = true
-    @AppStorage("pfdSvt60Fps") var svt60Fps = false
+    @AppStorage(SettingKey.pfdSvt60Fps) var svt60Fps = false
     @AppStorage("pfdInsetMap") var insetMap = false
 
     @ObservedObject var terrain = TerrainStore.shared
@@ -209,6 +209,9 @@ struct PFDView: View {
                     context.clip(to: Path(CGRect(origin: .zero, size: Self.size)))
                     draw(context, now: timeline.date)
                 }
+                .accessibilityElement()
+                .accessibilityLabel("Primary flight display")
+                .accessibilityValue(PanelDescription.flight(values, isLive: isLive))
             }
         }
         .contentShape(Rectangle())
@@ -952,8 +955,8 @@ struct PFDView: View {
         }
         let gs = values[.groundSpeed]
         let eteStr = Navigator.formatETE(navigator.activeETESeconds(gsKt: gs))
-        let useUTC = UserDefaults.standard.object(forKey: "navTimeUTC") == nil
-            ? true : UserDefaults.standard.bool(forKey: "navTimeUTC")
+        let useUTC = UserDefaults.standard.object(forKey: SettingKey.navTimeUTC) == nil
+            ? true : UserDefaults.standard.bool(forKey: SettingKey.navTimeUTC)
         let etaStr = Navigator.formatETA(navigator.activeETESeconds(gsKt: gs), useUTC: useUTC)
         text(context, "\(from)→ \(guidance.to.ident)", at: CGPoint(x: area.midX, y: 31), size: 19, color: magenta)
         text(context, "DTK \(degrees(guidance.course))  " + String(format: "%.1f NM", guidance.distance),

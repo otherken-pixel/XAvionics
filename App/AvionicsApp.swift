@@ -47,11 +47,11 @@ final class Cockpit: ObservableObject {
                 self.simulator.stopLoop()
                 self.atc.stopAll()
                 // Going to the background also stops the trainer, but training carries on after that.
-                if !UserDefaults.standard.bool(forKey: "bench") { self.navigator.restoreLivePlan() }
+                if !UserDefaults.standard.bool(forKey: SettingKey.bench) { self.navigator.restoreLivePlan() }
             }
         }
         // Closed while training, and since switched back to X-Plane.
-        if !UserDefaults.standard.bool(forKey: "bench") { navigator.restoreLivePlan() }
+        if !UserDefaults.standard.bool(forKey: SettingKey.bench) { navigator.restoreLivePlan() }
         connext.start(navigator: navigator, link: link)
         panelSync.start(navigator: navigator, link: link, atc: atc)
         fmsBridge.start(navigator: navigator, link: link)
@@ -95,7 +95,7 @@ struct AvionicsApp: App {
                     cockpit.connext.handleIncomingFile(url)
                 }
         } defaultValue: {
-            if let saved = UserDefaults.standard.string(forKey: "screen"),
+            if let saved = UserDefaults.standard.string(forKey: SettingKey.screen),
                let screen = Screen(rawValue: saved) {
                 return screen
             }
@@ -105,7 +105,7 @@ struct AvionicsApp: App {
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:
-                cockpit.link.resume(host: UserDefaults.standard.string(forKey: "host") ?? "")
+                cockpit.link.resume(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
             case .background:
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }

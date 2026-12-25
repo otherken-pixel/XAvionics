@@ -12,7 +12,7 @@ struct GI275View: View {
     private enum Page: String, CaseIterable { case adi = "ADI", hsi = "HSI" }
     @State private var page = Page.adi
     @State private var stbyBaroOffset = 0.0 // independent standby altimeter offset in inHg if adjusted
-    @AppStorage("displayBrightness") private var brightness = 1.0
+    @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
     private let cyan = Color(red: 0, green: 0.90, blue: 1)
     private let magenta = Color(red: 1, green: 0.24, blue: 0.94)
@@ -55,6 +55,9 @@ struct GI275View: View {
                             drawHSI(context, center: center, r: r)
                         }
                     }
+                    .accessibilityElement()
+                    .accessibilityLabel("Standby instrument")
+                    .accessibilityValue(PanelDescription.flight(values, isLive: isLive))
                     .frame(width: side * 0.86, height: side * 0.86)
                     .overlay(Circle().stroke(Color(white: 0.45), lineWidth: 3))
                     .contentShape(Circle())

@@ -157,7 +157,7 @@ final class XPlaneLink: ObservableObject {
             session.connectedEndpoint = "Waiting for Mac Master…"
             return
         }
-        if UserDefaults.standard.bool(forKey: "bench") { return startBench() }
+        if UserDefaults.standard.bool(forKey: SettingKey.bench) { return startBench() }
 
         startBeaconListener()
         let trimmed = host.trimmingCharacters(in: .whitespaces)
@@ -178,7 +178,7 @@ final class XPlaneLink: ObservableObject {
 
     private func isRunning(host: String) -> Bool {
         if isCompanionRelayed { return !isBench && socketFD < 0 && beaconFD < 0 }
-        let wantsBench = UserDefaults.standard.bool(forKey: "bench")
+        let wantsBench = UserDefaults.standard.bool(forKey: SettingKey.bench)
         if wantsBench || isBench { return wantsBench && isBench }
         guard requestedHost == host.trimmingCharacters(in: .whitespaces) else { return false }
         // Without an address yet, waiting for the beacon is all there is to do.

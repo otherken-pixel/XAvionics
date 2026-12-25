@@ -25,8 +25,8 @@ struct ControlsView: View {
     @State private var apDiscHoldStart: Date?
     @State private var apDiscHoldTask: Task<Void, Never>?
     @State private var yokePTTHeld = false
-    @AppStorage("displayBrightness") private var brightness = 1.0
-    @AppStorage("com833") private var com833 = false
+    @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
+    @AppStorage(SettingKey.com833) private var com833 = false
 
     var body: some View {
         GeometryReader { geo in

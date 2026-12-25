@@ -43,13 +43,13 @@ struct MFDView: View {
     @AppStorage("mfdBar3") private var bar3 = DataBarField.ete
     @AppStorage("mfdBar4") private var bar4 = DataBarField.eta
     @AppStorage("mfdBar5") private var bar5 = DataBarField.gs
-    @AppStorage("navTimeUTC") private var navTimeUTC = true
+    @AppStorage(SettingKey.navTimeUTC) private var navTimeUTC = true
     @AppStorage("fplColumn1") private var column1 = Column.dtk
     @AppStorage("fplColumn2") private var column2 = Column.dis
     @AppStorage("fplColumn3") private var column3 = Column.cum
     @AppStorage("fplCollapse") private var collapse = false
     @AppStorage("nearestRunway") private var minimumRunway = 2500
-    @AppStorage("displayBrightness") private var brightness = 1.0
+    @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
     @ObservedObject private var glide = SmartGlide.shared
     @State private var mapData = MapData()
     @State private var book = AirportBook()

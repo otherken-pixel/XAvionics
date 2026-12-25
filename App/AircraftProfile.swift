@@ -59,19 +59,19 @@ struct AircraftProfile: Identifiable, Equatable, Hashable {
     }
 
     static var current: AircraftProfile {
-        forID(UserDefaults.standard.string(forKey: "aircraftProfile") ?? sr22G1.id)
+        forID(UserDefaults.standard.string(forKey: SettingKey.aircraftProfile) ?? sr22G1.id)
     }
 
     /// Persists this profile and applies its V-speed and fuel defaults.
     func apply() {
         let defaults = UserDefaults.standard
-        defaults.set(id, forKey: "aircraftProfile")
-        defaults.set(vr, forKey: "vr")
-        defaults.set(vx, forKey: "vx")
-        defaults.set(vy, forKey: "vy")
-        defaults.set(vg, forKey: "vg")
-        defaults.set(vref, forKey: "vref")
-        defaults.set(fuelFullGal, forKey: "fuelFull")
-        defaults.set(fuelTabsGal, forKey: "fuelTabs")
+        defaults.set(id, forKey: SettingKey.aircraftProfile)
+        defaults.set(vr, forKey: SettingKey.vr)
+        defaults.set(vx, forKey: SettingKey.vx)
+        defaults.set(vy, forKey: SettingKey.vy)
+        defaults.set(vg, forKey: SettingKey.vg)
+        defaults.set(vref, forKey: SettingKey.vref)
+        defaults.set(fuelFullGal, forKey: SettingKey.fuelFull)
+        defaults.set(fuelTabsGal, forKey: SettingKey.fuelTabs)
     }
 }

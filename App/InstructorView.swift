@@ -351,6 +351,7 @@ struct InstructorView: View {
                                 Button(role: .destructive) { rsg.clearCustomBinding(for: action) } label: {
                                     Image(systemName: "xmark.circle")
                                 }
+                                .accessibilityLabel("Clear binding for \(action.rawValue)")
                                 .buttonStyle(.plain)
                             }
                         }
@@ -411,6 +412,7 @@ struct InstructorView: View {
                             Button(role: .destructive) { midi.clearBinding(for: action) } label: {
                                 Image(systemName: "xmark.circle")
                             }
+                            .accessibilityLabel("Clear binding for \(action.rawValue)")
                             .buttonStyle(.plain)
                         }
                     }

@@ -125,13 +125,13 @@ struct GTNView: View {
     @State var metarText: String = ""
     @State var metarLoading = false
     @AppStorage("autoScroll") private var autoScroll = true
-    @AppStorage("destination") var destination = ""
+    @AppStorage(SettingKey.destination) var destination = ""
     @AppStorage("gtnFplLeftField") private var fplLeftField = FplField.dtk
     @AppStorage("gtnFplRightField") private var fplRightField = FplField.dis
-    @AppStorage("navTimeUTC") private var navTimeUTC = true
-    @AppStorage("mapRange") private var mapRange = 20.0
-    @AppStorage("com833") var com833 = false
-    @AppStorage("displayBrightness") var brightness = 1.0
+    @AppStorage(SettingKey.navTimeUTC) private var navTimeUTC = true
+    @AppStorage(SettingKey.mapRange) private var mapRange = 20.0
+    @AppStorage(SettingKey.com833) var com833 = false
+    @AppStorage(SettingKey.displayBrightness) var brightness = 1.0
 
     // The procedure being chosen.
     @State var procIdent = ""
@@ -495,8 +495,10 @@ struct GTNView: View {
     private func knobPair(_ name: String, turn: @escaping (Int) -> Void) -> some View {
         HStack(spacing: 2) {
             Button { turn(-1) } label: { Image(systemName: "arrow.counterclockwise").frame(width: 28, height: 32) }
+                .accessibilityLabel("\(name) knob left")
             Text(name).font(.system(size: 9)).foregroundStyle(.gray)
             Button { turn(1) } label: { Image(systemName: "arrow.clockwise").frame(width: 28, height: 32) }
+                .accessibilityLabel("\(name) knob right")
         }
         .buttonStyle(.plain)
         .background(Color(white: 0.2), in: Capsule())

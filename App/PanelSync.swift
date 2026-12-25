@@ -273,7 +273,7 @@ final class PanelSync: ObservableObject {
             link.onCompanionToggleTrack = nil
             link.onCompanionToggleESP = nil
             if wasRelayed {
-                link.start(host: UserDefaults.standard.string(forKey: "host") ?? "")
+                link.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
             }
         }
     }

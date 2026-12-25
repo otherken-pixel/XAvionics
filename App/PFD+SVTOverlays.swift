@@ -167,7 +167,7 @@ extension PFDView {
     // MARK: - Garmin G500 TXi SVT Conformal Overlays
 
     func drawSVTRunways(_ context: GraphicsContext, cam: SVTCamera) {
-        let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+        let destApt = UserDefaults.standard.string(forKey: SettingKey.destination) ?? navigator.planAirports.last ?? ""
         let activeSet = Set(navigator.planAirports)
         SVTRunwayRenderer.draw(
             context,
@@ -187,7 +187,7 @@ extension PFDView {
             .prefix(10)
 
         var placed: [CGPoint] = []
-        let activeDest = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+        let activeDest = UserDefaults.standard.string(forKey: SettingKey.destination) ?? navigator.planAirports.last ?? ""
 
         for apt in airports {
             let elevFt = runways.elevations[apt.ident]

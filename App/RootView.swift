@@ -35,11 +35,11 @@ struct Fitted<Content: View>: View {
 }
 
 struct RootView: View {
-    @AppStorage("host") private var host = ""
-    @AppStorage("bench") private var bench = false
+    @AppStorage(SettingKey.host) private var host = ""
+    @AppStorage(SettingKey.bench) private var bench = false
     @AppStorage("coverTab") private var coverTabRaw = CoverTab.gi275.rawValue
     @AppStorage("autoFlexPose") private var autoFlexPose = true
-    @AppStorage("duoSplitRightPane") private var duoSplitRightPane = "MFD"
+    @AppStorage(SettingKey.duoSplitRightPane) private var duoSplitRightPane = "MFD"
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     /// What this window shows when unfolded / full-screen.
     @Binding var screen: Screen
@@ -435,7 +435,7 @@ struct RootView: View {
             if host.isEmpty && !bench && session.discoveredHost == nil { showSettings = true }
         }
         .onChange(of: screen) { _, new in
-            UserDefaults.standard.set(new.rawValue, forKey: "screen")
+            UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
             if new == .atcCoach { showATC = false }
         }
     }
@@ -443,7 +443,7 @@ struct RootView: View {
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
         guard isDuo, !didApplyDefaultDuoScreen else { return }
         didApplyDefaultDuoScreen = true
-        if UserDefaults.standard.string(forKey: "screen") == nil {
+        if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
             screen = .duoStack
         }
     }
@@ -754,6 +754,7 @@ private struct DockedTrainerTopBar: View {
                     .background(simulator.isPaused ? Color.green : Color(white: 0.22), in: Capsule())
                     .foregroundStyle(simulator.isPaused ? .black : .white)
             }
+            .accessibilityLabel(simulator.isPaused ? "Resume" : "Pause")
             .buttonStyle(.plain)
 
             Button {
@@ -874,15 +875,15 @@ struct SettingsView: View {
     @EnvironmentObject private var fmsBridge: XPlaneFMSBridge
     @EnvironmentObject private var link: XPlaneLink
     @EnvironmentObject private var keyboard: KeyboardShortcutManager
-    @AppStorage("aircraftProfile") private var profileID = AircraftProfile.sr22G1.id
-    @AppStorage("oilTempSourceUnit") private var oilTempSourceUnit = EngineComputer.OilTempSourceUnit.auto.rawValue
-    @AppStorage("vr") private var vr = 70
-    @AppStorage("vx") private var vx = 78
-    @AppStorage("vy") private var vy = 101
-    @AppStorage("vg") private var vg = 88
-    @AppStorage("vref") private var vref = 80
-    @AppStorage("cockpitHaptics") private var cockpitHaptics = true
-    @AppStorage("pfdSvt60Fps") private var svt60Fps = false
+    @AppStorage(SettingKey.aircraftProfile) private var profileID = AircraftProfile.sr22G1.id
+    @AppStorage(SettingKey.oilTempSourceUnit) private var oilTempSourceUnit = EngineComputer.OilTempSourceUnit.auto.rawValue
+    @AppStorage(SettingKey.vr) private var vr = 70
+    @AppStorage(SettingKey.vx) private var vx = 78
+    @AppStorage(SettingKey.vy) private var vy = 101
+    @AppStorage(SettingKey.vg) private var vg = 88
+    @AppStorage(SettingKey.vref) private var vref = 80
+    @AppStorage(SettingKey.cockpitHaptics) private var cockpitHaptics = true
+    @AppStorage(SettingKey.pfdSvt60Fps) private var svt60Fps = false
     @AppStorage("autoFlexPose") private var autoFlexPose = true
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     @State private var geminiKeyDraft = ""
@@ -1012,6 +1013,7 @@ struct SettingsView: View {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.secondary)
                                 }
+                                .accessibilityLabel("Clear binding for \(action.rawValue)")
                                 .buttonStyle(.plain)
                             }
                         }

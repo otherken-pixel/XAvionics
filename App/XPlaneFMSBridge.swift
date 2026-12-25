@@ -328,7 +328,7 @@ final class XPlaneFMSBridge: ObservableObject {
         if let bridgeAddress {
             target = bridgeAddress
         } else {
-            let savedHost = UserDefaults.standard.string(forKey: "host") ?? ""
+            let savedHost = UserDefaults.standard.string(forKey: SettingKey.host) ?? ""
             let (parsedHost, _) = XPlaneLink.parseHostPort(savedHost)
             let ip = parsedHost.isEmpty ? (link?.discoveredHost ?? "127.0.0.1") : parsedHost
             var addr = sockaddr_in()
