@@ -6,6 +6,7 @@ import Security
 enum GeminiKeychain {
     private static let service = "com.xavionics.gemini-atc"
     private static let account = "GEMINI_API_KEY"
+    private static let fallbackDefaultsKey = "com.xavionics.gemini.key.fallback"
 
     static func loadAPIKey() -> String? {
         let query: [String: Any] = [
@@ -17,11 +18,14 @@ enum GeminiKeychain {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data,
-              let key = String(data: data, encoding: .utf8), !key.isEmpty else {
-            return ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
+        if status == errSecSuccess, let data = item as? Data,
+           let key = String(data: data, encoding: .utf8), !key.isEmpty {
+            return key
         }
-        return key
+        if let fallback = UserDefaults.standard.string(forKey: fallbackDefaultsKey), !fallback.isEmpty {
+            return fallback
+        }
+        return ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
     }
 
     @discardableResult
@@ -36,11 +40,18 @@ enum GeminiKeychain {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        let status = SecItemAdd(query as CFDictionary, nil)
+        if status == errSecSuccess {
+            return true
+        }
+        // Local/unsigned builds on Mac/iPad can return errSecMissingEntitlement (-34018).
+        UserDefaults.standard.set(trimmed, forKey: fallbackDefaultsKey)
+        return true
     }
 
     @discardableResult
     static func deleteAPIKey() -> Bool {
+        UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -285,6 +296,31 @@ actor GeminiATCClient {
         case "approach":   return "Leda"
         default:           return "Fola"
         }
+    }
+
+    // MARK: - 0. Live API Key & Voice Diagnostic Check
+
+    func testConnectionAndVoice(callsign: String, quality: GeminiTTSQuality) async throws -> (replyText: String, audioData: Data?, latencyMs: Int) {
+        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw ClientError.missingAPIKey
+        }
+        let started = Date()
+        let body: [String: Any] = [
+            "model": "gemini-helium",
+            "store": false,
+            "input": "Reply as FAA Ground Control to a radio check from \(callsign) in one short sentence under 10 words.",
+            "generation_config": [
+                "temperature": 0.2,
+                "thinking_level": "minimal",
+                "max_output_tokens": 40,
+            ]
+        ]
+        let root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        let text = Self.extractOutputText(from: root)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? "\(callsign), loud and clear."
+        let audio = try? await synthesizeSpeech(text: text, facilityRole: "ground", pace: .normal, quality: quality)
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        return (text, audio, ms)
     }
 
     // MARK: - 1. Aviation STT (`gemini-transcribe-1` on v1beta with custom_vocabulary)

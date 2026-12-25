@@ -14,6 +14,7 @@ final class Cockpit: ObservableObject {
     let tracker = ApproachTracker()
     let simulator = FlightSimulator()
     let atc = ATCEngine()
+    let keyboard = KeyboardShortcutManager()
     private var tick: Timer?
 
     init() {
@@ -55,6 +56,7 @@ final class Cockpit: ObservableObject {
         panelSync.start(navigator: navigator, link: link, atc: atc)
         fmsBridge.start(navigator: navigator, link: link)
         midi.start(link: link, navigator: navigator, atc: atc)
+        keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
         rsgGfc500.start(link: link, navigator: navigator)
         tracker.start(link: link, navigator: navigator)
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -86,6 +88,7 @@ struct AvionicsApp: App {
                 .environmentObject(cockpit.tracker)
                 .environmentObject(cockpit.simulator)
                 .environmentObject(cockpit.atc)
+                .environmentObject(cockpit.keyboard)
                 .onOpenURL { url in
                     cockpit.connext.handleIncomingFile(url)
                 }

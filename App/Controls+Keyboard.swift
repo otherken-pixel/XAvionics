@@ -78,6 +78,32 @@ extension XPlaneLink {
         set(.baro, to: max(28.0, min(31.0, ((value * 100).rounded() + clicks) / 100)))
     }
 
+    /// Engages VS mode and automatically dials ±500 fpm if currently level with ALT SEL > 150 ft away
+    /// (works in both Live X-Plane 12 and Offline Bench Mode; writes VS after command so X-Plane doesn't zero it).
+    func engageVSWithSmartRate() {
+        let wasVS = isOn(.vsMode, 2)
+        press(.verticalSpeed)
+        guard !wasVS else { return }
+        let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+        let alt = values[.altitude] ?? 0
+        let altSel = values[.selectedAltitude] ?? alt
+        let targetVS: Double
+        if abs(curVS) < 120 && abs(altSel - alt) > 150 {
+            targetVS = altSel > alt ? 500 : -500
+        } else {
+            targetVS = Self.clampVS(curVS)
+        }
+        set(.selectedVerticalSpeed, to: targetVS)
+    }
+
+    /// Engages IAS (FLC) mode synced to current airspeed.
+    func engageIASMode() {
+        if !isOn(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
+            set(.selectedAirspeed, to: Self.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
+        }
+        press(.indicatedAirspeed)
+    }
+
     /// COM 1 standby: whole megahertz, or 25 kHz steps.
     func tuneCom(megahertz: Int, steps: Int) {
         guard let value = values[.com1Standby] else { return }

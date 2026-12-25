@@ -190,10 +190,17 @@ struct ControlsView: View {
                     navigator.toggleVNAV()
                 }
                 gmcKey("VS", lit: on(.vsMode, 2)) {
-                    if !on(.vsMode, 2), let vs = values[.verticalSpeed] {
-                        set(.selectedVerticalSpeed, XPlaneLink.clampVS((vs / 100).rounded() * 100))
-                    }
+                    let wasVS = on(.vsMode, 2)
                     press(.verticalSpeed)
+                    if !wasVS {
+                        let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+                        let alt = values[.altitude] ?? 0
+                        let altSel = values[.selectedAltitude] ?? alt
+                        let targetVS = (abs(curVS) < 120 && abs(altSel - alt) > 150)
+                            ? (altSel > alt ? 500.0 : -500.0)
+                            : XPlaneLink.clampVS(curVS)
+                        set(.selectedVerticalSpeed, targetVS)
+                    }
                 }
             }
             .frame(width: 82)
@@ -250,31 +257,22 @@ struct ControlsView: View {
             key("CWS", lit: false) { press(.cws) }
                 .frame(width: 72, height: 38)
 
-            // Yoke Push-to-Talk (Press & Hold)
-            HStack(spacing: 4) {
-                Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
-                    .font(.caption.bold())
-                Text("PTT")
-                    .font(.subheadline.bold())
+            // Yoke Push-to-Talk (Tap to Talk / Tap to Send — never conflicts with ScrollView)
+            Button {
+                CockpitHaptics.softkeyTap()
+                atc.handlePTTPress()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
+                        .font(.caption.bold())
+                    Text(atc.isListeningMic ? "TX" : "PTT")
+                        .font(.subheadline.bold())
+                }
+                .foregroundStyle(.white)
+                .frame(width: 74, height: 38)
+                .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
             }
-            .foregroundStyle(.white)
-            .frame(width: 74, height: 38)
-            .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if !yokePTTHeld {
-                            yokePTTHeld = true
-                            atc.beginHoldPTT()
-                        }
-                    }
-                    .onEnded { _ in
-                        if yokePTTHeld {
-                            yokePTTHeld = false
-                            atc.endHoldPTT()
-                        }
-                    }
-            )
+            .buttonStyle(.plain)
 
             Button(action: toggleESP) {
                 let espText = gfc.espActiveReason.map { "ESP \($0)" } ?? (gfc.espEnabled ? "ESP ON" : "ESP OFF")
@@ -379,6 +377,10 @@ struct ControlsView: View {
         if on(.speedMode, 2) { return String(format: "IAS %.0f kt", values[.selectedAirspeed] ?? 0) }
         if on(.altitudeMode, 2) {
             let held = values[.altitudeHoldFt] ?? values[.altitude] ?? 0
+            let altSel = values[.selectedAltitude] ?? held
+            if abs(altSel - held) > 150 {
+                return String(format: "ALT %.0f · %.0f ARMED (VS/IAS)", (held / 10).rounded() * 10, altSel)
+            }
             return String(format: "ALT %.0f ft", (held / 10).rounded() * 10)
         }
         if gfc.trackMode, let bug = values[.headingBug] {

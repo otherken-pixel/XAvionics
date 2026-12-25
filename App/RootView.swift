@@ -231,6 +231,9 @@ struct RootView: View {
 
             ZStack(alignment: .topTrailing) {
                 Color.black.ignoresSafeArea()
+                HardwareKeyCaptureOverlay(manager: cockpit.keyboard)
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
 
                 VStack(spacing: 0) {
                     // Auto-hiding 36 pt Top Cockpit Bar: docked above instruments ONLY in Offline Trainer mode
@@ -420,6 +423,9 @@ struct RootView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            cockpit.keyboard.onToggleATCDrawer = {
+                withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
+            }
             if host.isEmpty && !bench && session.discoveredHost == nil { showSettings = true }
         }
         .onChange(of: screen) { _, new in
@@ -854,6 +860,7 @@ struct SettingsView: View {
     @EnvironmentObject private var panelSync: PanelSync
     @EnvironmentObject private var fmsBridge: XPlaneFMSBridge
     @EnvironmentObject private var link: XPlaneLink
+    @EnvironmentObject private var keyboard: KeyboardShortcutManager
     @AppStorage("aircraftProfile") private var profileID = AircraftProfile.sr22G1.id
     @AppStorage("oilTempSourceUnit") private var oilTempSourceUnit = EngineComputer.OilTempSourceUnit.auto.rawValue
     @AppStorage("vr") private var vr = 70
@@ -872,7 +879,11 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            ZStack {
+                HardwareKeyCaptureOverlay(manager: keyboard)
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                Form {
                 Section("Gemini AI IFR ATC (Live X-Plane 12 & Offline)") {
                     HStack {
                         Text("API Status")
@@ -928,6 +939,58 @@ struct SettingsView: View {
                         }
                     Toggle("Ambient Party-Line Traffic Chatter", isOn: $atc.aiPartyLineEnabled)
                     Toggle("Proactive Handoffs & Deviation Callouts", isOn: $atc.proactiveHandoffsEnabled)
+                    Button {
+                        atc.testGeminiKeyAndVoice()
+                        CockpitHaptics.softkeyTap()
+                    } label: {
+                        HStack {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                            Text(atc.aiIsTestingKey ? "Testing Gemini Key & VHF Audio..." : "Test Gemini Key & Radio Audio")
+                        }
+                    }
+                    .disabled(atc.aiIsTestingKey)
+                    if let status = atc.aiTestStatus {
+                        Text(status)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(status.hasPrefix("✓") ? .green : (status.hasPrefix("✗") ? .red : .orange))
+                    }
+                }
+                Section("Keyboard Shortcuts (Hold Spacebar = Default PTT)") {
+                    Text("Tap any action and press a key (or modifier + key) on your keyboard to bind it. Press Esc to cancel.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let learning = keyboard.learningAction {
+                        Text("Listening for key for \"\(learning.rawValue)\"... (press Esc to cancel)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.cyan)
+                    }
+                    ForEach(KeyboardShortcutManager.Action.allCases) { action in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(action.rawValue).font(.subheadline)
+                                Text(action.category).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(keyboard.learningAction == action ? "Press Key..." : keyboard.bindingLabel(for: action)) {
+                                keyboard.learningAction = (keyboard.learningAction == action) ? nil : action
+                                CockpitHaptics.softkeyTap()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(keyboard.learningAction == action ? .cyan : .secondary)
+                            if keyboard.bindings[action] != nil {
+                                Button {
+                                    keyboard.clearBinding(for: action)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    Button("Reset Keyboard Shortcuts to Defaults", role: .destructive) {
+                        keyboard.resetToDefaults()
+                    }
                 }
                 Section("Standalone Offline Flight Trainer (No X-Plane needed)") {
                     Toggle("Offline Flight Trainer Mode (22 Scenarios + ATC)", isOn: $bench)
@@ -1052,6 +1115,7 @@ struct SettingsView: View {
                 Section("Keyboard or hardware knob box") {
                     Text("Every shortcut uses Option. Arrows set HDG/ALT; with Shift, CRS/OBS and Pitch Wheel. -/= Baro, [/] COM, Option+C CDI, Option+U OBS/UNSUSP, Option+Shift+A AP DISC.")
                         .font(.footnote)
+                    }
                 }
             }
             .navigationTitle("Settings")

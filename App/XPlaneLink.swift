@@ -1011,8 +1011,20 @@ final class XPlaneLink: ObservableObject {
             if was {
                 values[.pitchMode] = 2
             } else {
-                values[.selectedVerticalSpeed] = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+                let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+                let alt = values[.altitude] ?? 0
+                let altSel = values[.selectedAltitude] ?? alt
+                let smartVS: Double
+                if abs(curVS) < 120 && abs(altSel - alt) > 150 {
+                    smartVS = altSel > alt ? 500 : -500
+                } else {
+                    smartVS = curVS
+                }
+                values[.selectedVerticalSpeed] = smartVS
                 values[.vsMode] = 2
+                if abs(altSel - alt) > 100 {
+                    values[.altitudeMode] = 1 // Arm ALTS immediately
+                }
             }
             values[.director] = max(values[.director] ?? 0, 1)
         case .indicatedAirspeed:

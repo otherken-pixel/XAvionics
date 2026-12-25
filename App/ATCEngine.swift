@@ -255,10 +255,13 @@ final class ATCEngine: ObservableObject {
         didSet { UserDefaults.standard.set(aiTTSQuality.rawValue, forKey: "atcGeminiTTSQuality") }
     }
     @Published var aiPartyLineEnabled: Bool = {
-        UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")
+        UserDefaults.standard.object(forKey: "atcPartyLineEnabled") == nil
+            ? true : UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")
     }() {
         didSet { UserDefaults.standard.set(aiPartyLineEnabled, forKey: "atcPartyLineEnabled") }
     }
+    @Published var aiTestStatus: String? = nil
+    @Published var aiIsTestingKey: Bool = false
     @Published var aiIsThinking: Bool = false
     @Published var aiStatusLine: String = "Idle"
     @Published var aiLastSuggestion: String? = nil

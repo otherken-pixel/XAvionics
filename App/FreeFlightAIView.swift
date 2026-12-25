@@ -7,6 +7,7 @@ struct FreeFlightAIView: View {
     @EnvironmentObject private var link: XPlaneLink
     @EnvironmentObject private var navigator: Navigator
     @EnvironmentObject private var atc: ATCEngine
+    @EnvironmentObject private var keyboard: KeyboardShortcutManager
 
     @State private var depInput = ""
     @State private var dstInput = ""
@@ -176,6 +177,27 @@ struct FreeFlightAIView: View {
 
             Toggle("Proactive Handoffs & Deviation Callouts", isOn: $atc.proactiveHandoffsEnabled)
                 .font(.caption)
+
+            HStack(spacing: 8) {
+                Button {
+                    atc.testGeminiKeyAndVoice()
+                    CockpitHaptics.softkeyTap()
+                } label: {
+                    Label(atc.aiIsTestingKey ? "Testing..." : "Test Key & Radio Audio", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                        .background(Color.cyan.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundStyle(.cyan)
+                }
+                .buttonStyle(.plain)
+                .disabled(atc.aiIsTestingKey)
+            }
+
+            if let testStatus = atc.aiTestStatus {
+                Text(testStatus)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(testStatus.hasPrefix("✓") ? .green : (testStatus.hasPrefix("✗") ? .red : .yellow))
+            }
         }
         .padding(10)
         .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
@@ -360,55 +382,46 @@ struct FreeFlightAIView: View {
 
     private var pttControlCard: some View {
         VStack(spacing: 8) {
-            // Press-and-hold PTT bar
-            HStack(spacing: 8) {
-                Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
-                    .font(.title3)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(atc.isListeningMic ? "TRANSMITTING · RELEASE TO SEND" : "HOLD TO TALK (PTT)")
-                        .font(.caption.bold())
-                    if atc.isListeningMic && !atc.liveSpokenText.isEmpty {
-                        Text(atc.liveSpokenText)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.9))
-                    } else {
-                        Text("Also: Option+Space, Yoke PTT, or MIDI button")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
+            // Reliable Tap-to-Talk / Tap-to-Send PTT button (plus Hold-Spacebar hardware PTT!)
+            Button {
+                CockpitHaptics.softkeyTap()
+                atc.handlePTTPress()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
+                        .font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(atc.isListeningMic ? "TRANSMITTING · TAP TO SEND" : "TAP TO TALK · OR HOLD [\(keyboard.bindingLabel(for: .pttHold))]")
+                            .font(.caption.bold())
+                        if atc.isListeningMic && !atc.liveSpokenText.isEmpty {
+                            Text(atc.liveSpokenText)
+                                .font(.caption2)
+                                .lineLimit(1)
+                                .foregroundStyle(.white.opacity(0.9))
+                        } else {
+                            Text("Hold \(keyboard.bindingLabel(for: .pttHold)) on keyboard to talk, release to send")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                    }
+                    Spacer()
+                    if atc.isListeningMic {
+                        GeometryReader { g in
+                            Capsule()
+                                .fill(Color.white)
+                                .frame(width: max(4, g.size.width * CGFloat(atc.micInputLevel)), height: 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(width: 48, height: 8)
                     }
                 }
-                Spacer()
-                if atc.isListeningMic {
-                    GeometryReader { g in
-                        Capsule()
-                            .fill(Color.white)
-                            .frame(width: max(4, g.size.width * CGFloat(atc.micInputLevel)), height: 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(width: 48, height: 8)
-                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity)
+                .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(.white)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-            .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
-            .foregroundStyle(.white)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if !isHoldingPTT {
-                            isHoldingPTT = true
-                            atc.beginHoldPTT()
-                        }
-                    }
-                    .onEnded { _ in
-                        if isHoldingPTT {
-                            isHoldingPTT = false
-                            atc.endHoldPTT()
-                        }
-                    }
-            )
+            .buttonStyle(.plain)
 
             // Quick radio chips
             HStack(spacing: 6) {
@@ -627,35 +640,30 @@ struct FreeFlightAIView: View {
                         .disabled(drillTypedReadback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                // Voice PTT button specifically for readback grading
-                HStack(spacing: 8) {
-                    Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
-                    Text(atc.isListeningMic ? "RECORDING READBACK · RELEASE TO GRADE" : "HOLD TO SPEAK READBACK")
-                        .font(.caption.bold())
-                    Spacer()
+                // Reliable Tap-to-Speak / Tap-to-Grade voice button for readback drills
+                Button {
+                    CockpitHaptics.softkeyTap()
+                    if atc.isListeningMic {
+                        let spoken = atc.liveSpokenText
+                        atc.stopVoiceRecognition(evaluate: false)
+                        drillEngine.evaluatePilotReadback(spoken, atc: atc)
+                    } else {
+                        atc.startVoiceRecognition()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
+                        Text(atc.isListeningMic ? "RECORDING · TAP TO GRADE READBACK" : "TAP TO SPEAK READBACK")
+                            .font(.caption.bold())
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity)
+                    .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .frame(maxWidth: .infinity)
-                .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(.white)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            if !isHoldingPTT {
-                                isHoldingPTT = true
-                                atc.startVoiceRecognition()
-                            }
-                        }
-                        .onEnded { _ in
-                            if isHoldingPTT {
-                                isHoldingPTT = false
-                                let spoken = atc.liveSpokenText
-                                atc.stopVoiceRecognition(evaluate: false)
-                                drillEngine.evaluatePilotReadback(spoken, atc: atc)
-                            }
-                        }
-                )
+                .buttonStyle(.plain)
 
                 if let res = drillEngine.lastResult {
                     VStack(alignment: .leading, spacing: 6) {
