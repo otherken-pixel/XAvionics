@@ -31,11 +31,13 @@ struct PortraitPFDView: View {
     @AppStorage("pfdBaroPreset") private var baroPreset = 29.92
     @AppStorage("displayBrightness") private var brightness = 1.0
     @AppStorage("pfdSvtEnabled") private var svtEnabled = true
+    @AppStorage("pfdSvtRunways") private var svtRunways = true
     @AppStorage("pfdSvtTaws") private var svtTaws = true
     @AppStorage("pfdSvtFpm") private var svtFpm = true
     @AppStorage("pfdSvt60Fps") private var svt60Fps = false
 
     @ObservedObject private var terrain = TerrainStore.shared
+    @State private var runways = RunwayDatabase.empty
 
     private enum PadKind: Equatable { case hdg, crs, alt, baro }
     @State private var keypad: PadKind?
@@ -53,12 +55,21 @@ struct PortraitPFDView: View {
         let trueHdg = values[.trueHeading]
             ?? (values[.heading].map { normalized($0 + navigator.variation) })
             ?? 0
+        let pos = GeoPoint(lat: lat, lon: lon)
         var altM = values[.elevation] ?? ((values[.altitude] ?? 0) * 0.3048)
+        let minEyeOffsetM = 2.4
+        if let raFt = values[.radioAltitude], raFt < 20.0 {
+            altM += max(0, minEyeOffsetM - raFt * 0.3048)
+        }
+        if let nearRwy = runways.nearby(pos, radiusNM: 2.0).first {
+            let rwyEyeM = nearRwy.elevationFt * 0.3048 + minEyeOffsetM
+            if altM < rwyEyeM { altM = rwyEyeM }
+        }
         if let groundM = terrain.elevationMeters(lat: lat, lon: lon) {
-            let minEyeM = Double(groundM) + 5.0
+            let minEyeM = Double(groundM) + 2.6
             if altM < minEyeM { altM = minEyeM }
         }
-        return SVTCamera(position: GeoPoint(lat: lat, lon: lon),
+        return SVTCamera(position: pos,
                          altitudeMeters: altM,
                          trueHeading: trueHdg,
                          pitch: pitch,
@@ -134,6 +145,11 @@ struct PortraitPFDView: View {
         }
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .defersSystemGestures(on: .bottom)
+        .task {
+            if runways.byAirport.isEmpty {
+                runways = await Task.detached { RunwayDatabase.load() }.value
+            }
+        }
     }
 
     // MARK: - Touch-First Garmin Softkey Dock
@@ -289,7 +305,19 @@ struct PortraitPFDView: View {
         var ladder = world
         ladder.translateBy(x: 0, y: pitch * Self.pxPerDeg)
 
-        if cam != nil {
+        if let cam {
+            if svtRunways {
+                let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+                SVTRunwayRenderer.draw(
+                    ctx,
+                    cam: cam,
+                    runways: runways,
+                    activeAirports: Set(navigator.planAirports),
+                    destAirport: destApt,
+                    aglFeet: svtAGLFeet,
+                    clipRect: CGRect(x: 0, y: 0, width: Self.canvasSize.width, height: Self.attHeight)
+                )
+            }
             var zeroLine = Path()
             zeroLine.move(to: CGPoint(x: -800, y: 0))
             zeroLine.addLine(to: CGPoint(x: 800, y: 0))

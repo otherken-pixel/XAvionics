@@ -396,12 +396,17 @@ final class FlightSimulator: ObservableObject {
             throttle = 0.08
             mixture = 1.0
             flaps = 0
-            let rampPos = depRunwayThreshold.moved(0.18, course: normalized(depRunwayHeadingTrue + 90))
+            // Realistic FBO ramp vantage slightly behind and abeam threshold, angled gently toward the runway
+            // so the departure runway is immediately visible in SVT out the front windshield!
+            let rampPos = depRunwayThreshold
+                .moved(0.05, course: normalized(depRunwayHeadingTrue + 180))
+                .moved(0.09, course: normalized(depRunwayHeadingTrue + 90))
             let magVar = Self.magneticVariation(lat: rampPos.lat, lon: rampPos.lon)
-            let magHdg = normalized(depRunwayHeadingTrue - magVar)
+            let magHdg = normalized(depRunwayHeadingTrue - 10.0 - magVar)
+            let rwyMag = normalized(depRunwayHeadingTrue - magVar)
             applyPosition(rampPos, altFt: depFieldElevFt, fieldElevFt: depFieldElevFt,
                           magHeading: magHdg, ias: 0, vs: 0, pitch: 0, roll: 0)
-            link.setOfflineValue(.headingBug, magHdg.rounded())
+            link.setOfflineValue(.headingBug, rwyMag.rounded())
             link.setOfflineValue(.autopilot, 0)
             link.setOfflineValue(.director, 0)
             link.setOfflineValue(.yawDamper, 0)

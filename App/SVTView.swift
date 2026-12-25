@@ -62,23 +62,88 @@ struct SVTCamera {
         projectENU(enu(of: point, altitudeFt: altitudeFt))
     }
 
-    /// Projects a local ENU meter offset relative to the aircraft onto the 1180 x 708 PFD canvas.
-    func projectENU(_ enu: SIMD3<Double>) -> (screen: CGPoint, depthMeters: Double)? {
+    /// Transforms a local ENU meter offset into rotated camera space: (right, up, forward).
+    func cameraSpace(_ enu: SIMD3<Double>) -> SIMD3<Double> {
         let forward = enu.x * sinH + enu.z * cosH
         let right   = enu.x * cosH - enu.z * sinH
         let up      = enu.y
 
         let forward1 = forward * cosP + up * sinP
         let up1      = -forward * sinP + up * cosP
-        guard forward1 > 20.0 else { return nil }
+        let right2   = right * cosR - up1 * sinR
+        let up2      = right * sinR + up1 * cosR
+        return SIMD3<Double>(right2, up2, forward1)
+    }
 
-        let right2 = right * cosR - up1 * sinR
-        let up2    = right * sinR + up1 * cosR
-
-        let sx = viewportCenter.x + focalLen * (right2 / forward1)
-        let sy = viewportCenter.y - focalLen * (up2 / forward1)
+    /// Projects a camera-space point (with `z > 0`) onto the PFD canvas.
+    func projectCameraSpace(_ camPt: SIMD3<Double>) -> CGPoint? {
+        guard camPt.z > 0.5 else { return nil }
+        let sx = viewportCenter.x + focalLen * (camPt.x / camPt.z)
+        let sy = viewportCenter.y - focalLen * (camPt.y / camPt.z)
         guard sx.isFinite, sy.isFinite else { return nil }
-        return (CGPoint(x: sx, y: sy), forward1)
+        return CGPoint(x: sx, y: sy)
+    }
+
+    /// Projects a local ENU meter offset relative to the aircraft onto the 1180 x 708 PFD canvas.
+    func projectENU(_ enu: SIMD3<Double>, nearZ: Double = 20.0) -> (screen: CGPoint, depthMeters: Double)? {
+        let c = cameraSpace(enu)
+        guard c.z > nearZ, let pt = projectCameraSpace(c) else { return nil }
+        return (pt, c.z)
+    }
+
+    /// Clips a 3D ENU polygon against the camera near plane (`forward >= nearZ`) using
+    /// Sutherland-Hodgman clipping, returning screen-space vertices (or empty if fully behind camera).
+    func clipPolygonENU(_ points: [SIMD3<Double>], nearZ: Double = 2.0) -> [CGPoint] {
+        guard points.count >= 3 else { return [] }
+        let camPts = points.map(cameraSpace)
+        var clipped: [SIMD3<Double>] = []
+        clipped.reserveCapacity(camPts.count + 2)
+
+        for i in camPts.indices {
+            let prev = camPts[i == 0 ? camPts.count - 1 : i - 1]
+            let curr = camPts[i]
+            let prevIn = prev.z >= nearZ
+            let currIn = curr.z >= nearZ
+            if prevIn && currIn {
+                clipped.append(curr)
+            } else if prevIn && !currIn {
+                let denom = curr.z - prev.z
+                if abs(denom) > 1e-6 {
+                    let t = (nearZ - prev.z) / denom
+                    clipped.append(prev + (curr - prev) * t)
+                }
+            } else if !prevIn && currIn {
+                let denom = curr.z - prev.z
+                if abs(denom) > 1e-6 {
+                    let t = (nearZ - prev.z) / denom
+                    clipped.append(prev + (curr - prev) * t)
+                }
+                clipped.append(curr)
+            }
+        }
+        guard clipped.count >= 3 else { return [] }
+        let projected = clipped.compactMap(projectCameraSpace)
+        return projected.count >= 3 ? projected : []
+    }
+
+    /// Clips a 3D ENU line segment against the camera near plane (`forward >= nearZ`).
+    func clipSegmentENU(_ a: SIMD3<Double>, _ b: SIMD3<Double>, nearZ: Double = 2.0) -> (CGPoint, CGPoint)? {
+        var ca = cameraSpace(a)
+        var cb = cameraSpace(b)
+        if ca.z < nearZ && cb.z < nearZ { return nil }
+        if ca.z < nearZ {
+            let denom = cb.z - ca.z
+            guard abs(denom) > 1e-6 else { return nil }
+            let t = (nearZ - ca.z) / denom
+            ca = ca + (cb - ca) * t
+        } else if cb.z < nearZ {
+            let denom = cb.z - ca.z
+            guard abs(denom) > 1e-6 else { return nil }
+            let t = (nearZ - ca.z) / denom
+            cb = ca + (cb - ca) * t
+        }
+        guard let pa = projectCameraSpace(ca), let pb = projectCameraSpace(cb) else { return nil }
+        return (pa, pb)
     }
 
     /// Projects a direction given by (trueBearingDeg, elevationAngleDeg) onto the PFD canvas

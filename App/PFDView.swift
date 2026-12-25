@@ -135,20 +135,30 @@ struct PFDView: View {
         let trueHdg = values[.trueHeading]
             ?? (values[.heading].map { normalized($0 + navigator.variation) })
             ?? 0
+        let pos = GeoPoint(lat: lat, lon: lon)
         var altM = values[.elevation] ?? ((values[.altitude] ?? 0) * 0.3048)
+        // Enforce realistic seated cockpit eye height (~8 ft / 2.4 m) above ground & nearby runway pavement
+        // even when offline without cached DEM tiles, so 3D runways never float above pilot eye level!
+        let minEyeOffsetM = 2.4
+        if let raFt = values[.radioAltitude], raFt < 20.0 {
+            altM += max(0, minEyeOffsetM - raFt * 0.3048)
+        }
+        if let nearRwy = runways.nearby(pos, radiusNM: 2.0).first {
+            let rwyEyeM = nearRwy.elevationFt * 0.3048 + minEyeOffsetM
+            if altM < rwyEyeM { altM = rwyEyeM }
+        }
         if let groundM = terrain.elevationMeters(lat: lat, lon: lon) {
-            // Keep pilot eye height cleanly above ground mesh when parked or rolling on runway.
-            let minEyeM = Double(groundM) + 5.0
+            let minEyeM = Double(groundM) + 2.6
             if altM < minEyeM { altM = minEyeM }
         }
-        return SVTCamera(position: GeoPoint(lat: lat, lon: lon),
+        return SVTCamera(position: pos,
                          altitudeMeters: altM,
                          trueHeading: trueHdg,
                          pitch: pitch,
                          roll: roll)
     }
 
-    private var svtAGLFeet: Double {
+    var svtAGLFeet: Double {
         if let ra = values[.radioAltitude] { return ra }
         let altM = values[.elevation] ?? ((values[.altitude] ?? 0) * 0.3048)
         if let lat = values[.latitude], let lon = values[.longitude],

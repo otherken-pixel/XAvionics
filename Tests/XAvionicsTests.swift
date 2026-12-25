@@ -724,4 +724,50 @@ final class XAvionicsTests: XCTestCase {
             XCTAssertEqual(Int((link.values[.com1Active] ?? 0).rounded()), step.frequencyKhz)
         }
     }
+
+    // MARK: - SVT 3D Runway Near-Plane Clipping (Ramp, Hold Short, Takeoff Roll, Flare)
+
+    func testSVTRunwayPolygonAndSegmentClipCleanlyOnThresholdAndTakeoffRoll() throws {
+        // KUZA RWY 02/20 thresholds (666 ft elevation = 203.0 m)
+        let end2  = GeoPoint(lat: 34.980422, lon: -81.058967)
+        let end20 = GeoPoint(lat: 34.995238, lon: -81.055395)
+        let elevFt = 666.0
+        let eyeAltM = elevFt * 0.3048 + 2.4 // ~8 ft cockpit eye height above pavement
+        let hdgTrue = end20.bearing(to: end2) // ~191.2° true
+
+        // 1. Standing AT RW20 threshold (Hold Short / Line Up): near corners are at forward=0
+        let camHold = SVTCamera(position: end20, altitudeMeters: eyeAltM, trueHeading: hdgTrue, pitch: 0, roll: 0)
+        let p1 = camHold.enu(of: end2, altitudeFt: elevFt)
+        let p2 = camHold.enu(of: end20, altitudeFt: elevFt)
+        let axis = p2 - p1
+        let len = hypot(axis.x, axis.z)
+        let perp = SIMD3<Double>(-axis.z / len, 0, axis.x / len) * 15.24
+
+        let holdPoly = camHold.clipPolygonENU([p1 - perp, p1 + perp, p2 + perp, p2 - perp], nearZ: 2.0)
+        XCTAssertGreaterThanOrEqual(holdPoly.count, 4, "Runway must remain visible when lined up on the threshold")
+        // Clipped pavement must appear BELOW the horizon (screen y > center y = 204)
+        XCTAssertTrue(holdPoly.allSatisfy { $0.y >= SVTCamera.center.y - 1.0 },
+                      "Runway surface must render below horizon when eye height is above pavement")
+
+        let holdCL = try XCTUnwrap(camHold.clipSegmentENU(p1, p2, nearZ: 2.0))
+        XCTAssertGreaterThan(holdCL.1.y, holdCL.0.y)
+
+        // 2. Halfway down the runway during Takeoff Roll (near threshold is behind camera!)
+        let mid = GeoPoint(lat: (end2.lat + end20.lat) * 0.5, lon: (end2.lon + end20.lon) * 0.5)
+        let camRoll = SVTCamera(position: mid, altitudeMeters: eyeAltM, trueHeading: hdgTrue, pitch: 0, roll: 0)
+        let rp1 = camRoll.enu(of: end2, altitudeFt: elevFt)
+        let rp2 = camRoll.enu(of: end20, altitudeFt: elevFt)
+        let rollPoly = camRoll.clipPolygonENU([rp1 - perp, rp1 + perp, rp2 + perp, rp2 - perp], nearZ: 2.0)
+        XCTAssertGreaterThanOrEqual(rollPoly.count, 4, "Runway must remain visible mid-takeoff roll with near end behind nose")
+
+        // 3. Parked at the new angled FBO Ramp vantage: runway must project visibly inside the windshield
+        let rampPos = end20
+            .moved(0.05, course: normalized(hdgTrue + 180))
+            .moved(0.09, course: normalized(hdgTrue + 90))
+        let camRamp = SVTCamera(position: rampPos, altitudeMeters: eyeAltM, trueHeading: normalized(hdgTrue - 10.0), pitch: 0, roll: 0)
+        let fp1 = camRamp.enu(of: end2, altitudeFt: elevFt)
+        let fp2 = camRamp.enu(of: end20, altitudeFt: elevFt)
+        let rampPoly = camRamp.clipPolygonENU([fp1 - perp, fp1 + perp, fp2 + perp, fp2 - perp], nearZ: 2.0)
+        XCTAssertGreaterThanOrEqual(rampPoly.count, 4, "Runway must be visible in SVT from the Ramp spawn")
+    }
 }

@@ -6,67 +6,178 @@ private let magenta = Color(red: 1, green: 0.24, blue: 0.94)
 private let green = Color(red: 0.18, green: 0.90, blue: 0.42)
 private let amber = Color(red: 1.0, green: 0.78, blue: 0.0)
 
-extension PFDView {
-    // MARK: - Garmin G500 TXi SVT Conformal Overlays
-
-    func drawSVTRunways(_ context: GraphicsContext, cam: SVTCamera) {
+/// Shared Garmin G500 TXi 3D Synthetic Vision runway renderer used by both landscape PFDView
+/// and PortraitPFDView (iPhone Duo / Cover). Uses true 3D Sutherland-Hodgman near-plane clipping
+/// so runways stay continuously visible from Ramp, Hold Short, Takeoff Roll, Final, Flare & Rollout.
+enum SVTRunwayRenderer {
+    static func draw(_ context: GraphicsContext,
+                     cam: SVTCamera,
+                     runways: RunwayDatabase,
+                     activeAirports: Set<String>,
+                     destAirport: String,
+                     aglFeet: Double,
+                     clipRect: CGRect) {
         let nearby = runways.nearby(cam.position, radiusNM: 14)
         guard !nearby.isEmpty else { return }
-        let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+
+        var ctx = context
+        ctx.clip(to: Path(clipRect))
+
+        let nearZ = 2.0
 
         for rwy in nearby {
-            let isDest = rwy.airport == destApt
-            let elevFt = rwy.elevationFt + 3.0 // slight lift so crisp above DEM triangles
+            let isDest = rwy.airport == destAirport
+            let isActive = isDest || activeAirports.contains(rwy.airport)
+            let distNM = cam.position.distance(to: rwy.midpoint)
+            // Keep runway strictly at pavement elevation when low/on-ground so it never floats above pilot eyes;
+            // apply subtle +1.5 ft anti-z-fighting lift only when well airborne above DEM triangles.
+            let liftFt: Double = (aglFeet > 150 && distNM > 1.2) ? 1.5 : 0.0
+            let elevFt = rwy.elevationFt + liftFt
+
             let p1 = cam.enu(of: rwy.p1, altitudeFt: elevFt)
             let p2 = cam.enu(of: rwy.p2, altitudeFt: elevFt)
             let axis = p2 - p1
             let horizLen = hypot(axis.x, axis.z)
             guard horizLen > 50 else { continue }
-            // Perpendicular right unit vector in horizontal plane
-            let halfWidM = max(12.0, rwy.widthFt * 0.3048 * 0.5)
-            let perp = SIMD3<Double>(-axis.z / horizLen, 0, axis.x / horizLen) * halfWidM
 
-            guard let c1 = cam.projectENU(p1 - perp),
-                  let c2 = cam.projectENU(p1 + perp),
-                  let c3 = cam.projectENU(p2 + perp),
-                  let c4 = cam.projectENU(p2 - perp) else { continue }
+            let unitAxis = SIMD3<Double>(axis.x / horizLen, 0, axis.z / horizLen)
+            let halfWidM = max(12.0, rwy.widthFt * 0.3048 * 0.5)
+            let unitPerp = SIMD3<Double>(-axis.z / horizLen, 0, axis.x / horizLen)
+            let perp = unitPerp * halfWidM
+
+            // 1. Paved runway surface (near-plane clipped polygon)
+            let corners = [p1 - perp, p1 + perp, p2 + perp, p2 - perp]
+            let screenPoly = cam.clipPolygonENU(corners, nearZ: nearZ)
+            guard screenPoly.count >= 3 else { continue }
 
             var poly = Path()
-            poly.move(to: c1.screen)
-            poly.addLine(to: c2.screen)
-            poly.addLine(to: c3.screen)
-            poly.addLine(to: c4.screen)
+            poly.move(to: screenPoly[0])
+            for pt in screenPoly.dropFirst() { poly.addLine(to: pt) }
             poly.closeSubpath()
 
-            context.fill(poly, with: .color(Color(white: 0.14).opacity(0.88)))
-            context.stroke(poly, with: .color(isDest ? cyan : .white), lineWidth: isDest ? 2.2 : 1.5)
+            ctx.fill(poly, with: .color(Color(white: 0.14).opacity(0.92)))
+            let borderColor: Color = isDest ? cyan : .white
+            ctx.stroke(poly, with: .color(borderColor), lineWidth: isDest ? 2.2 : 1.7)
 
-            // Centerline & extended final approach centerline for destination airport runways
-            if let mid1 = cam.projectENU(p1), let mid2 = cam.projectENU(p2) {
-                var cl = Path()
-                cl.move(to: mid1.screen)
-                cl.addLine(to: mid2.screen)
-                context.stroke(cl, with: .color(.white.opacity(0.8)),
-                               style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
-            }
-            if isDest {
-                let unitAxis = SIMD3<Double>(axis.x / horizLen, 0, axis.z / horizLen)
-                let ext1 = p1 - unitAxis * 5500.0 // ~3 NM extended centerline from end 1
-                let ext2 = p2 + unitAxis * 5500.0 // ~3 NM extended centerline from end 2
-                if let a = cam.projectENU(ext1), let b = cam.projectENU(p1) {
-                    var ext = Path()
-                    ext.move(to: a.screen); ext.addLine(to: b.screen)
-                    context.stroke(ext, with: .color(cyan.opacity(0.65)),
-                                   style: StrokeStyle(lineWidth: 1.5, dash: [10, 8]))
+            // 2. Crisp 3D perspective centerline dashes (120 ft stripes / 80 ft gaps, clipped in 3D!)
+            if distNM < 6.0 {
+                let startOffsetM = min(55.0, horizLen * 0.12)
+                let endOffsetM = horizLen - startOffsetM
+                let dashM = 36.5  // 120 ft
+                let gapM = 24.4   // 80 ft
+                var d = startOffsetM
+                var clPath = Path()
+                while d < endOffsetM {
+                    let a = p1 + unitAxis * d
+                    let b = p1 + unitAxis * min(d + dashM, endOffsetM)
+                    if let (sa, sb) = cam.clipSegmentENU(a, b, nearZ: nearZ) {
+                        clPath.move(to: sa)
+                        clPath.addLine(to: sb)
+                    }
+                    d += dashM + gapM
                 }
-                if let a = cam.projectENU(ext2), let b = cam.projectENU(p2) {
+                ctx.stroke(clPath, with: .color(.white.opacity(0.88)), lineWidth: distNM < 1.5 ? 2.0 : 1.3)
+            } else if let (sa, sb) = cam.clipSegmentENU(p1, p2, nearZ: nearZ) {
+                var cl = Path()
+                cl.move(to: sa); cl.addLine(to: sb)
+                ctx.stroke(cl, with: .color(.white.opacity(0.75)),
+                           style: StrokeStyle(lineWidth: 1.1, dash: [6, 5]))
+            }
+
+            // 3. Threshold piano keys & 1,000 ft aiming-point bars when close (< 4 NM)
+            if distNM < 4.0 {
+                drawThresholdMarkings(ctx, cam: cam, threshold: p1, inward: unitAxis,
+                                      unitPerp: unitPerp, halfWidM: halfWidM, lenM: horizLen,
+                                      label: rwy.end1, distNM: distNM, nearZ: nearZ)
+                drawThresholdMarkings(ctx, cam: cam, threshold: p2, inward: -unitAxis,
+                                      unitPerp: unitPerp, halfWidM: halfWidM, lenM: horizLen,
+                                      label: rwy.end2, distNM: distNM, nearZ: nearZ)
+            }
+
+            // 4. Extended 3 NM final approach centerlines (destination, or departure airport when near it)
+            if isDest || (isActive && distNM < 4.0) {
+                let extColor = isDest ? cyan.opacity(0.70) : Color.white.opacity(0.45)
+                let ext1 = p1 - unitAxis * 5500.0
+                let ext2 = p2 + unitAxis * 5500.0
+                if let (a, b) = cam.clipSegmentENU(ext1, p1, nearZ: nearZ) {
                     var ext = Path()
-                    ext.move(to: a.screen); ext.addLine(to: b.screen)
-                    context.stroke(ext, with: .color(cyan.opacity(0.65)),
-                                   style: StrokeStyle(lineWidth: 1.5, dash: [10, 8]))
+                    ext.move(to: a); ext.addLine(to: b)
+                    ctx.stroke(ext, with: .color(extColor),
+                               style: StrokeStyle(lineWidth: 1.5, dash: [10, 8]))
+                }
+                if let (a, b) = cam.clipSegmentENU(ext2, p2, nearZ: nearZ) {
+                    var ext = Path()
+                    ext.move(to: a); ext.addLine(to: b)
+                    ctx.stroke(ext, with: .color(extColor),
+                               style: StrokeStyle(lineWidth: 1.5, dash: [10, 8]))
                 }
             }
         }
+    }
+
+    private static func drawThresholdMarkings(_ ctx: GraphicsContext, cam: SVTCamera,
+                                              threshold: SIMD3<Double>, inward: SIMD3<Double>,
+                                              unitPerp: SIMD3<Double>, halfWidM: Double, lenM: Double,
+                                              label: String, distNM: Double, nearZ: Double) {
+        // Piano keys (6 crisp threshold stripes)
+        let keyStart = threshold + inward * 6.0
+        let keyEnd = threshold + inward * min(42.0, lenM * 0.08)
+        let offsets: [Double] = [-0.72, -0.48, -0.24, 0.24, 0.48, 0.72]
+        var keysPath = Path()
+        for frac in offsets {
+            let lat = unitPerp * (halfWidM * frac)
+            if let (sa, sb) = cam.clipSegmentENU(keyStart + lat, keyEnd + lat, nearZ: nearZ) {
+                keysPath.move(to: sa)
+                keysPath.addLine(to: sb)
+            }
+        }
+        ctx.stroke(keysPath, with: .color(.white.opacity(0.92)), lineWidth: distNM < 1.2 ? 2.2 : 1.4)
+
+        // 1,000 ft aiming-point bars (if runway is at least 2,600 ft / 800 m long)
+        if lenM > 800 {
+            let aimA = threshold + inward * 305.0
+            let aimB = threshold + inward * 350.0
+            for side in [-1.0, 1.0] {
+                let inner = unitPerp * (halfWidM * 0.28 * side)
+                let outer = unitPerp * (halfWidM * 0.62 * side)
+                let pts = cam.clipPolygonENU([aimA + inner, aimA + outer, aimB + outer, aimB + inner], nearZ: nearZ)
+                if pts.count >= 3 {
+                    var bar = Path()
+                    bar.move(to: pts[0])
+                    for p in pts.dropFirst() { bar.addLine(to: p) }
+                    bar.closeSubpath()
+                    ctx.fill(bar, with: .color(.white.opacity(0.85)))
+                }
+            }
+        }
+
+        // Conformal runway number tag near threshold (within 2.8 NM)
+        if distNM < 2.8 {
+            let numPos = threshold + inward * min(75.0, lenM * 0.12)
+            if let proj = cam.projectENU(numPos, nearZ: 12.0), proj.depthMeters < 3800 {
+                let sz = max(9.0, min(15.0, 16.0 - proj.depthMeters / 450.0))
+                let resolved = ctx.resolve(Text(label).font(.system(size: sz, weight: .heavy, design: .monospaced)).foregroundColor(.white))
+                ctx.draw(resolved, at: proj.screen, anchor: .center)
+            }
+        }
+    }
+}
+
+extension PFDView {
+    // MARK: - Garmin G500 TXi SVT Conformal Overlays
+
+    func drawSVTRunways(_ context: GraphicsContext, cam: SVTCamera) {
+        let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+        let activeSet = Set(navigator.planAirports)
+        SVTRunwayRenderer.draw(
+            context,
+            cam: cam,
+            runways: runways,
+            activeAirports: activeSet,
+            destAirport: destApt,
+            aglFeet: svtAGLFeet,
+            clipRect: CGRect(x: 0, y: 0, width: SVTCamera.canvasWidth, height: SVTCamera.canvasHeight)
+        )
     }
 
     func drawSVTAirportSigns(_ context: GraphicsContext, cam: SVTCamera) {
