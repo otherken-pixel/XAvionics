@@ -145,7 +145,7 @@ struct RootView: View {
         case .duoSplit:
             DuoSplitView(
                 division: metrics.verticalSplitDivision,
-                showATCTab: session.isBench,
+                showATCTab: true,
                 leftPFD: { portraitPfd },
                 rightMFD: { mfd(fitted: false, compact: true, topTrailingReserve: 8) },
                 rightGTN: { navigatorUnit(1, topPadding: 0) },
@@ -156,7 +156,7 @@ struct RootView: View {
             if metrics.isDuoUnfolded {
                 DuoSplitView(
                     division: metrics.verticalSplitDivision,
-                    showATCTab: session.isBench,
+                    showATCTab: true,
                     leftPFD: { portraitPfd },
                     rightMFD: { mfd(fitted: false, compact: true, topTrailingReserve: 8) },
                     rightGTN: { navigatorUnit(1, topPadding: 0) },
@@ -288,8 +288,8 @@ struct RootView: View {
                     applyDefaultDuoScreenIfNeeded(isDuo: isDuo)
                 }
 
-                // Slide-over ATC Coach drawer with tap-outside backdrop (only when user opens ATC on non-Split screens)
-                if session.isBench && showATC && screen != .atcCoach && !usingSplit {
+                // Slide-over ATC Coach drawer with tap-outside backdrop (works in Live X-Plane 12 & Offline Bench Mode)
+                if showATC && screen != .atcCoach && !usingSplit {
                     let drawerWidth = min(400, max(320, proxy.size.width * 0.46))
                     let topOffset: CGFloat = dockedTrainerBar ? 42 : max(44, metrics.topTrailingOcclusionPadding.top + 38)
                     ZStack(alignment: .topTrailing) {
@@ -341,6 +341,16 @@ struct RootView: View {
                             showInstructor = true
                             CockpitHaptics.softkeyTap()
                         }
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
+                            CockpitHaptics.softkeyTap()
+                        } label: {
+                            Image(systemName: "waveform.and.mic")
+                                .font(.body)
+                                .foregroundStyle(showATC ? .cyan : (cockpit.atc.filedIFRFlight != nil ? .green : .gray))
+                                .padding(6)
+                        }
+                        .accessibilityLabel("AI IFR ATC & Radio Coach")
                         Button { showSettings = true; CockpitHaptics.softkeyTap() } label: {
                             Image(systemName: "gearshape.fill")
                                 .font(.body)
@@ -854,6 +864,8 @@ struct SettingsView: View {
     @AppStorage("cockpitHaptics") private var cockpitHaptics = true
     @AppStorage("pfdSvt60Fps") private var svt60Fps = false
     @AppStorage("autoFlexPose") private var autoFlexPose = true
+    @State private var geminiKeyDraft = ""
+    @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @Environment(\.dismiss) private var dismiss
 
     private var activeProfile: AircraftProfile { AircraftProfile.forID(profileID) }
@@ -861,6 +873,62 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Gemini AI IFR ATC (Live X-Plane 12 & Offline)") {
+                    HStack {
+                        Text("API Status")
+                        Spacer()
+                        Text(atc.hasGeminiAPIKey ? "Keychain Connected" : "Not Set (Offline Fallback)")
+                            .font(.caption.bold())
+                            .foregroundStyle(atc.hasGeminiAPIKey ? .green : .orange)
+                    }
+                    HStack(spacing: 8) {
+                        SecureField("Paste GEMINI_API_KEY", text: $geminiKeyDraft)
+                            .autocorrectionDisabled()
+                        Button("Save") {
+                            atc.saveGeminiAPIKey(geminiKeyDraft)
+                            geminiKeyDraft = ""
+                            CockpitHaptics.softkeyTap()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if atc.hasGeminiAPIKey {
+                            Button("Clear", role: .destructive) {
+                                atc.clearGeminiAPIKey()
+                                CockpitHaptics.softkeyTap()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    LabeledContent("Tail Number") {
+                        TextField("N224SR", text: $atc.tailNumber)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                    }
+                    Picker("ATC Mode", selection: $atc.atcMode) {
+                        ForEach(ATCMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    Picker("Gemini Pipeline", selection: $atc.aiPipelineMode) {
+                        ForEach(GeminiATCPipelineMode.allCases) { mode in
+                            Text(mode.shortLabel).tag(mode)
+                        }
+                    }
+                    if atc.aiPipelineMode == .structured {
+                        Picker("Controller Voice Quality", selection: $atc.aiTTSQuality) {
+                            ForEach(GeminiTTSQuality.allCases) { q in
+                                Text(q.rawValue).tag(q)
+                            }
+                        }
+                    }
+                    Toggle("VHF AM Radio Headset Filter (300–3kHz + Static)", isOn: $vhfFilterEnabled)
+                        .onChange(of: vhfFilterEnabled) { _, on in
+                            CockpitAudio.shared.vhfDSP.vhfFilterEnabled = on
+                        }
+                    Toggle("Ambient Party-Line Traffic Chatter", isOn: $atc.aiPartyLineEnabled)
+                    Toggle("Proactive Handoffs & Deviation Callouts", isOn: $atc.proactiveHandoffsEnabled)
+                }
                 Section("Standalone Offline Flight Trainer (No X-Plane needed)") {
                     Toggle("Offline Flight Trainer Mode (22 Scenarios + ATC)", isOn: $bench)
                     Text("Run every instrument (PFD/SVT, MFD/EIS, GTN 650Xi, GFC 500, Radios, GI 275) offline with 22 real FAA flight plans, live ATIS, virtual ATC, and EFB copy-by-ear readback practice.")
