@@ -128,6 +128,7 @@ struct GTNView: View {
     @AppStorage("destination") var destination = ""
     @AppStorage("gtnFplLeftField") private var fplLeftField = FplField.dtk
     @AppStorage("gtnFplRightField") private var fplRightField = FplField.dis
+    @AppStorage("navTimeUTC") private var navTimeUTC = true
     @AppStorage("mapRange") private var mapRange = 20.0
     @AppStorage("com833") var com833 = false
     @AppStorage("displayBrightness") var brightness = 1.0
@@ -1661,8 +1662,49 @@ struct GTNView: View {
                 }
                 .onChange(of: scrollTop) { _, top in withAnimation { proxy.scrollTo(top, anchor: .top) } }
             }
+            if !navigator.plan.isEmpty || navigator.offPlan != nil {
+                fplDestinationSummaryBar
+            }
         }
         }
+    }
+
+    /// Garmin GTN 650Xi Flight Plan Destination Summary footer (DEST · CUM DIS · ETE · ETA).
+    private var fplDestinationSummaryBar: some View {
+        let gs = values[.groundSpeed]
+        let dest = navigator.navDestinationIdent ?? "---"
+        let remDis = navigator.remainingDistanceNM.map { String(format: "%.1f NM", $0) } ?? "---"
+        let destETE = Navigator.formatETE(navigator.destETESeconds(gsKt: gs))
+        let destETA = Navigator.formatETA(navigator.destETESeconds(gsKt: gs), useUTC: navTimeUTC)
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("DEST").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray)
+                Text(dest).font(.system(size: 15, weight: .heavy, design: .monospaced)).foregroundStyle(magenta)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 0) {
+                Text("CUM DIS").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray)
+                Text(remDis).font(.system(size: 14, weight: .bold, design: .monospaced)).foregroundStyle(.white)
+            }
+            VStack(alignment: .trailing, spacing: 0) {
+                Text("ETE DEST").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray)
+                Text(destETE).font(.system(size: 14, weight: .bold, design: .monospaced)).foregroundStyle(.cyan)
+            }
+            Button {
+                navTimeUTC.toggle()
+                CockpitHaptics.softkeyTap()
+            } label: {
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(navTimeUTC ? "ETA (UTC)" : "ETA (LOC)").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray)
+                    Text(destETA).font(.system(size: 14, weight: .bold, design: .monospaced)).foregroundStyle(.cyan)
+                }
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(white: 0.12))
+        .overlay(alignment: .top) { Rectangle().fill(Color(white: 0.3)).frame(height: 1) }
     }
 
     private func procedureHeader(_ kind: ProcedureKind, _ name: String) -> some View {
@@ -1698,12 +1740,11 @@ struct GTNView: View {
         case .dis: return distance.map { String(format: "%.1f", $0) } ?? ""
         case .cum: return total.map { String(format: "%.1f", $0) } ?? ""
         case .ete:
-            guard let d = distance, speed > 30 else { return "" }
-            return clock(d / speed * 3600)
+            guard let d = distance, speed >= 25 else { return "--:--" }
+            return Navigator.formatETE(d / speed * 3600)
         case .eta:
-            guard let t = total, speed > 30 else { return "" }
-            return Date().addingTimeInterval(t / speed * 3600)
-                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            guard let t = total, speed >= 25 else { return "--:--" }
+            return Navigator.formatETA(t / speed * 3600, useUTC: navTimeUTC)
         }
     }
 

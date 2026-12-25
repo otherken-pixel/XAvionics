@@ -1049,4 +1049,69 @@ final class Navigator: ObservableObject {
             link.write("sim/cockpit/radios/" + name, value)
         }
     }
+
+    // MARK: - Shared Garmin Nav Distance, ETE & ETA Calculations
+
+    /// Distance in NM to the active waypoint.
+    var activeDistanceNM: Double? { guidance?.distance }
+
+    /// Cumulative remaining distance in NM from current position to the destination
+    /// (excludes missed-approach legs unless currently flying a missed leg).
+    var remainingDistanceNM: Double? {
+        guard let g = guidance else { return nil }
+        if offPlan != nil { return g.distance }
+        guard let idx = active, plan.indices.contains(idx) else { return g.distance }
+        let inMissed = plan[idx].leg?.missed == true
+        var total = g.distance
+        var i = idx
+        while i + 1 < plan.count {
+            let next = plan[i + 1]
+            if !inMissed && next.leg?.missed == true { break }
+            total += plan[i].point.distance(to: next.point)
+            i += 1
+        }
+        return total
+    }
+
+    /// Active destination ident for summary displays (prefers Direct-To target or last non-missed plan waypoint).
+    var navDestinationIdent: String? {
+        if let off = offPlan { return off.ident }
+        if let last = plan.last(where: { $0.leg?.missed != true }) { return last.ident }
+        return plan.last?.ident
+    }
+
+    /// ETE in seconds to active waypoint (requires GS >= 25 kt).
+    func activeETESeconds(gsKt: Double?) -> Double? {
+        guard let d = activeDistanceNM, let gs = gsKt, gs >= 25 else { return nil }
+        return d / gs * 3600.0
+    }
+
+    /// Cumulative ETE in seconds to destination (requires GS >= 25 kt).
+    func destETESeconds(gsKt: Double?) -> Double? {
+        guard let d = remainingDistanceNM, let gs = gsKt, gs >= 25 else { return nil }
+        return d / gs * 3600.0
+    }
+
+    /// Garmin-authentic ETE formatter: `MM:SS` under 1 hour, `HH+MM` (`HH:MM`) at or above 1 hour.
+    static func formatETE(_ seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "--:--" }
+        let totalSec = min(Int(seconds.rounded()), 99 * 3600 + 59 * 60)
+        let hours = totalSec / 3600
+        let mins = (totalSec % 3600) / 60
+        let secs = totalSec % 60
+        if hours > 0 {
+            return String(format: "%02d+%02d", hours, mins)
+        }
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    /// Garmin-authentic ETA formatter in UTC (`HH:MMZ`) or Local (`HH:MM`).
+    static func formatETA(_ secondsFromNow: Double?, useUTC: Bool) -> String {
+        guard let secondsFromNow, secondsFromNow.isFinite, secondsFromNow >= 0 else { return "--:--" }
+        let arrival = Date().addingTimeInterval(secondsFromNow)
+        let df = DateFormatter()
+        df.dateFormat = useUTC ? "HH:mm'Z'" : "HH:mm"
+        df.timeZone = useUTC ? TimeZone(secondsFromGMT: 0) : TimeZone.current
+        return df.string(from: arrival)
+    }
 }

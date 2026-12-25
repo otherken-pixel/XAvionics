@@ -1028,20 +1028,27 @@ struct PFDView: View {
             return
         }
         guard let guidance = navigator.guidance else { return }
-        let area = CGRect(x: xOrigin, y: 16, width: width, height: 64)
-        fill(context, area, .black.opacity(0.75))
+        let area = CGRect(x: xOrigin, y: 14, width: width, height: 78)
+        fill(context, area, .black.opacity(0.78))
         var from = ""
         if navigator.offPlan == nil, let active = navigator.active, active > 0,
            navigator.plan.indices.contains(active - 1) {
             from = navigator.plan[active - 1].ident + " "
         }
-        text(context, "\(from)→ \(guidance.to.ident)", at: CGPoint(x: area.midX, y: 34), size: 20, color: magenta)
+        let gs = values[.groundSpeed]
+        let eteStr = Navigator.formatETE(navigator.activeETESeconds(gsKt: gs))
+        let useUTC = UserDefaults.standard.object(forKey: "navTimeUTC") == nil
+            ? true : UserDefaults.standard.bool(forKey: "navTimeUTC")
+        let etaStr = Navigator.formatETA(navigator.activeETESeconds(gsKt: gs), useUTC: useUTC)
+        text(context, "\(from)→ \(guidance.to.ident)", at: CGPoint(x: area.midX, y: 31), size: 19, color: magenta)
         text(context, "DTK \(degrees(guidance.course))  " + String(format: "%.1f NM", guidance.distance),
-             at: CGPoint(x: area.midX, y: 62), size: 16)
+             at: CGPoint(x: area.midX, y: 55), size: 15)
+        text(context, "ETE \(eteStr)   ETA \(etaStr)",
+             at: CGPoint(x: area.midX, y: 76), size: 13, color: cyan)
         if navigator.offsetMiles != 0 {
             text(context, String(format: "OFFSET %@ %.0f NM", navigator.offsetMiles > 0 ? "R" : "L",
                                  abs(navigator.offsetMiles)),
-                 at: CGPoint(x: area.midX, y: 94), size: 15, color: .yellow)
+                 at: CGPoint(x: area.midX, y: 104), size: 15, color: .yellow)
         }
     }
 
@@ -1534,12 +1541,19 @@ struct PFDView: View {
         hsiCtx.fill(rose, with: .color(.black.opacity(0.72)))
         hsiCtx.stroke(rose, with: .color(.white), lineWidth: 2)
 
-        if !declutter, (values[.hasDistance] ?? 0) >= 1, let distance = values[.distance] {
-            let time = values[.minutes].map { minutes -> String in
-                let seconds = Int(max(0, min(minutes, 5999)) * 60)
-                return String(format: "%02d:%02d", seconds / 60, seconds % 60)
-            } ?? "--:--"
-            drawStrip(context, String(format: "DIS %.1f NM   ETE ", distance) + time)
+        if !declutter {
+            let xpHasDist = (values[.hasDistance] ?? 0) >= 1
+            let resolvedDist: Double? = xpHasDist ? values[.distance] : navigator.activeDistanceNM
+            if let distance = resolvedDist {
+                let eteSec: Double?
+                if xpHasDist, let mins = values[.minutes], mins > 0 {
+                    eteSec = mins * 60.0
+                } else {
+                    eteSec = navigator.activeETESeconds(gsKt: values[.groundSpeed])
+                }
+                let time = Navigator.formatETE(eteSec)
+                drawStrip(context, String(format: "DIS %.1f NM   ETE ", distance) + time)
+            }
         }
 
         let hdgFailed = (values[.failHeading] ?? 0) >= 6

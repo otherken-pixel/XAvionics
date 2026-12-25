@@ -31,17 +31,19 @@ struct MFDView: View {
     }
 
     private enum DataBarField: String, CaseIterable {
-        case gs = "GS", trk = "TRK", wpt = "WPT", dtk = "DTK", dis = "DIS", ete = "ETE"
-        case eta = "ETA", fuel = "FUEL", endur = "ENDUR", oat = "OAT", dalt = "DALT", vsr = "VSR"
+        case wpt = "WPT", dtk = "DTK", dis = "DIS", ete = "ETE", eta = "ETA", gs = "GS"
+        case trk = "TRK", disDest = "DIS DST", eteDest = "ETE DST", etaDest = "ETA DST"
+        case fuel = "FUEL", fod = "FOD", endur = "ENDUR", oat = "OAT", dalt = "DALT", vsr = "VSR"
     }
 
     @AppStorage("mfdPage") private var page = Page.map
-    @AppStorage("mfdBar0") private var bar0 = DataBarField.gs
-    @AppStorage("mfdBar1") private var bar1 = DataBarField.trk
-    @AppStorage("mfdBar2") private var bar2 = DataBarField.wpt
-    @AppStorage("mfdBar3") private var bar3 = DataBarField.dtk
-    @AppStorage("mfdBar4") private var bar4 = DataBarField.dis
-    @AppStorage("mfdBar5") private var bar5 = DataBarField.ete
+    @AppStorage("mfdBar0") private var bar0 = DataBarField.wpt
+    @AppStorage("mfdBar1") private var bar1 = DataBarField.dtk
+    @AppStorage("mfdBar2") private var bar2 = DataBarField.dis
+    @AppStorage("mfdBar3") private var bar3 = DataBarField.ete
+    @AppStorage("mfdBar4") private var bar4 = DataBarField.eta
+    @AppStorage("mfdBar5") private var bar5 = DataBarField.gs
+    @AppStorage("navTimeUTC") private var navTimeUTC = true
     @AppStorage("fplColumn1") private var column1 = Column.dtk
     @AppStorage("fplColumn2") private var column2 = Column.dis
     @AppStorage("fplColumn3") private var column3 = Column.cum
@@ -176,15 +178,28 @@ struct MFDView: View {
         case .dtk: return g.map { degrees($0.course) }
         case .dis: return g.map { String(format: "%.1f nm", $0.distance) }
         case .ete:
-            guard let g, let speed, speed > 30 else { return nil }
-            return clock(g.distance / speed * 3600)
+            guard let sec = navigator.activeETESeconds(gsKt: speed) else { return nil }
+            return Navigator.formatETE(sec)
         case .eta:
-            guard let g, let speed, speed > 30 else { return nil }
-            return Date().addingTimeInterval(g.distance / speed * 3600)
-                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            guard let sec = navigator.activeETESeconds(gsKt: speed) else { return nil }
+            return Navigator.formatETA(sec, useUTC: navTimeUTC)
+        case .disDest:
+            return navigator.remainingDistanceNM.map { String(format: "%.1f nm", $0) }
+        case .eteDest:
+            guard let sec = navigator.destETESeconds(gsKt: speed) else { return nil }
+            return Navigator.formatETE(sec)
+        case .etaDest:
+            guard let sec = navigator.destETESeconds(gsKt: speed) else { return nil }
+            return Navigator.formatETA(sec, useUTC: navTimeUTC)
         case .fuel:
             let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
             return rem.map { String(format: "%.1f gal", $0) }
+        case .fod:
+            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
+            guard let rem, let flow = EngineComputer.gph(values), flow > 0.5,
+                  let sec = navigator.destETESeconds(gsKt: speed) else { return nil }
+            let burned = flow * (sec / 3600.0)
+            return String(format: "%.1f gal", rem - burned)
         case .endur:
             let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
             guard let rem, let flow = EngineComputer.gph(values), flow > 0.5 else { return nil }
@@ -206,15 +221,13 @@ struct MFDView: View {
     }
 
     private func data(compact: Bool) -> some View {
-        HStack(spacing: compact ? 4 : 8) {
-            barSlot($bar0)
-            barSlot($bar1)
-            barSlot($bar2)
-            barSlot($bar3)
-            if !compact {
-                barSlot($bar4)
-                barSlot($bar5)
-            }
+        HStack(spacing: compact ? 3 : 8) {
+            barSlot($bar0, compact: compact)
+            barSlot($bar1, compact: compact)
+            barSlot($bar2, compact: compact)
+            barSlot($bar3, compact: compact)
+            barSlot($bar4, compact: compact)
+            barSlot($bar5, compact: compact)
             if !navigator.advisories.isEmpty {
                 Button { page = .system; CockpitHaptics.softkeyTap() } label: {
                     Text("MSG").font(.caption.bold()).foregroundStyle(.black)
@@ -273,9 +286,9 @@ struct MFDView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func barSlot(_ binding: Binding<DataBarField>) -> some View {
+    private func barSlot(_ binding: Binding<DataBarField>, compact: Bool = false) -> some View {
         Button { cycleBar(binding) } label: {
-            field(binding.wrappedValue.rawValue, barValue(binding.wrappedValue))
+            field(binding.wrappedValue.rawValue, barValue(binding.wrappedValue), compact: compact)
         }
         .buttonStyle(.plain)
     }
@@ -283,14 +296,16 @@ struct MFDView: View {
     private func degrees(_ value: Double) -> String { String(format: "%03.0f°", value) }
 
     private func clock(_ seconds: Double) -> String {
-        String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
+        Navigator.formatETE(seconds)
     }
 
-    private func field(_ name: String, _ value: String?) -> some View {
+    private func field(_ name: String, _ value: String?, compact: Bool = false) -> some View {
         VStack(spacing: 0) {
-            Text(name).font(.caption2).foregroundStyle(.gray)
-            Text(value ?? "---").font(.title3.monospacedDigit()).foregroundStyle(magenta)
-                .lineLimit(1).minimumScaleFactor(0.5)
+            Text(name).font(compact ? .system(size: 9, weight: .semibold) : .caption2).foregroundStyle(.gray)
+            Text(value ?? "---")
+                .font((compact ? Font.subheadline.bold() : Font.title3).monospacedDigit())
+                .foregroundStyle(magenta)
+                .lineLimit(1).minimumScaleFactor(0.45)
         }
         .frame(maxWidth: .infinity)
     }
@@ -903,8 +918,17 @@ struct MFDView: View {
                 key("CDI Auto-Switch: \(navigator.cdiAutoSwitch ? "ON" : "OFF")", lit: navigator.cdiAutoSwitch) {
                     navigator.cdiAutoSwitch.toggle()
                 }
+                key("ETA Time: \(navTimeUTC ? "UTC (Z)" : "Local")", lit: navTimeUTC) {
+                    navTimeUTC.toggle()
+                }
+                key("Reset Data Bar") {
+                    bar0 = .wpt; bar1 = .dtk; bar2 = .dis
+                    bar3 = .ete; bar4 = .eta; bar5 = .gs
+                }
                 key("Checklists") { page = .checklists }
             }
+            Text("Tip: Tap any top Data Bar cell (WPT / DTK / DIS / ETE / ETA / GS) to cycle fields including DIS DST, ETE DST, ETA DST, and FOD.")
+                .font(.caption).foregroundStyle(.gray)
             let profile = AircraftProfile.current
             Text("Aircraft Profile: \(profile.name) (\(profile.engine) · \(Int(profile.fuelFullGal)) gal · Vg \(profile.vg) kt · \(String(format: "%.1f", profile.glideRatio)):1)")
                 .font(.subheadline).foregroundStyle(.gray)
