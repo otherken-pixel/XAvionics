@@ -142,6 +142,8 @@ final class XPlaneLink: ObservableObject {
     private var benchTimer: Timer?
     private var address = sockaddr_in()
     private var currentHost = ""
+    /// What the pilot typed in Settings, with any port.
+    private var requestedHost = ""
     private var currentPort: UInt16 = 49000
     private var discoveredPort: UInt16 = 49000
     private var lastPacket = Date.distantPast
@@ -159,11 +161,28 @@ final class XPlaneLink: ObservableObject {
 
         startBeaconListener()
         let trimmed = host.trimmingCharacters(in: .whitespaces)
+        requestedHost = trimmed
         let (parsedHost, parsedPort) = Self.parseHostPort(trimmed)
         currentHost = parsedHost
         let chosen = parsedHost.isEmpty ? (discoveredHost ?? "") : parsedHost
         let port = parsedPort ?? (parsedHost.isEmpty ? discoveredPort : 49000)
         connectSocket(to: chosen, port: port)
+    }
+
+    /// Called whenever the app comes to the front. Control Center, a permission dialog or switching
+    /// windows all do that, so a link that is already up for the same settings is left running.
+    func resume(host: String) {
+        guard !isRunning(host: host) else { return }
+        start(host: host)
+    }
+
+    private func isRunning(host: String) -> Bool {
+        if isCompanionRelayed { return !isBench && socketFD < 0 && beaconFD < 0 }
+        let wantsBench = UserDefaults.standard.bool(forKey: "bench")
+        if wantsBench || isBench { return wantsBench && isBench }
+        guard requestedHost == host.trimmingCharacters(in: .whitespaces) else { return false }
+        // Without an address yet, waiting for the beacon is all there is to do.
+        return socketFD >= 0 || (beaconFD >= 0 && currentHost.isEmpty && discoveredHost == nil)
     }
 
     nonisolated static func parseHostPort(_ raw: String) -> (host: String, port: UInt16?) {

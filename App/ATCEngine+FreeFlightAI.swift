@@ -219,7 +219,7 @@ extension ATCEngine {
             let freqStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
             aiStatusLine = "Auto-tuned \(activeIFRClearance.activeFacilityName) (\(freqStr))"
         }
-        guard !isListeningMic else { return }
+        guard let start = beginMicStart() else { return }
         CockpitAudio.shared.stopRadioSpeech()
         frequencyWarning = nil
         hasUnreadATC = false
@@ -228,11 +228,18 @@ extension ATCEngine {
             liveSession.beginPTT()
         }
         Task { @MainActor in
-            await startFreeFlightMicCaptureAsync()
+            await startFreeFlightMicCaptureAsync(start: start)
+            finishMicStart(start)
         }
     }
 
     func endFreeFlightPTT() {
+        if isStartingMic {
+            // Let go before the microphone opened: nothing was said.
+            cancelMicStart()
+            if aiPipelineMode == .liveRealtime && liveSession.isConnected { liveSession.endPTT() }
+            return
+        }
         guard isListeningMic else { return }
         let (wavData, localTranscript) = stopFreeFlightMicCapture()
 
@@ -247,7 +254,7 @@ extension ATCEngine {
     }
 
     func toggleFreeFlightPTT() {
-        if isListeningMic {
+        if isListeningMic || isStartingMic {
             endFreeFlightPTT()
         } else {
             beginFreeFlightPTT()
@@ -632,9 +639,10 @@ extension ATCEngine {
 
     // MARK: - 16 kHz PCM16 Mic Recorder (Dual-Feeds Gemini Transcribe / Live 1 + Local Speech Fallback)
 
-    private func startFreeFlightMicCaptureAsync() async {
+    private func startFreeFlightMicCaptureAsync(start: Int) async {
         // 1. Explicitly request Microphone permission before touching AVAudioEngine
         let micGranted = await AVAudioApplication.requestRecordPermission()
+        guard isCurrentMicStart(start) else { return }
         guard micGranted else {
             frequencyWarning = "Microphone permission denied. Enable Microphone for XAVIONICS in System Settings → Privacy."
             return
@@ -664,6 +672,8 @@ extension ATCEngine {
             return
         }
         #endif
+        // Nothing below waits, so the microphone cannot open after the pilot has let go.
+        guard isCurrentMicStart(start) else { return }
 
         freeFlightPCM16Buffer.removeAll(keepingCapacity: true)
         liveSpokenText = ""
@@ -741,6 +751,10 @@ extension ATCEngine {
             CockpitAudio.shared.playRadioSquelch(keyDown: true)
         } catch {
             frequencyWarning = "Mic start failed: \(error.localizedDescription)"
+            inputNode.removeTap(onBus: 0)
+            recognitionTask?.cancel()
+            recognitionRequest = nil
+            recognitionTask = nil
             isListeningMic = false
         }
     }

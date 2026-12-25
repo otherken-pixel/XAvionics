@@ -217,6 +217,31 @@ final class ATCEngine: ObservableObject {
     }
 
     @Published var isListeningMic: Bool = false
+    /// Counts microphone starts. Opening it takes time (permission, audio session), and the pilot may
+    /// let go meanwhile: a start whose number is no longer `micStart` must not open the microphone.
+    private(set) var micStart = 0
+    private(set) var isStartingMic = false
+
+    /// nil when the microphone is already open or opening.
+    func beginMicStart() -> Int? {
+        guard !isListeningMic, !isStartingMic else { return nil }
+        micStart += 1
+        isStartingMic = true
+        return micStart
+    }
+
+    func isCurrentMicStart(_ start: Int) -> Bool { isStartingMic && start == micStart }
+
+    /// Ends the start, because the microphone opened or could not.
+    func finishMicStart(_ start: Int) {
+        if start == micStart { isStartingMic = false }
+    }
+
+    /// The pilot let go before the microphone opened.
+    func cancelMicStart() {
+        isStartingMic = false
+        micStart += 1
+    }
     @Published var micInputLevel: Float = 0.0
     @Published var liveSpokenText: String = ""
     @Published var lastReadbackEvaluation: (matched: [String], missed: [String])? = nil
@@ -293,6 +318,8 @@ final class ATCEngine: ObservableObject {
     private var scenarioLoadedAt: Date = Date()
     private var lastPreloadSetting: Bool = true
     private var lastStartPoint: SimStartPoint = .ramp
+    /// The scenario was picked while connected to X-Plane, so its route is not loaded yet.
+    private(set) var needsLoadInTrainer = false
 
     weak var link: XPlaneLink?
     weak var navigator: Navigator?
@@ -373,6 +400,7 @@ final class ATCEngine: ObservableObject {
     }
 
     func stopAll() {
+        cancelMicStart()
         stopVoiceRecognition(evaluate: false)
         CockpitAudio.shared.stopRadioSpeech()
         activeATISStation = nil
@@ -408,18 +436,22 @@ final class ATCEngine: ObservableObject {
         firedHandoffs = []
         scenarioLoadedAt = Date()
 
+        // Connected to X-Plane, the route being flown stays: the scenario loads when the trainer starts.
+        let inTrainer = link?.isBench == true
+        needsLoadInTrainer = !inTrainer
+        if inTrainer { navigator?.setAsideLivePlan() }
         let navDB = navigator?.database ?? .none
         let built = scenario.buildWaypoints(database: navDB, includeApproach: preloadPlan)
-        if preloadPlan && !built.waypoints.isEmpty {
+        if inTrainer && preloadPlan && !built.waypoints.isEmpty {
             navigator?.loadScenarioPlan(built.waypoints, destination: scenario.destination)
-        } else if !preloadPlan {
+        } else if inTrainer && !preloadPlan {
             navigator?.clear()
             UserDefaults.standard.set(scenario.destination, forKey: "destination")
         }
 
-        if case .coldTempComp(let tempC) = scenario.event {
+        if case .coldTempComp(let tempC) = scenario.event, inTrainer {
             navigator?.destTempC = Double(tempC)
-        } else {
+        } else if inTrainer {
             navigator?.tempCompEnabled = false
             navigator?.destTempC = nil
         }
@@ -460,6 +492,9 @@ final class ATCEngine: ObservableObject {
         }
 
         appendLog(.coach, station: "BRIEFING", text: "\(scenario.routeBadge) · \(scenario.title). \(scenario.briefing)", badge: scenario.isIFR ? "IFR" : "VFR")
+        if !inTrainer {
+            appendLog(.coach, station: "BRIEFING", text: "Turn on the Offline Flight Trainer in Settings to fly this scenario. Your flight plan has not been changed.", badge: nil)
+        }
         refreshLiveChecks()
     }
 
@@ -542,7 +577,9 @@ final class ATCEngine: ObservableObject {
         hasUnreadATC = false
 
         if voiceRecognitionEnabled {
-            if isListeningMic {
+            if isStartingMic {
+                cancelMicStart()
+            } else if isListeningMic {
                 stopVoiceRecognition(evaluate: true)
             } else {
                 startVoiceRecognition()
@@ -579,12 +616,14 @@ final class ATCEngine: ObservableObject {
             endFreeFlightPTT()
             return
         }
+        if isStartingMic { cancelMicStart() }
         guard isListeningMic else { return }
         stopVoiceRecognition(evaluate: true)
     }
 
     /// Silent fallback button ("1-Tap") always available even when voice recognition is on.
     func simulateTransmissionNow() {
+        if isStartingMic { cancelMicStart() }
         if isListeningMic { stopVoiceRecognition(evaluate: false) }
         executeCurrentTransmission(spokenTranscript: nil)
     }
@@ -1164,22 +1203,24 @@ final class ATCEngine: ObservableObject {
     // MARK: - On-Device Speech Recognition (Non-Blocking Audio Session + Live Mic Meter)
 
     func startVoiceRecognition() {
+        guard let start = beginMicStart() else { return }
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                defer { self.finishMicStart(start) }
+                guard self.isCurrentMicStart(start) else { return }
                 guard status == .authorized else {
                     self.frequencyWarning = "Speech recognition permission denied — using 1-tap PTT mode instead."
                     self.voiceRecognitionEnabled = false
                     self.executeCurrentTransmission(spokenTranscript: nil)
                     return
                 }
-                await self.beginAudioCaptureAsync()
+                await self.beginAudioCaptureAsync(start: start)
             }
         }
     }
 
-    private func beginAudioCaptureAsync() async {
-        stopVoiceRecognition(evaluate: false)
+    private func beginAudioCaptureAsync(start: Int) async {
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
             frequencyWarning = "Speech recognizer unavailable — completing call via 1-tap PTT."
             executeCurrentTransmission(spokenTranscript: nil)
@@ -1197,6 +1238,7 @@ final class ATCEngine: ObservableObject {
                 return false
             }
         }.value
+        guard isCurrentMicStart(start) else { return }
         guard sessionOK else {
             frequencyWarning = "Microphone session unavailable — using 1-tap PTT."
             executeCurrentTransmission(spokenTranscript: nil)

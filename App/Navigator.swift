@@ -254,6 +254,36 @@ final class Navigator: ObservableObject {
         }
     }
 
+    // MARK: - Keeping the real plan out of the Offline Trainer
+
+    private struct LivePlan: Codable {
+        var plan: [Waypoint]
+        var destination: String
+    }
+
+    /// Puts the pilot's own plan aside before a training scenario loads its route. Kept on disk, because
+    /// the app may be closed while training. A plan already put aside is left alone.
+    func setAsideLivePlan() {
+        let defaults = UserDefaults.standard
+        guard defaults.data(forKey: "livePlan") == nil else { return }
+        let live = LivePlan(plan: plan, destination: defaults.string(forKey: "destination") ?? "")
+        defaults.set(try? JSONEncoder().encode(live), forKey: "livePlan")
+    }
+
+    /// Brings the pilot's own plan back after training.
+    func restoreLivePlan() {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: "livePlan"),
+              let live = try? JSONDecoder().decode(LivePlan.self, from: data) else { return }
+        defaults.removeObject(forKey: "livePlan")
+        stop()
+        plan = live.plan
+        defaults.set(live.destination, forKey: "destination")
+        tempCompEnabled = false
+        destTempC = nil
+        save()
+    }
+
     func directTo(_ waypoint: Waypoint, course: Double? = nil) {
         noteRecent(waypoint)
         guard let position else { return }
