@@ -6,7 +6,17 @@ import Security
 enum GeminiKeychain {
     private static let service = "com.xavionics.gemini-atc"
     private static let account = "GEMINI_API_KEY"
-    private static let fallbackDefaultsKey = "com.xavionics.gemini.key.fallback"
+    /// Earlier versions kept the key here in plain text when the Keychain refused it.
+    private static let plaintextDefaultsKey = "com.xavionics.gemini.key.fallback"
+    /// Used until the app quits, when the Keychain refuses the key (an unsigned development build).
+    private static var storedSessionKey: String?
+    private static let lock = NSLock()
+    private static var sessionKey: String? {
+        get { lock.withLock { storedSessionKey } }
+        set { lock.withLock { storedSessionKey = newValue } }
+    }
+
+    static var isSessionOnly: Bool { sessionKey != nil }
 
     static func loadAPIKey() -> String? {
         // Query both iCloud-synced and local Keychain items
@@ -24,8 +34,10 @@ enum GeminiKeychain {
            let key = String(data: data, encoding: .utf8), !key.isEmpty {
             return key
         }
-        if let fallback = UserDefaults.standard.string(forKey: fallbackDefaultsKey), !fallback.isEmpty {
-            return fallback
+        if let sessionKey { return sessionKey }
+        if let old = UserDefaults.standard.string(forKey: plaintextDefaultsKey), !old.isEmpty {
+            saveAPIKey(old)   // Also removes the plain text copy.
+            return old
         }
         return ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
     }
@@ -61,14 +73,15 @@ enum GeminiKeychain {
             return true
         }
 
-        // 3. Fallback for unsigned local dev builds (errSecMissingEntitlement -34018)
-        UserDefaults.standard.set(trimmed, forKey: fallbackDefaultsKey)
-        return true
+        // 3. Never written to disk in plain text: kept in memory only (errSecMissingEntitlement -34018).
+        sessionKey = trimmed
+        return false
     }
 
     @discardableResult
     static func deleteAPIKey() -> Bool {
-        UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: plaintextDefaultsKey)
+        sessionKey = nil
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

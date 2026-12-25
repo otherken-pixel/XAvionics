@@ -140,6 +140,16 @@ final class PanelSync: ObservableObject {
             if role == .companion { restart() }
         }
     }
+    /// The Mac's own code, for other devices to enter.
+    @Published private(set) var masterCode = PairingCode.stored(under: "panelSyncMasterCode")
+    /// The code of the Mac this companion connects to.
+    @Published var companionCode: String {
+        didSet {
+            UserDefaults.standard.set(companionCode, forKey: "panelSyncCompanionCode")
+            guard role == .companion, PairingCode.normalize(companionCode) != PairingCode.normalize(oldValue) else { return }
+            restart()
+        }
+    }
     @Published private(set) var status = "Off"
     @Published private(set) var peerCount = 0
     @Published private(set) var listenPort: UInt16 = defaultPort
@@ -151,6 +161,10 @@ final class PanelSync: ObservableObject {
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var connections: [NWConnection] = []
+    /// Connections that proved they know the pairing code.
+    private var paired: Set<ObjectIdentifier> = []
+    /// Bytes handed to each connection and not sent yet.
+    private var unsent: [ObjectIdentifier: Int] = [:]
     private var discoveredEndpoint: NWEndpoint?
     private var pollTimer: Timer?
     private var telemetryTimer: Timer?
@@ -178,6 +192,14 @@ final class PanelSync: ObservableObject {
             role = .solo
         }
         manualMasterHost = defaults.string(forKey: "panelSyncMasterHost") ?? ""
+        companionCode = defaults.string(forKey: "panelSyncCompanionCode") ?? ""
+    }
+
+    /// Makes a new code, which disconnects every device paired with the old one.
+    func renewMasterCode() {
+        masterCode = PairingCode.generate()
+        UserDefaults.standard.set(masterCode, forKey: "panelSyncMasterCode")
+        if role == .master { restart() }
     }
 
     func start(navigator: Navigator, link: XPlaneLink? = nil, atc: ATCEngine? = nil) {
@@ -223,6 +245,8 @@ final class PanelSync: ObservableObject {
         connections.removeAll()
         peerCount = 0
         lastHeard.removeAll()
+        paired.removeAll()
+        unsent.removeAll()
         releasePTT()
         lastTelemetrySnapshot = nil
         lastNavSnapshot = nil
@@ -257,9 +281,8 @@ final class PanelSync: ObservableObject {
     // MARK: - Master (Listener on Mac)
 
     private func startMaster(preferredPort: UInt16) {
-        let params = NWParameters.tcp
+        let params = PairingCode.parameters(code: masterCode)
         params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
         let nwPort = NWEndpoint.Port(rawValue: preferredPort)
         guard let l = try? (nwPort.map { try NWListener(using: params, on: $0) } ?? NWListener(using: params)) else {
             if preferredPort != 0 {
@@ -299,6 +322,10 @@ final class PanelSync: ObservableObject {
     // MARK: - Companion (Browser / Direct IP on iPad)
 
     private func startCompanion() {
+        guard PairingCode.isComplete(companionCode) else {
+            status = "Enter the pairing code shown on the Mac"
+            return
+        }
         let manual = manualMasterHost.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manual.isEmpty {
             connectManualMaster(manual)
@@ -346,9 +373,7 @@ final class PanelSync: ObservableObject {
     private func connectToEndpoint(_ endpoint: NWEndpoint) {
         guard connections.isEmpty else { return }
         status = "Connecting to Mac Master…"
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        let conn = NWConnection(to: endpoint, using: params)
+        let conn = NWConnection(to: endpoint, using: PairingCode.parameters(code: companionCode))
         attachConnection(conn, sendInitial: false)
     }
 
@@ -387,17 +412,27 @@ final class PanelSync: ObservableObject {
     private func detach(_ conn: NWConnection) {
         guard connections.contains(where: { $0 === conn }) else { return }
         connections.removeAll { $0 === conn }
-        lastHeard[ObjectIdentifier(conn)] = nil
-        if pttHolder == ObjectIdentifier(conn) { releasePTT() }
-        peerCount = connections.count
-        guard connections.isEmpty else { return }
+        let id = ObjectIdentifier(conn)
+        lastHeard[id] = nil
+        unsent[id] = nil
+        paired.remove(id)
+        if pttHolder == id { releasePTT() }
+        peerCount = paired.count
         if role == .master {
-            status = "Master ready on :\(listenPort) (waiting for iPad…)"
+            updateMasterStatus()
         } else {
-            status = "Reconnecting to Mac Master…"
+            if status != Self.wrongCode { status = "Reconnecting to Mac Master…" }
             lastNavSnapshot = nil
             link?.clearCompanionTelemetry()
         }
+    }
+
+    private static let wrongCode = "The pairing code doesn't match the Mac's"
+
+    private func updateMasterStatus() {
+        status = peerCount == 0
+            ? "Master ready on :\(listenPort) (waiting for iPad…)"
+            : "Master synced (\(peerCount) companion\(peerCount == 1 ? "" : "s"))"
     }
 
     private func releasePTT() {
@@ -418,10 +453,13 @@ final class PanelSync: ObservableObject {
                 switch state {
                 case .ready:
                     self.lastHeard[ObjectIdentifier(conn)] = Date()
-                    self.peerCount = self.connections.count
-                    self.status = self.role == .master
-                        ? "Master synced (\(self.peerCount) companion\(self.peerCount == 1 ? "" : "s"))"
-                        : "Synced with Mac Master"
+                    self.paired.insert(ObjectIdentifier(conn))
+                    self.peerCount = self.paired.count
+                    if self.role == .master {
+                        self.updateMasterStatus()
+                    } else {
+                        self.status = "Synced with Mac Master"
+                    }
                     if sendInitial {
                         if let navSnap = self.navigator?.exportSyncSnapshot() {
                             self.lastNavSnapshot = navSnap
@@ -432,7 +470,11 @@ final class PanelSync: ObservableObject {
                             self.send(.telemetry(telSnap), to: [conn])
                         }
                     }
-                case .failed, .cancelled:
+                case .waiting(let error), .failed(let error):
+                    // The handshake fails when the two codes differ.
+                    if self.role == .companion, case .tls = error { self.status = Self.wrongCode }
+                    if case .failed = state { self.detach(conn) }
+                case .cancelled:
                     self.detach(conn)
                 default:
                     break
@@ -459,13 +501,16 @@ final class PanelSync: ObservableObject {
                 }
             }
 
-            if isComplete || error != nil {
+            if isComplete || error != nil || acc.count > Self.maxMessageBytes {
                 conn.cancel()
                 return
             }
             self.receiveLoop(on: conn, buffer: acc)
         }
     }
+
+    /// Far above the largest flight plan; a peer that sends more without ending the message is broken.
+    nonisolated private static let maxMessageBytes = 8_000_000
 
     nonisolated static func encodeMessage(_ message: PanelSyncMessage) -> Data? {
         guard var data = try? JSONEncoder().encode(message) else { return nil }
@@ -633,9 +678,9 @@ final class PanelSync: ObservableObject {
         send(message, to: connections)
     }
 
-    /// Pushes the locally saved Gemini API key over local Wi-Fi to all connected PanelSync peers.
+    /// Sends the saved Gemini API key to the paired devices, over the encrypted connection.
     func shareGeminiAPIKeyWithPeers() -> Bool {
-        guard !connections.isEmpty, let key = GeminiKeychain.loadAPIKey(), !key.isEmpty else { return false }
+        guard !paired.isEmpty, let key = GeminiKeychain.loadAPIKey(), !key.isEmpty else { return false }
         send(.syncGeminiAPIKey(key), to: connections)
         return true
     }
@@ -643,7 +688,19 @@ final class PanelSync: ObservableObject {
     private func send(_ message: PanelSyncMessage, to targets: [NWConnection]) {
         guard let data = Self.encodeMessage(message) else { return }
         for conn in targets {
-            conn.send(content: data, completion: .contentProcessed { _ in })
+            let id = ObjectIdentifier(conn)
+            // Telemetry is only worth having fresh: on slow Wi-Fi, skip it instead of queueing it up.
+            if case .telemetry = message, unsent[id, default: 0] > 200_000 {
+                lastTelemetrySnapshot = nil
+                continue
+            }
+            unsent[id, default: 0] += data.count
+            conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let bytes = self.unsent[id] else { return }
+                    self.unsent[id] = max(0, bytes - data.count)
+                }
+            })
         }
     }
 }

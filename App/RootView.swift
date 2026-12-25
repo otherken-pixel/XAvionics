@@ -902,7 +902,7 @@ struct SettingsView: View {
                     HStack {
                         Text("API Status")
                         Spacer()
-                        Text(atc.hasGeminiAPIKey ? "Keychain Connected" : "Not Set (Offline Fallback)")
+                        Text(atc.hasGeminiAPIKey ? (GeminiKeychain.isSessionOnly ? "Until You Quit (Keychain Unavailable)" : "Keychain Connected") : "Not Set (Offline Fallback)")
                             .font(.caption.bold())
                             .foregroundStyle(atc.hasGeminiAPIKey ? .green : .orange)
                     }
@@ -1077,12 +1077,28 @@ struct SettingsView: View {
                         ForEach(PanelSync.Role.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     LabeledContent("Status", value: panelSync.status)
+                    if panelSync.role == .master {
+                        LabeledContent("Pairing Code") {
+                            Text(PairingCode.formatted(panelSync.masterCode))
+                                .font(.body.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        Button("New Code (Disconnects Paired Devices)", role: .destructive) {
+                            panelSync.renewMasterCode()
+                        }
+                    }
+                    if panelSync.role == .companion {
+                        TextField("Pairing code shown on the Mac", text: $panelSync.companionCode)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .font(.body.monospaced())
+                    }
                     if panelSync.role == .companion {
                         TextField("Optional Mac IP (leave blank for Bonjour)", text: $panelSync.manualMasterHost)
                             .keyboardType(.numbersAndPunctuation)
                             .autocorrectionDisabled()
                     }
-                    Text("Set Mac to Master and iPad Mini to Companion on the same Wi-Fi. All telemetry, autopilot buttons, knobs, and flight plans stay 100% synced.")
+                    Text("Set Mac to Master and iPad Mini to Companion on the same Wi-Fi, then enter the Mac's pairing code on the iPad once. The connection is encrypted. All telemetry, autopilot buttons, knobs, and flight plans stay 100% synced.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
