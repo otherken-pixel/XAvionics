@@ -372,7 +372,8 @@ final class PanelSync: ObservableObject {
 
     private func connectToEndpoint(_ endpoint: NWEndpoint) {
         guard connections.isEmpty else { return }
-        status = "Connecting to Mac Master…"
+        // While it keeps trying, leave the reason of the last failure on screen.
+        if !explainsFailure { status = "Connecting to Mac Master…" }
         let conn = NWConnection(to: endpoint, using: PairingCode.parameters(code: companionCode))
         attachConnection(conn, sendInitial: false)
     }
@@ -405,8 +406,11 @@ final class PanelSync: ObservableObject {
         let now = Date()
         for conn in connections where now.timeIntervalSince(lastHeard[ObjectIdentifier(conn)] ?? now) > limit {
             Log.sync.notice("Dropped a peer that went silent")
+            let wasPaired = paired.contains(ObjectIdentifier(conn))
             conn.cancel()
             detach(conn)
+            // A refused handshake can also end in silence.
+            if role == .companion, !wasPaired, status != Self.wrongCode { status = Self.noAnswer }
         }
     }
 
@@ -422,13 +426,15 @@ final class PanelSync: ObservableObject {
         if role == .master {
             updateMasterStatus()
         } else {
-            if status != Self.wrongCode { status = "Reconnecting to Mac Master…" }
+            if !explainsFailure { status = "Reconnecting to Mac Master…" }
             lastNavSnapshot = nil
             link?.clearCompanionTelemetry()
         }
     }
 
     private static let wrongCode = "The pairing code doesn't match the Mac's"
+    private static let noAnswer = "The Mac doesn't answer. Check the pairing code and the network"
+    private var explainsFailure: Bool { status == Self.wrongCode || status == Self.noAnswer }
 
     private func updateMasterStatus() {
         status = peerCount == 0
@@ -475,7 +481,11 @@ final class PanelSync: ObservableObject {
                     // The handshake fails when the two codes differ.
                     if self.role == .companion, case .tls = error { self.status = Self.wrongCode }
                     Log.sync.error("Connection: \(String(describing: error), privacy: .public)")
-                    if case .failed = state { self.detach(conn) }
+                    if case .failed = state {
+                        // Closes the socket, so that the other side hears of it.
+                        conn.cancel()
+                        self.detach(conn)
+                    }
                 case .cancelled:
                     self.detach(conn)
                 default:

@@ -37,41 +37,64 @@ import Network
 
 /// The real handshake, over loopback.
 final class PairedConnectionTests: XCTestCase {
-    private func connect(listenerCode: String, clientCode: String) throws -> Bool {
+    /// Whether the listener was reached, and which sides got a secure connection. A refusal is not always reported
+    /// to the client, so this also ends when the listening side fails, or after a while.
+    private func connect(listenerCode: String, clientCode: String) throws -> (reached: Bool, server: Bool, client: Bool) {
         let queue = DispatchQueue(label: "pairing-test")
         let listener = try NWListener(using: PairingCode.parameters(code: listenerCode))
         let listening = expectation(description: "listening")
         listener.stateUpdateHandler = { if case .ready = $0 { listening.fulfill() } }
+        let finished = XCTestExpectation(description: "finished")
         var accepted: [NWConnection] = []
-        listener.newConnectionHandler = { accepted.append($0); $0.start(queue: queue) }
+        var serverReady = false, clientReady = false
+        listener.newConnectionHandler = { connection in
+            accepted.append(connection)
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    serverReady = true
+                    if clientReady { finished.fulfill() }
+                case .failed: finished.fulfill()
+                default: break
+                }
+            }
+            connection.start(queue: queue)
+        }
         listener.start(queue: queue)
         wait(for: [listening], timeout: 10)
 
         let port = try XCTUnwrap(listener.port)
         let client = NWConnection(host: "127.0.0.1", port: port, using: PairingCode.parameters(code: clientCode))
-        let finished = expectation(description: "finished")
-        finished.assertForOverFulfill = false
-        var connected = false
         client.stateUpdateHandler = { state in
             switch state {
-            case .ready: connected = true; finished.fulfill()
+            case .ready:
+                clientReady = true
+                if serverReady { finished.fulfill() }
             case .waiting, .failed: finished.fulfill()
             default: break
             }
         }
         client.start(queue: queue)
-        wait(for: [finished], timeout: 10)
-        client.cancel()
-        listener.cancel()
-        return queue.sync { accepted.forEach { $0.cancel() }; return connected }
+        _ = XCTWaiter().wait(for: [finished], timeout: 10)
+        return queue.sync {
+            client.cancel()
+            listener.cancel()
+            accepted.forEach { $0.cancel() }
+            return (!accepted.isEmpty, serverReady, clientReady)
+        }
     }
 
     func testSameCodeConnects() throws {
-        XCTAssertTrue(try connect(listenerCode: "ABCDEFGHJKMN", clientCode: "abcd-efgh-jkmn"))
+        let result = try connect(listenerCode: "ABCDEFGHJKMN", clientCode: "abcd-efgh-jkmn")
+        XCTAssertTrue(result.server)
+        XCTAssertTrue(result.client)
     }
 
     func testAnotherCodeIsRefused() throws {
-        XCTAssertFalse(try connect(listenerCode: "ABCDEFGHJKMN", clientCode: "ABCDEFGHJKMP"))
+        let result = try connect(listenerCode: "ABCDEFGHJKMN", clientCode: "ABCDEFGHJKMP")
+        XCTAssertTrue(result.reached, "The listener has to be what refuses it")
+        XCTAssertFalse(result.server)
+        XCTAssertFalse(result.client)
     }
 }
 #endif
