@@ -3,19 +3,62 @@ import Network
 
 /// Synced flight plan & navigator state exchanged between Mac (Master) and iPad (Companion).
 struct NavigatorSyncSnapshot: Codable, Equatable {
-    let plan: [Waypoint]
-    let active: Int?
-    let offPlan: Waypoint?
-    let obsCourse: Double?
-    let suspended: Bool
-    let isVectored: Bool
-    let offsetMiles: Double
-    let vnavOn: Bool
-    let vnavAngle: Double
-    let tempCompEnabled: Bool
-    let destTempC: Double?
-    let destination: String
-    let pendingImports: [ImportedFlightPlan]
+    /// What is being flown. These only make sense together, so they are always taken as one.
+    struct Flying: Codable, Equatable {
+        var active: Int?
+        var offPlan: Waypoint?
+        /// Where the leg starts after a Direct-To. Without it the other device flies another course.
+        var origin: GeoPoint?
+        var obsCourse: Double?
+        var suspended = false
+        var isVectored = false
+        var pattern: Pattern?
+        var missedArmed = false
+        var missedPrompt = false
+        var hilptPrompt = false
+        var hilptDeclinedIndex: Int?
+        var switchedToVLOC = false
+    }
+
+    struct VNAV: Codable, Equatable {
+        var on = true
+        var angle = 3.0
+        var armed = false
+        var coupled = false
+        var altCaptured: Double?
+        var directTargetIndex: Int?
+        var directAngle: Double?
+    }
+
+    var plan: [Waypoint]
+    var flying: Flying
+    var vnav: VNAV
+    var offsetMiles: Double
+    var tempCompEnabled: Bool
+    var destTempC: Double?
+    var destination: String
+    var pendingImports: [ImportedFlightPlan]
+
+    /// This state with an edit made elsewhere applied: only what the edit changed from the state it
+    /// was made on. Anything else that has moved on here since, such as the active leg, is kept.
+    func applying(edit: NavigatorSyncSnapshot, base: NavigatorSyncSnapshot) -> NavigatorSyncSnapshot {
+        var result = self
+        func take<T: Equatable>(_ field: WritableKeyPath<NavigatorSyncSnapshot, T>) {
+            if edit[keyPath: field] != base[keyPath: field] { result[keyPath: field] = edit[keyPath: field] }
+        }
+        take(\.plan)
+        take(\.flying)
+        take(\.vnav)
+        take(\.offsetMiles)
+        take(\.tempCompEnabled)
+        take(\.destTempC)
+        take(\.destination)
+        take(\.pendingImports)
+        if let active = result.flying.active, !result.plan.indices.contains(active) {
+            result.flying = Flying()
+        }
+        return result
+    }
 }
 
 /// Live telemetry & GFC 500 AFCS state streamed from Mac (Master) to iPad (Companion).
@@ -49,7 +92,10 @@ struct ATCSyncSnapshot: Codable, Equatable {
 
 /// Wire envelope exchanged over `_xavionics._tcp` (newline-delimited JSON).
 enum PanelSyncMessage: Codable, Equatable {
+    /// Master -> Companion: the state to show.
     case navigator(NavigatorSyncSnapshot)
+    /// Companion -> Master: what the pilot changed, and the state it was changed from.
+    case navigatorEdit(NavigatorSyncSnapshot, base: NavigatorSyncSnapshot)
     case telemetry(TelemetrySyncSnapshot)
     case atc(ATCSyncSnapshot)
     case pttPress
@@ -69,6 +115,7 @@ enum PanelSyncMessage: Codable, Equatable {
 /// (Companion running Controls/GFC 500, GTN 650Xi, PFD, or MFD) stay 100% synchronized:
 /// - Master -> Companion: live X-Plane telemetry, GFC 500 state, traffic, and flight plan/VNAV/OBS
 /// - Companion -> Master: AP/radio/transponder commands, dataref knob writes, and flight plan edits
+/// The Master alone sequences the flight plan; the Companion shows it and sends the pilot's edits.
 @MainActor
 final class PanelSync: ObservableObject {
     enum Role: String, CaseIterable {
@@ -110,7 +157,12 @@ final class PanelSync: ObservableObject {
     private var watchdogTimer: Timer?
     private var lastNavSnapshot: NavigatorSyncSnapshot?
     private var lastTelemetrySnapshot: TelemetrySyncSnapshot?
-    private var suppressOutboundUntil: Date = .distantPast
+    /// When each peer was last heard from. A sleeping Mac or lost Wi-Fi never closes the TCP connection.
+    private var lastHeard: [ObjectIdentifier: Date] = [:]
+    /// The peer holding push-to-talk, so that losing it lets go of the microphone.
+    private var pttHolder: ObjectIdentifier?
+    /// Companion: silence after which what is shown can no longer be trusted.
+    nonisolated static let staleAfter: TimeInterval = 4
 
     init() {
         let defaults = UserDefaults.standard
@@ -170,7 +222,10 @@ final class PanelSync: ObservableObject {
         for c in connections { c.cancel() }
         connections.removeAll()
         peerCount = 0
+        lastHeard.removeAll()
+        releasePTT()
         lastTelemetrySnapshot = nil
+        lastNavSnapshot = nil
         status = "Off"
     }
 
@@ -299,13 +354,14 @@ final class PanelSync: ObservableObject {
 
     private func startCompanionWatchdog() {
         watchdogTimer?.invalidate()
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.companionWatchdogTick() }
         }
     }
 
     private func companionWatchdogTick() {
         guard role == .companion else { return }
+        dropSilentPeers(after: Self.staleAfter)
         if !connections.isEmpty {
             send(.ping, to: connections)
             return
@@ -320,15 +376,48 @@ final class PanelSync: ObservableObject {
         }
     }
 
+    private func dropSilentPeers(after limit: TimeInterval) {
+        let now = Date()
+        for conn in connections where now.timeIntervalSince(lastHeard[ObjectIdentifier(conn)] ?? now) > limit {
+            conn.cancel()
+            detach(conn)
+        }
+    }
+
+    private func detach(_ conn: NWConnection) {
+        guard connections.contains(where: { $0 === conn }) else { return }
+        connections.removeAll { $0 === conn }
+        lastHeard[ObjectIdentifier(conn)] = nil
+        if pttHolder == ObjectIdentifier(conn) { releasePTT() }
+        peerCount = connections.count
+        guard connections.isEmpty else { return }
+        if role == .master {
+            status = "Master ready on :\(listenPort) (waiting for iPad…)"
+        } else {
+            status = "Reconnecting to Mac Master…"
+            lastNavSnapshot = nil
+            link?.clearCompanionTelemetry()
+        }
+    }
+
+    private func releasePTT() {
+        guard pttHolder != nil else { return }
+        pttHolder = nil
+        atc?.endHoldPTT()
+    }
+
     // MARK: - Connection & Framing (Newline-delimited JSON)
 
     private func attachConnection(_ conn: NWConnection, sendInitial: Bool) {
         connections.append(conn)
+        // Allow longer than usual for the connection itself to be made.
+        lastHeard[ObjectIdentifier(conn)] = Date().addingTimeInterval(6)
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             Task { @MainActor [weak self, weak conn] in
                 guard let self, let conn else { return }
                 switch state {
                 case .ready:
+                    self.lastHeard[ObjectIdentifier(conn)] = Date()
                     self.peerCount = self.connections.count
                     self.status = self.role == .master
                         ? "Master synced (\(self.peerCount) companion\(self.peerCount == 1 ? "" : "s"))"
@@ -344,16 +433,7 @@ final class PanelSync: ObservableObject {
                         }
                     }
                 case .failed, .cancelled:
-                    self.connections.removeAll { $0 === conn }
-                    self.peerCount = self.connections.count
-                    if self.connections.isEmpty {
-                        if self.role == .master {
-                            self.status = "Master ready on :\(self.listenPort) (waiting for iPad…)"
-                        } else {
-                            self.status = "Reconnecting to Mac Master…"
-                            self.link?.clearCompanionTelemetry()
-                        }
-                    }
+                    self.detach(conn)
                 default:
                     break
                 }
@@ -394,30 +474,30 @@ final class PanelSync: ObservableObject {
     }
 
     nonisolated static func decodeMessage(_ line: Data) -> PanelSyncMessage? {
-        if let msg = try? JSONDecoder().decode(PanelSyncMessage.self, from: line) {
-            return msg
-        }
-        // Backward compatibility with legacy bare NavigatorSyncSnapshot payloads.
-        if let legacy = try? JSONDecoder().decode(NavigatorSyncSnapshot.self, from: line) {
-            return .navigator(legacy)
-        }
-        return nil
+        try? JSONDecoder().decode(PanelSyncMessage.self, from: line)
     }
 
     private func handleMessage(_ message: PanelSyncMessage, from sender: NWConnection) {
+        guard connections.contains(where: { $0 === sender }) else { return }
+        lastHeard[ObjectIdentifier(sender)] = Date()
         switch message {
         case .ping:
-            break
+            // Answered, so that a companion can tell a quiet Master from a lost one.
+            if role == .master { send(.ping, to: [sender]) }
 
         case .navigator(let snap):
-            guard let navigator, snap != lastNavSnapshot else { return }
-            suppressOutboundUntil = Date().addingTimeInterval(0.6)
-            lastNavSnapshot = snap
+            guard role == .companion, let navigator else { return }
+            // An edit not sent yet wins over what is arriving: the Master answers it with the result.
+            if sendCompanionEdit() { return }
             navigator.applySyncSnapshot(snap)
-            if role == .master {
-                let others = connections.filter { $0 !== sender }
-                if !others.isEmpty { send(.navigator(snap), to: others) }
-            }
+            lastNavSnapshot = navigator.exportSyncSnapshot()
+
+        case .navigatorEdit(let edit, let base):
+            guard role == .master, let navigator else { return }
+            navigator.applySyncSnapshot(navigator.exportSyncSnapshot().applying(edit: edit, base: base))
+            let result = navigator.exportSyncSnapshot()
+            lastNavSnapshot = result
+            send(.navigator(result), to: connections)
 
         case .telemetry(let tel):
             guard role == .companion else { return }
@@ -465,14 +545,17 @@ final class PanelSync: ObservableObject {
 
         case .pttPress:
             guard role == .master else { return }
+            pttHolder = atc?.isListeningMic == true ? nil : ObjectIdentifier(sender)
             atc?.handlePTTPress()
 
         case .pttBegin:
             guard role == .master else { return }
+            pttHolder = ObjectIdentifier(sender)
             atc?.beginHoldPTT()
 
         case .pttEnd:
             guard role == .master else { return }
+            pttHolder = nil
             atc?.endHoldPTT()
 
         case .syncGeminiAPIKey(let key):
@@ -484,7 +567,8 @@ final class PanelSync: ObservableObject {
 
     private func startSnapshotPoller() {
         pollTimer?.invalidate()
-        lastNavSnapshot = navigator?.exportSyncSnapshot()
+        // A companion has nothing to compare its edits with until the Master's state arrives.
+        lastNavSnapshot = role == .master ? navigator?.exportSyncSnapshot() : nil
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkAndBroadcastNavigator() }
         }
@@ -498,11 +582,24 @@ final class PanelSync: ObservableObject {
     }
 
     private func checkAndBroadcastNavigator() {
-        guard !connections.isEmpty, Date() > suppressOutboundUntil,
-              let snap = navigator?.exportSyncSnapshot(),
-              snap != lastNavSnapshot else { return }
+        guard !connections.isEmpty else { return }
+        if role == .companion {
+            sendCompanionEdit()
+            return
+        }
+        dropSilentPeers(after: 10)
+        guard let snap = navigator?.exportSyncSnapshot(), snap != lastNavSnapshot else { return }
         lastNavSnapshot = snap
         send(.navigator(snap), to: connections)
+    }
+
+    /// Sends what the pilot changed on this device since the last state from the Master.
+    @discardableResult
+    private func sendCompanionEdit() -> Bool {
+        guard let base = lastNavSnapshot, let snap = navigator?.exportSyncSnapshot(), snap != base else { return false }
+        lastNavSnapshot = snap
+        sendToMaster(.navigatorEdit(snap, base: base))
+        return true
     }
 
     private func exportTelemetrySnapshot() -> TelemetrySyncSnapshot? {

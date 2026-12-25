@@ -613,14 +613,14 @@ final class Navigator: ObservableObject {
     func exportSyncSnapshot() -> NavigatorSyncSnapshot {
         NavigatorSyncSnapshot(
             plan: plan,
-            active: active,
-            offPlan: offPlan,
-            obsCourse: obsCourse,
-            suspended: suspended,
-            isVectored: isVectored,
+            flying: .init(active: active, offPlan: offPlan, origin: origin, obsCourse: obsCourse,
+                          suspended: suspended, isVectored: isVectored, pattern: pattern,
+                          missedArmed: missedArmed, missedPrompt: missedPrompt, hilptPrompt: hilptPrompt,
+                          hilptDeclinedIndex: hilptDeclinedIndex, switchedToVLOC: switchedToVLOC),
+            vnav: .init(on: vnavOn, angle: vnavAngle, armed: vnavArmed, coupled: vnavCoupled,
+                        altCaptured: vnavAltCaptured, directTargetIndex: vnavDirectTargetIndex,
+                        directAngle: vnavDirectAngle),
             offsetMiles: offsetMiles,
-            vnavOn: vnavOn,
-            vnavAngle: vnavAngle,
             tempCompEnabled: tempCompEnabled,
             destTempC: destTempC,
             destination: UserDefaults.standard.string(forKey: "destination") ?? "",
@@ -630,14 +630,28 @@ final class Navigator: ObservableObject {
 
     func applySyncSnapshot(_ snap: NavigatorSyncSnapshot) {
         plan = snap.plan
-        active = snap.active
-        offPlan = snap.offPlan
-        obsCourse = snap.obsCourse
-        suspended = snap.suspended
-        isVectored = snap.isVectored
+        let flying = snap.flying
+        active = flying.active
+        offPlan = flying.offPlan
+        origin = flying.origin
+        obsCourse = flying.obsCourse
+        suspended = flying.suspended
+        isVectored = flying.isVectored
+        pattern = flying.pattern
+        missedArmed = flying.missedArmed
+        // Only on a change: publishing would present the alert again.
+        if missedPrompt != flying.missedPrompt { missedPrompt = flying.missedPrompt }
+        if hilptPrompt != flying.hilptPrompt { hilptPrompt = flying.hilptPrompt }
+        hilptDeclinedIndex = flying.hilptDeclinedIndex
+        switchedToVLOC = flying.switchedToVLOC
+        vnavOn = snap.vnav.on
+        vnavAngle = snap.vnav.angle
+        vnavArmed = snap.vnav.armed
+        vnavCoupled = snap.vnav.coupled
+        vnavAltCaptured = snap.vnav.altCaptured
+        vnavDirectTargetIndex = snap.vnav.directTargetIndex
+        vnavDirectAngle = snap.vnav.directAngle
         offsetMiles = snap.offsetMiles
-        vnavOn = snap.vnavOn
-        vnavAngle = snap.vnavAngle
         tempCompEnabled = snap.tempCompEnabled
         destTempC = snap.destTempC
         if !snap.destination.isEmpty {
@@ -685,7 +699,7 @@ final class Navigator: ObservableObject {
         var track = position.track(to: to.point, inbound: inbound)
         // A parallel track ends at the approach, and does not apply off the plan.
         if offsetMiles != 0 {
-            if leg?.kind == .approach { offsetMiles = 0 }
+            if leg?.kind == .approach { if !isCompanionSlave { offsetMiles = 0 } }
             else if offPlan == nil && obsCourse == nil { track.cross -= offsetMiles }
         }
         let distance = position.distance(to: to.point)
@@ -693,21 +707,23 @@ final class Navigator: ObservableObject {
         let altitude = link.values[.altitude] ?? 0
 
         // Vectors to final waits while the aircraft is past the FAF.
+        // A companion only shows what the Master flies: it never sequences by itself.
+        let sequences = !isCompanionSlave
         let established = track.remaining > 0 && abs(track.cross) < 1
-        if isVectored && suspended && established { suspended = false }
-        if isVectored && track.remaining < -0.2 && leg?.role == .faf { suspended = true }
+        if sequences && isVectored && suspended && established { suspended = false }
+        if sequences && isVectored && track.remaining < -0.2 && leg?.role == .faf { suspended = true }
 
         let spec = hold(for: to)
         let hilptSkipped = active != nil && hilptDeclinedIndex == active
         let reverses = !hilptSkipped && (spec != nil || leg?.reversal != nil)
 
         // Prompt pilot 3 NM before a published HILPT so they can choose Fly Hold or NoPT.
-        if !hilptSkipped, !hilptPrompt, leg?.holdOnce == true, to.hold == nil,
+        if sequences, !hilptSkipped, !hilptPrompt, leg?.holdOnce == true, to.hold == nil,
            obsCourse == nil, !suspended, speed > 40, distance < 3.0, distance > 0.3 {
             hilptPrompt = true
         }
 
-        if obsCourse == nil, !suspended, speed > 40, track.remaining <= 0.05, reverses {
+        if sequences, obsCourse == nil, !suspended, speed > 40, track.remaining <= 0.05, reverses {
             hilptPrompt = false
             startPattern(to, spec: spec, speed: speed)
             return update()
@@ -716,13 +732,13 @@ final class Navigator: ObservableObject {
         var turnAdvice: String?
         if obsCourse == nil, !suspended, !reverses, let index = active {
             if let targetAlt = leg?.untilAltitude {
-                if altitude >= targetAlt, index + 1 < plan.count {
+                if sequences, altitude >= targetAlt, index + 1 < plan.count {
                     sequence(to: index + 1)
                     return update()
                 }
             } else if speed > 40 {
                 if leg?.role == .map || leg?.vectors == true {
-                    if track.remaining <= 0.05 {
+                    if sequences, track.remaining <= 0.05 {
                         if leg?.role == .map && missedArmed && index + 1 < plan.count {
                             missedArmed = false
                             sequence(to: index + 1)
@@ -742,7 +758,7 @@ final class Navigator: ObservableObject {
                         turnAdvice = String(format: "TURN %@ %03.0f° %ds", change > 0 ? "R" : "L",
                                             normalized(turn - variation), seconds)
                     }
-                    if track.remaining <= early && (!isVectored || abs(track.cross) < 1) {
+                    if sequences, track.remaining <= early && (!isVectored || abs(track.cross) < 1) {
                         sequence(to: index + 1)
                         return update()
                     }
@@ -812,7 +828,7 @@ final class Navigator: ObservableObject {
         if !suspended && leg?.role == .faf && distance < 2, let floor = leg?.altitude {
             new.lowAltitude = altitude < floor - 164
         }
-        switchToLocalizer(leg, course: magCourse, cross: track.cross, distance: distance, link: link)
+        if sequences { switchToLocalizer(leg, course: magCourse, cross: track.cross, distance: distance, link: link) }
         guidance = new
         message = advice(leg, link: link)
         if new.lowAltitude { message = "LOW ALT" }
@@ -824,13 +840,13 @@ final class Navigator: ObservableObject {
         // Reset Cold Temperature Compensation if the destination airport changed (Pilot's Guide p. 3-94).
         let currentDest = destinationIdent
         if !currentDest.isEmpty && !lastDestinationIdent.isEmpty && currentDest != lastDestinationIdent {
-            if tempCompEnabled {
+            if tempCompEnabled && sequences {
                 tempCompEnabled = false
                 destTempC = nil
             }
         }
         if !currentDest.isEmpty { lastDestinationIdent = currentDest }
-        flyVNAV()
+        if sequences { flyVNAV() }
         drive(new, speed: speed)
     }
 
@@ -868,7 +884,7 @@ final class Navigator: ObservableObject {
         let atFix = flying.end == flying.fix
         let last = flying.index + 2 == flying.points.count
         let early = atFix || last ? 0.05 : lead(speed: speed, from: inbound, to: flying.course(flying.index + 1))
-        if speed > 40 && track.remaining <= early {
+        if !isCompanionSlave, speed > 40, track.remaining <= early {
             if atFix && !suspended {
                 pattern = nil
                 if let index = active, index + 1 < plan.count, offPlan == nil {

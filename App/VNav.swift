@@ -196,8 +196,10 @@ extension Navigator {
 
     func verticalPath(altitude: Double, speed: Double, angle: Double) -> VerticalPath? {
         guard speed > 40, let found = vnavWaypoint, found.distance > 0.1 else {
-            vnavDirectTargetIndex = nil
-            vnavDirectAngle = nil
+            if !isCompanionSlave {
+                vnavDirectTargetIndex = nil
+                vnavDirectAngle = nil
+            }
             return nil
         }
         let c = found.constraint
