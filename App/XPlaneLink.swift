@@ -185,6 +185,11 @@ final class XPlaneLink: ObservableObject {
         return socketFD >= 0 || (beaconFD >= 0 && currentHost.isEmpty && discoveredHost == nil)
     }
 
+    /// Whether an address is the X-Plane computer: this device, the host in Settings or the one discovered.
+    func isXPlaneHost(_ ip: String) -> Bool {
+        ip.hasPrefix("127.") || ip == currentHost || ip == discoveredHost
+    }
+
     nonisolated static func parseHostPort(_ raw: String) -> (host: String, port: UInt16?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ("", nil) }

@@ -82,6 +82,7 @@ final class XPlaneFMSBridge: ObservableObject {
     /// Both sides hold the same route, so a change in X-Plane is an edit of ours.
     private var inSync = false
     private var connectedAt = Date.distantPast
+    private var lastProbe = Date.distantPast
 
     func start(navigator: Navigator, link: XPlaneLink) {
         self.navigator = navigator
@@ -207,6 +208,14 @@ final class XPlaneFMSBridge: ObservableObject {
                 }
             }
             if count <= 0 { break }
+            var ipBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &sender.sin_addr, &ipBuffer, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ip = String(cString: ipBuffer)
+            guard link?.isXPlaneHost(ip) == true else {
+                // Anyone on the network could otherwise change the flight plan.
+                if !isBridgeConnected { status = "Ignored \(ip): enter it as the X-Plane host to allow it" }
+                continue
+            }
             let data = Data(buffer[0..<count])
             guard let pkt = try? JSONDecoder().decode(XPlaneFMSPacket.self, from: data) else { continue }
 
@@ -285,6 +294,13 @@ final class XPlaneFMSBridge: ObservableObject {
             if !alive {
                 status = "Waiting for X-Plane FMS Bridge (optional)"
             }
+        }
+
+        if !alive, let link, link.isLive, !link.isBench, now.timeIntervalSince(lastProbe) > 5 {
+            // The script answers whoever wrote to it last, so it has to hear from us first.
+            lastProbe = now
+            bridgeAddress = nil
+            requestPlan()
         }
 
         guard alive, let navigator, !navigator.isCompanionSlave,
