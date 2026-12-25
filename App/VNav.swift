@@ -138,7 +138,8 @@ extension Navigator {
               let altitude = liveValues[.altitude],
               let active, offPlan == nil, index >= active,
               var distance = guidance?.distance else { return }
-        for i in (active + 1)...index where plan.indices.contains(i) {
+        // `stride` runs zero times when the chosen waypoint is the active one; a range would trap.
+        for i in stride(from: active + 1, through: index, by: 1) where plan.indices.contains(i) {
             distance += plan[i - 1].point.distance(to: plan[i].point)
         }
         guard distance > 0.2, altitude > constraint.altitude + 50 else { return }
