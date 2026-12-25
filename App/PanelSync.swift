@@ -55,6 +55,7 @@ enum PanelSyncMessage: Codable, Equatable {
     case pttPress
     case pttBegin
     case pttEnd
+    case syncGeminiAPIKey(String)
     case command(XCommand)
     case setDataRef(DataRef, Double)
     case levelFlight
@@ -473,6 +474,9 @@ final class PanelSync: ObservableObject {
         case .pttEnd:
             guard role == .master else { return }
             atc?.endHoldPTT()
+
+        case .syncGeminiAPIKey(let key):
+            atc?.saveGeminiAPIKey(key)
         }
     }
 
@@ -530,6 +534,13 @@ final class PanelSync: ObservableObject {
     private func sendToMaster(_ message: PanelSyncMessage) {
         guard role == .companion, !connections.isEmpty else { return }
         send(message, to: connections)
+    }
+
+    /// Pushes the locally saved Gemini API key over local Wi-Fi to all connected PanelSync peers.
+    func shareGeminiAPIKeyWithPeers() -> Bool {
+        guard !connections.isEmpty, let key = GeminiKeychain.loadAPIKey(), !key.isEmpty else { return false }
+        send(.syncGeminiAPIKey(key), to: connections)
+        return true
     }
 
     private func send(_ message: PanelSyncMessage, to targets: [NWConnection]) {

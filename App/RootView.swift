@@ -954,6 +954,19 @@ struct SettingsView: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(status.hasPrefix("✓") ? .green : (status.hasPrefix("✗") ? .red : .orange))
                     }
+                    if atc.hasGeminiAPIKey && panelSync.peerCount > 0 {
+                        Button {
+                            if panelSync.shareGeminiAPIKeyWithPeers() {
+                                atc.aiTestStatus = "✓ Sent API key to \(panelSync.peerCount) connected PanelSync device(s)"
+                            }
+                            CockpitHaptics.softkeyTap()
+                        } label: {
+                            Label("Send Key to Connected PanelSync Devices (\(panelSync.peerCount))", systemImage: "iphone.and.arrow.forward")
+                        }
+                    }
+                    Text("Saved keys sync automatically across your Mac, iPad, and Duo via iCloud Keychain (same Apple ID).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
                 Section("Keyboard Shortcuts (Hold Spacebar = Default PTT)") {
                     Text("Tap any action and press a key (or modifier + key) on your keyboard to bind it. Press Esc to cancel.")

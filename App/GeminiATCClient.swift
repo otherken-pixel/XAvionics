@@ -9,10 +9,12 @@ enum GeminiKeychain {
     private static let fallbackDefaultsKey = "com.xavionics.gemini.key.fallback"
 
     static func loadAPIKey() -> String? {
+        // Query both iCloud-synced and local Keychain items
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -33,18 +35,33 @@ enum GeminiKeychain {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         deleteAPIKey()
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
-        let query: [String: Any] = [
+
+        // 1. Prefer iCloud Keychain sync (end-to-end encrypted across Mac, iPad, and Duo on same Apple ID)
+        let syncedQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        if SecItemAdd(syncedQuery as CFDictionary, nil) == errSecSuccess {
+            return true
+        }
+
+        // 2. Fallback to device-local Keychain
+        let localQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        if status == errSecSuccess {
+        if SecItemAdd(localQuery as CFDictionary, nil) == errSecSuccess {
             return true
         }
-        // Local/unsigned builds on Mac/iPad can return errSecMissingEntitlement (-34018).
+
+        // 3. Fallback for unsigned local dev builds (errSecMissingEntitlement -34018)
         UserDefaults.standard.set(trimmed, forKey: fallbackDefaultsKey)
         return true
     }
@@ -56,6 +73,7 @@ enum GeminiKeychain {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
         ]
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
