@@ -196,7 +196,7 @@ final class ConnextBridge: ObservableObject {
 
     nonisolated private func receiveHTTPRequest(connection: NWConnection, accumulated: Data) {
         // A slow upload may take a while, as long as something keeps arriving.
-        let silence = DispatchWorkItem { connection.cancel() }
+        nonisolated(unsafe) let silence = DispatchWorkItem { connection.cancel() }
         networkQueue.asyncAfter(deadline: .now() + 20, execute: silence)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             silence.cancel()

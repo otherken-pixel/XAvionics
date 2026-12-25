@@ -144,7 +144,7 @@ extension ATCEngine {
     func endFreeFlightIFR() {
         beginAISession()
         cancelMicStart()
-        stopVoiceRecognition(evaluate: false)
+        _ = stopFreeFlightMicCapture()
         liveSession.disconnect()
         if let flight = filedIFRFlight {
             let totalRB = max(1, ifrDirector.readbacksEvaluated)
