@@ -200,6 +200,10 @@ struct ControlsView: View {
                             ? (altSel > alt ? 500.0 : -500.0)
                             : XPlaneLink.clampVS(curVS)
                         set(.selectedVerticalSpeed, targetVS)
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 75_000_000)
+                            set(.selectedVerticalSpeed, targetVS)
+                        }
                     }
                 }
             }

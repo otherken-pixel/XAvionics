@@ -94,6 +94,14 @@ extension XPlaneLink {
             targetVS = Self.clampVS(curVS)
         }
         set(.selectedVerticalSpeed, to: targetVS)
+        // On Live X-Plane 12 G1000/SR22, CMND vertical_speed can reset vvi_dial_fpm to 0 on the same frame;
+        // re-assert targetVS after 75 ms so the climb/descent rate sticks reliably.
+        if !isBench {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 75_000_000)
+                self?.set(.selectedVerticalSpeed, to: targetVS)
+            }
+        }
     }
 
     /// Engages IAS (FLC) mode synced to current airspeed.

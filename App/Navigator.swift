@@ -103,6 +103,8 @@ final class Navigator: ObservableObject {
     private var timer: Timer?
     var overriding = false
     private var lastSlewedCourse: Double?
+    private var lastDriveWriteAt: Date = .distantPast
+    private var lastDrivenRadios: [String: Double] = [:]
 
     init() {
         if UserDefaults.standard.object(forKey: "cdiAutoSwitch") == nil {
@@ -1027,6 +1029,11 @@ final class Navigator: ObservableObject {
             return
         }
 
+        // Throttle outbound GPS DREF writes to 5 Hz & skip unchanged values so X-Plane's UDP queue stays clear for AP/radio commands.
+        let now = Date()
+        guard now.timeIntervalSince(lastDriveWriteAt) >= 0.20 else { return }
+        lastDriveWriteAt = now
+
         let radios: [(String, Double)] = [
             ("gps_course_degtm", g.course),
             ("gps_course_degtm2", g.course),
@@ -1046,6 +1053,8 @@ final class Navigator: ObservableObject {
             ("gps_dir_degt", normalized(g.bearing - heading)),
         ]
         for (name, value) in radios {
+            if let prev = lastDrivenRadios[name], abs(prev - value) < 0.005 { continue }
+            lastDrivenRadios[name] = value
             link.write("sim/cockpit/radios/" + name, value)
         }
     }

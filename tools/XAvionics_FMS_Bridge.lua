@@ -11,7 +11,7 @@
 local socket = require("socket")
 local ffi = require("ffi")
 
-local XAVIONICS_HOST = "127.0.0.1" -- Change to your Mac's LAN IP if XAvionics runs on another Mac
+local XAVIONICS_HOST = "127.0.0.1" -- Auto-updated to whichever Mac/iPad IP sends packets to port 49106
 local XAVIONICS_PORT = 49105
 local LISTEN_PORT    = 49106
 
@@ -156,10 +156,13 @@ end
 function xavionics_fms_bridge_tick()
     local now = os.clock()
 
-    -- 1. Drain incoming packets from XAvionics
+    -- 1. Drain incoming packets from XAvionics (auto-learn Mac/iPad sender IP)
     while true do
-        local data = udp:receive()
+        local data, sender_ip = udp:receivefrom()
         if not data then break end
+        if sender_ip and sender_ip ~= "" then
+            XAVIONICS_HOST = sender_ip
+        end
         if data:find('"op"%s*:%s*"set_plan"') then
             apply_incoming_plan(data)
         end

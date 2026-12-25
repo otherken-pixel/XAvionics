@@ -171,7 +171,7 @@ enum DataRef: Int32, CaseIterable, Codable {
         case .squawk: return "sim/cockpit/radios/transponder_code"
         case .transponderMode: return "sim/cockpit/radios/transponder_mode"
         case .selectedVerticalSpeed: return "sim/cockpit2/autopilot/vvi_dial_fpm"
-        case .selectedAirspeed: return "sim/cockpit2/autopilot/airspeed_dial_kts"
+        case .selectedAirspeed: return "sim/cockpit2/autopilot/airspeed_dial_kts_mach"
         case .nav1Bearing: return "sim/cockpit2/radios/indicators/nav1_bearing_deg_mag"
         case .nav2Bearing: return "sim/cockpit2/radios/indicators/nav2_bearing_deg_mag"
         case .gpsBearing: return "sim/cockpit2/radios/indicators/gps_bearing_deg_mag"
