@@ -47,7 +47,10 @@ final class Cockpit: ObservableObject {
                 self.simulator.stopLoop()
                 self.atc.stopAll()
                 // Going to the background also stops the trainer, but training carries on after that.
-                if !UserDefaults.standard.bool(forKey: SettingKey.bench) { self.navigator.restoreLivePlan() }
+                if !UserDefaults.standard.bool(forKey: SettingKey.bench) {
+                    self.navigator.restoreLivePlan()
+                    self.atc.trainerEnded()
+                }
             }
         }
         // Closed while training, and since switched back to X-Plane.

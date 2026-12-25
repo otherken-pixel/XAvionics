@@ -112,9 +112,23 @@ final class FlightSimulator: ObservableObject {
     private var destRunwayThreshold: GeoPoint? = nil
     private var destRunwayHeadingTrue: Double? = nil
     /// After landing at the destination, the next takeoff is from there and not from the departure.
-    private var nextRunway: (threshold: GeoPoint, headingTrue: Double, elevationFt: Double)?
-    private var takeoffRunway: (threshold: GeoPoint, headingTrue: Double, elevationFt: Double) {
-        nextRunway ?? (depRunwayThreshold, depRunwayHeadingTrue, depFieldElevFt)
+    private var nextRunway: Runway?
+    private var takeoffRunway: Runway {
+        nextRunway ?? Runway(threshold: depRunwayThreshold, headingTrue: depRunwayHeadingTrue, elevationFt: depFieldElevFt)
+    }
+
+    struct Runway: Equatable {
+        var threshold: GeoPoint
+        var headingTrue: Double
+        var elevationFt: Double
+    }
+
+    /// The planned runway at the airport where the aircraft stopped. Anywhere else, it takes off again
+    /// from where it stands.
+    nonisolated static func runway(afterLandingAt here: Runway, departure: Runway, destination: Runway?) -> Runway {
+        [destination, departure].compactMap { $0 }
+            .filter { here.threshold.distance(to: $0.threshold) < 4 }
+            .min { here.threshold.distance(to: $0.threshold) < here.threshold.distance(to: $1.threshold) } ?? here
     }
 
     private var timer: Timer?
@@ -657,12 +671,12 @@ final class FlightSimulator: ObservableObject {
                 ias = 0
                 throttle = 0.08
                 phase = .ramp
-                if let destRunwayThreshold, let destRunwayHeadingTrue,
-                   pos.distance(to: destRunwayThreshold) < pos.distance(to: depRunwayThreshold) {
-                    nextRunway = (destRunwayThreshold, destRunwayHeadingTrue, destFieldElevFt)
-                } else {
-                    nextRunway = nil
+                let departure = Runway(threshold: depRunwayThreshold, headingTrue: depRunwayHeadingTrue, elevationFt: depFieldElevFt)
+                let destination = destRunwayThreshold.map {
+                    Runway(threshold: $0, headingTrue: destRunwayHeadingTrue ?? 0, elevationFt: destFieldElevFt)
                 }
+                let here = Runway(threshold: pos, headingTrue: normalized(hdg + magVar), elevationFt: localGroundFt)
+                nextRunway = Self.runway(afterLandingAt: here, departure: departure, destination: destination)
             }
 
         case .climb, .cruise, .descent, .approach, .goAround:

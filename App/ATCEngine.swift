@@ -401,6 +401,11 @@ final class ATCEngine: ObservableObject {
         }
     }
 
+    /// Back to X-Plane, with the pilot's own plan: the scenario's route has to be loaded again next time.
+    func trainerEnded() {
+        needsLoadInTrainer = activeScenario != nil
+    }
+
     func stopAll() {
         cancelMicStart()
         stopVoiceRecognition(evaluate: false)

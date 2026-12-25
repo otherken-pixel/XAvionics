@@ -190,12 +190,16 @@ final class ConnextBridge: ObservableObject {
     nonisolated private func handleHTTPConnection(_ connection: NWConnection) {
         connection.start(queue: networkQueue)
         // A phone that goes to sleep halfway must not keep the connection open. No effect once closed.
-        networkQueue.asyncAfter(deadline: .now() + 20) { connection.cancel() }
+        networkQueue.asyncAfter(deadline: .now() + 120) { connection.cancel() }
         receiveHTTPRequest(connection: connection, accumulated: Data())
     }
 
     nonisolated private func receiveHTTPRequest(connection: NWConnection, accumulated: Data) {
+        // A slow upload may take a while, as long as something keeps arriving.
+        let silence = DispatchWorkItem { connection.cancel() }
+        networkQueue.asyncAfter(deadline: .now() + 20, execute: silence)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            silence.cancel()
             guard let self else { connection.cancel(); return }
             var buffer = accumulated
             if let data { buffer.append(data) }

@@ -260,6 +260,7 @@ final class Navigator: ObservableObject {
     private struct LivePlan: Codable {
         var plan: [Waypoint]
         var destination: String
+        var flying: NavigatorSyncSnapshot.Flying?
     }
 
     /// Puts the pilot's own plan aside before a training scenario loads its route. Kept on disk, because
@@ -267,7 +268,8 @@ final class Navigator: ObservableObject {
     func setAsideLivePlan() {
         let defaults = UserDefaults.standard
         guard defaults.data(forKey: "livePlan") == nil else { return }
-        let live = LivePlan(plan: plan, destination: defaults.string(forKey: SettingKey.destination) ?? "")
+        let live = LivePlan(plan: plan, destination: defaults.string(forKey: SettingKey.destination) ?? "",
+                            flying: flying)
         defaults.set(try? JSONEncoder().encode(live), forKey: "livePlan")
     }
 
@@ -279,6 +281,7 @@ final class Navigator: ObservableObject {
         defaults.removeObject(forKey: "livePlan")
         stop()
         plan = live.plan
+        if let saved = live.flying, saved.active.map(plan.indices.contains) ?? true { flying = saved }
         defaults.set(live.destination, forKey: SettingKey.destination)
         tempCompEnabled = false
         destTempC = nil
@@ -641,13 +644,35 @@ final class Navigator: ObservableObject {
 
     // MARK: - Multi-Device Sync (Mac Master <-> iPad Companion)
 
+    /// What is being flown: the active leg and how it is flown.
+    private var flying: NavigatorSyncSnapshot.Flying {
+        get {
+            .init(active: active, offPlan: offPlan, origin: origin, obsCourse: obsCourse,
+                  suspended: suspended, isVectored: isVectored, pattern: pattern,
+                  missedArmed: missedArmed, missedPrompt: missedPrompt, hilptPrompt: hilptPrompt,
+                  hilptDeclinedIndex: hilptDeclinedIndex, switchedToVLOC: switchedToVLOC)
+        }
+        set(new) {
+            active = new.active
+            offPlan = new.offPlan
+            origin = new.origin
+            obsCourse = new.obsCourse
+            suspended = new.suspended
+            isVectored = new.isVectored
+            pattern = new.pattern
+            missedArmed = new.missedArmed
+            // Only on a change: publishing would present the alert again.
+            if missedPrompt != new.missedPrompt { missedPrompt = new.missedPrompt }
+            if hilptPrompt != new.hilptPrompt { hilptPrompt = new.hilptPrompt }
+            hilptDeclinedIndex = new.hilptDeclinedIndex
+            switchedToVLOC = new.switchedToVLOC
+        }
+    }
+
     func exportSyncSnapshot() -> NavigatorSyncSnapshot {
         NavigatorSyncSnapshot(
             plan: plan,
-            flying: .init(active: active, offPlan: offPlan, origin: origin, obsCourse: obsCourse,
-                          suspended: suspended, isVectored: isVectored, pattern: pattern,
-                          missedArmed: missedArmed, missedPrompt: missedPrompt, hilptPrompt: hilptPrompt,
-                          hilptDeclinedIndex: hilptDeclinedIndex, switchedToVLOC: switchedToVLOC),
+            flying: flying,
             vnav: .init(on: vnavOn, angle: vnavAngle, armed: vnavArmed, coupled: vnavCoupled,
                         altCaptured: vnavAltCaptured, directTargetIndex: vnavDirectTargetIndex,
                         directAngle: vnavDirectAngle),
@@ -661,20 +686,7 @@ final class Navigator: ObservableObject {
 
     func applySyncSnapshot(_ snap: NavigatorSyncSnapshot) {
         plan = snap.plan
-        let flying = snap.flying
-        active = flying.active
-        offPlan = flying.offPlan
-        origin = flying.origin
-        obsCourse = flying.obsCourse
-        suspended = flying.suspended
-        isVectored = flying.isVectored
-        pattern = flying.pattern
-        missedArmed = flying.missedArmed
-        // Only on a change: publishing would present the alert again.
-        if missedPrompt != flying.missedPrompt { missedPrompt = flying.missedPrompt }
-        if hilptPrompt != flying.hilptPrompt { hilptPrompt = flying.hilptPrompt }
-        hilptDeclinedIndex = flying.hilptDeclinedIndex
-        switchedToVLOC = flying.switchedToVLOC
+        flying = snap.flying
         vnavOn = snap.vnav.on
         vnavAngle = snap.vnav.angle
         vnavArmed = snap.vnav.armed

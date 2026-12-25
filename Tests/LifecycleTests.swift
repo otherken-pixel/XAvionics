@@ -51,6 +51,7 @@ final class LifecycleTests: XCTestCase {
         let link = XPlaneLink(), nav = Navigator(), sim = FlightSimulator(), atc = ATCEngine()
         nav.link = link
         nav.plan = route
+        nav.active = 1
         nav.save()
         atc.attach(link: link, navigator: nav, simulator: sim)
 
@@ -66,7 +67,10 @@ final class LifecycleTests: XCTestCase {
         atc.loadScenario(FlightScenario.all[1])   // A second scenario must not put the first one's route aside.
         nav.restoreLivePlan()
         XCTAssertEqual(nav.plan, route)
+        XCTAssertEqual(nav.active, 1, "The leg being flown comes back too")
         XCTAssertFalse(atc.needsLoadInTrainer)
+        atc.trainerEnded()
+        XCTAssertTrue(atc.needsLoadInTrainer, "Training again has to load the route again")
 
         nav.plan = []
         nav.restoreLivePlan()

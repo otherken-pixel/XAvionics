@@ -85,4 +85,28 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(text, "airspeed 120 knots, altitude 3010 feet, heading 360, descending 500 feet per minute, "
                        + "bank 20 degrees left, autopilot on")
     }
+
+    func testNextTakeoffIsFromWhereTheFlightEnded() {
+        func runway(_ minutes: Double) -> FlightSimulator.Runway {
+            .init(threshold: GeoPoint(lat: 35 + minutes / 60, lon: -81), headingTrue: 20, elevationFt: 600)
+        }
+        let departure = runway(0), destination = runway(60)
+        func next(_ here: FlightSimulator.Runway) -> FlightSimulator.Runway {
+            FlightSimulator.runway(afterLandingAt: here, departure: departure, destination: destination)
+        }
+        XCTAssertEqual(next(runway(59)), destination)
+        XCTAssertEqual(next(runway(1)), departure)
+        XCTAssertEqual(next(runway(40)), runway(40), "Diverted: neither planned airport")
+    }
+
+    func testNewAIFlightForgetsTheOldTurns() {
+        let atc = ATCEngine()
+        atc.aiPendingTurns = 2
+        XCTAssertTrue(atc.aiIsThinking)
+        atc.beginAISession()
+        XCTAssertFalse(atc.aiIsThinking)
+        let start = atc.beginMicStart()
+        atc.endFreeFlightIFR()
+        XCTAssertFalse(atc.isCurrentMicStart(start ?? 0), "The microphone must not open after the flight")
+    }
 }

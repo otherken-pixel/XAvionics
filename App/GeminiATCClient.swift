@@ -32,6 +32,8 @@ enum GeminiKeychain {
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess, let data = item as? Data,
            let key = String(data: data, encoding: .utf8), !key.isEmpty {
+            // An old plain text copy can be left when the key arrived through iCloud.
+            UserDefaults.standard.removeObject(forKey: plaintextDefaultsKey)
             return key
         }
         if let sessionKey { return sessionKey }

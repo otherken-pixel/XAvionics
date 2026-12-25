@@ -295,7 +295,8 @@ final class PanelSync: ObservableObject {
         l.service = NWListener.Service(name: "XAVIONICS Master", type: Self.bonjourType)
         l.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                // Late news of a listener that has been replaced or stopped.
+                guard let self, self.listener === l else { return }
                 switch state {
                 case .ready:
                     self.listenPort = l.port?.rawValue ?? preferredPort
@@ -311,7 +312,10 @@ final class PanelSync: ObservableObject {
             }
         }
         l.newConnectionHandler = { [weak self] conn in
-            Task { @MainActor [weak self] in self?.attachConnection(conn, sendInitial: true) }
+            Task { @MainActor [weak self] in
+                guard let self, self.listener === l else { return conn.cancel() }
+                self.attachConnection(conn, sendInitial: true)
+            }
         }
         listener = l
         l.start(queue: queue)

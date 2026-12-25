@@ -69,7 +69,7 @@ extension ATCEngine {
     func startFreeFlightIFR(flight: FiledIFRFlight) {
         Task { @MainActor in
             await ensureDatabasesLoaded()
-            aiSession += 1
+            beginAISession()
             atcMode = .freeFlightAI
             filedIFRFlight = flight
             transcript.removeAll()
@@ -133,11 +133,18 @@ extension ATCEngine {
         startFreeFlightIFR(flight: flight)
     }
 
-    func endFreeFlightIFR() {
+    /// Whatever is still running for the previous flight is ignored from here on.
+    func beginAISession() {
         aiSession += 1
         aiPendingTurns = 0
         aiLastTurn = nil
         liveReconnect?.cancel()
+    }
+
+    func endFreeFlightIFR() {
+        beginAISession()
+        cancelMicStart()
+        stopVoiceRecognition(evaluate: false)
         liveSession.disconnect()
         if let flight = filedIFRFlight {
             let totalRB = max(1, ifrDirector.readbacksEvaluated)
@@ -666,14 +673,18 @@ extension ATCEngine {
 
         appendLog(.coach, station: "TRAFFIC · \(station)", text: spoken, badge: "PARTY-LINE")
 
-        if hasGeminiAPIKey && !aiUsingOfflineFallback,
-           let wav = try? await geminiClient.synthesizeSpeech(
-            text: spoken,
-            facilityRole: activeIFRClearance.activeFacilityRole,
-            pace: .brisk,
-            quality: .fast
-           ) {
+        var wav: Data?
+        if hasGeminiAPIKey && !aiUsingOfflineFallback {
+            wav = try? await geminiClient.synthesizeSpeech(
+                text: spoken,
+                facilityRole: activeIFRClearance.activeFacilityRole,
+                pace: .brisk,
+                quality: .fast
+            )
+            // The pilot may have started talking meanwhile.
             guard session == aiSession, !isListeningMic, !isStartingMic, !aiIsThinking else { return }
+        }
+        if let wav {
             CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.45, volume: 0.48, interrupt: false)
         } else {
             CockpitAudio.shared.speakRadio(spoken, pitch: 0.94, rate: ControllerPace.brisk.speechRate, interrupt: false)

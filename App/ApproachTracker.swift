@@ -181,6 +181,9 @@ final class ApproachTracker: ObservableObject {
 
     // MARK: - Keeping the reports
 
+    /// One at a time and in order, so that an older list never replaces a newer one.
+    private static let fileQueue = DispatchQueue(label: "com.xavionics.reports", qos: .utility)
+
     private static var file: URL? {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         return folder?.appendingPathComponent("ApproachReports.json")
@@ -195,7 +198,7 @@ final class ApproachTracker: ObservableObject {
     private func save() {
         guard let file = Self.file else { return }
         let reports = reports
-        Task.detached(priority: .utility) {
+        Self.fileQueue.async {
             do {
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try JSONEncoder().encode(reports).write(to: file, options: .atomic)
