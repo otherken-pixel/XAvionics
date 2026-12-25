@@ -16,7 +16,7 @@ Garmin-faithful iPadOS & Apple Silicon Mac IFR avionics suite for X-Plane 12, mo
   - **SR22 G1 IO-550-N EIS** (81 gal usable, 6-cyl CHT/EGT, **Lean Assist Peak EGT ROP/LOP deltas** & first-to-peak `★` highlight, EGT spread, cooling arrows)
   - FAA d-TPP **FliteCharts** (Night Mode & auto-suggest), Traffic, live METAR/TAF Weather, SR22 G1 Checklists, Flight Plan, Nearest, Waypoint Info
 - **GTN 650Xi + Flight Stream 510 / Connext**:
-  - **ForeFlight → Panel sync** via Universal Clipboard auto-detect, built-in local Wi-Fi/Bonjour Flight Stream Bridge (`:8765` with QR mobile page & iOS Shortcut POST `/fpl`), and AirDrop `.fpl`/`.gpx` files—fed into an authentic GTN `MSG` → `Preview` → `Activate` / `Store` / `Delete` workflow
+  - **ForeFlight → Panel sync** via Universal Clipboard auto-detect, built-in local Wi-Fi/Bonjour Flight Stream Bridge (`:8765`, off until you turn it on in **Connext Setup**; QR mobile page & iOS Shortcut POST `/fpl?k=CODE`, with the code from the QR address), and AirDrop `.fpl`/`.gpx` files—fed into an authentic GTN `MSG` → `Preview` → `Activate` / `Store` / `Delete` workflow
   - Reverse **Panel → ForeFlight** QR code (`foreflightmobile://maps/search?q=...`) + optional **GDL90 + ForeFlight AHRS/Traffic** UDP `:4000` broadcaster
   - FastFind autocomplete, Direct-To, airways, wind-compensated holds with entry preview, HILPT prompts, OBS, parallel track, US SIDs/STARs/approaches, Visual approaches, angular LPV/LP scaling, VNAV/ALTV/VNAV Direct, Cold Temp Comp, auto VLOC→GPS missed approach, Radial/Distance user waypoints
 - **GFC 500, PMA1000BT, GTX 345 & GI 275 Standby**:
@@ -24,7 +24,7 @@ Garmin-faithful iPadOS & Apple Silicon Mac IFR avionics suite for X-Plane 12, mo
   - PMA1000BT audio panel with live O/M/I marker lights, GTX 345 (`OFF`/`STBY`/`GND`/`ON`/`ALT` + 18s `IDENT`), and GI 275 round standby ADI/HSI with battery mode
 - **Cockpit Ergonomics & IFR Training**:
   - Default **2×2 Quad Cockpit** on Mac (PFD top-left, MFD top-right, Controls bottom-left, GTN 650Xi bottom-right) plus standalone & multi-window layouts
-  - **Mac ↔ iPad Live Panel Sync** (`_xavionics._tcp` Master/Companion over Wi-Fi) so an iPad can run as a synced touchscreen GTN 650Xi alongside a Mac PFD+MFD
+  - **Mac ↔ iPad Live Panel Sync** (`_xavionics._tcp` Master/Companion over Wi-Fi, encrypted and paired with a code) so an iPad can run as a synced touchscreen GTN 650Xi alongside a Mac PFD+MFD
   - **Native RealSimGear GFC 500 USB-Serial Driver** (Apple Silicon / macOS zero-plugin support with bidirectional LED feedback, GTN VNAV button integration, 1-tap Token Learn, and a **Physical GFC 500 Mode** that swaps the on-screen AP for your live GI 275 Standby)
   - **CoreMIDI Physical Rotary Knobs** (1-tap MIDI Learn for Behringer X-Touch Mini / encoder boxes) & Option+key Mac shortcuts
   - **IFR Instructor & Approach Debrief Console** (🎓 icon): 1-tap X-Plane failure injection, Surprise Timed Drills, and automatic FAA ACS approach grading with lateral/vertical deviation profile graphs
@@ -51,3 +51,4 @@ python3 tools/build_obstacles.py path/to/DOF.CSV 300
 3. Choose **My Mac (Designed for iPad)** or an iPad (iPadOS 17+) and press **Run**.
 4. In X-Plane 12 → **Settings → Network**, leave UDP receive port at **`49000`** with incoming connections enabled. Leave Host blank in XAVIONICS for automatic `BECN` discovery (or enter `127.0.0.1` on the same Mac).
 5. Allow macOS/iPadOS **Local Network** access when prompted.
+6. On an iPad, automatic discovery needs Apple's multicast entitlement (`com.apple.developer.networking.multicast`), which Apple grants on request to a paid developer team. Without it, enter the X-Plane computer's IP address as the host.

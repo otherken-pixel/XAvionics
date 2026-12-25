@@ -13,9 +13,20 @@ final class ConnextBridge: ObservableObject {
     @Published private(set) var isListening = false
     @Published private(set) var listenPort: UInt16 = 8765
     @Published private(set) var localIP: String?
-    @Published private(set) var lastStatus = "Starting…"
+    @Published private(set) var lastStatus = "Off"
     @Published private(set) var lastReceivedAt: Date?
     @Published private(set) var gdl90PacketsSent = 0
+
+    /// Off until the pilot asks for it: it opens a port to everyone on the network.
+    @Published var wifiBridgeEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(wifiBridgeEnabled, forKey: "connextWifiBridgeEnabled")
+            guard wifiBridgeEnabled != oldValue else { return }
+            if wifiBridgeEnabled { startHTTPListener(preferredPort: 8765) } else { stopHTTPListener() }
+        }
+    }
+    /// Part of the address in the QR code; requests without it are refused.
+    private let accessCode = PairingCode.stored(under: "connextAccessCode")
 
     @Published var watchClipboard: Bool {
         didSet { UserDefaults.standard.set(watchClipboard, forKey: "connextClipboardWatch") }
@@ -32,7 +43,7 @@ final class ConnextBridge: ObservableObject {
 
     var bridgeURLString: String? {
         guard isListening, let ip = localIP else { return nil }
-        return "http://\(ip):\(listenPort)"
+        return "http://\(ip):\(listenPort)/?k=\(accessCode)"
     }
 
     private weak var navigator: Navigator?
@@ -56,6 +67,7 @@ final class ConnextBridge: ObservableObject {
         } else {
             watchClipboard = defaults.bool(forKey: "connextClipboardWatch")
         }
+        wifiBridgeEnabled = defaults.bool(forKey: "connextWifiBridgeEnabled")
         gdl90Enabled = defaults.bool(forKey: "connextGdl90Enabled")
         gdl90Host = defaults.string(forKey: "connextGdl90Host") ?? "255.255.255.255"
     }
@@ -64,15 +76,13 @@ final class ConnextBridge: ObservableObject {
         self.navigator = navigator
         self.link = link
         refreshLocalIP()
-        startHTTPListener(preferredPort: 8765)
+        if wifiBridgeEnabled { startHTTPListener(preferredPort: 8765) }
         startClipboardWatcher()
         updateGDL90Timer()
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
-        isListening = false
+        stopHTTPListener()
         clipboardTimer?.invalidate()
         clipboardTimer = nil
         gdl90Timer?.invalidate()
@@ -133,6 +143,13 @@ final class ConnextBridge: ObservableObject {
 
     // MARK: - Local Wi-Fi HTTP + Bonjour Bridge
 
+    private func stopHTTPListener() {
+        listener?.cancel()
+        listener = nil
+        isListening = false
+        lastStatus = "Off"
+    }
+
     private func startHTTPListener(preferredPort: UInt16) {
         listener?.cancel()
         let params = NWParameters.tcp
@@ -145,7 +162,7 @@ final class ConnextBridge: ObservableObject {
         newListener.service = NWListener.Service(name: "Flight Stream 510 (Sim)", type: "_http._tcp")
         newListener.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.listener === newListener else { return }
                 switch state {
                 case .ready:
                     self.isListening = true
@@ -172,6 +189,8 @@ final class ConnextBridge: ObservableObject {
 
     nonisolated private func handleHTTPConnection(_ connection: NWConnection) {
         connection.start(queue: networkQueue)
+        // A phone that goes to sleep halfway must not keep the connection open. No effect once closed.
+        networkQueue.asyncAfter(deadline: .now() + 20) { connection.cancel() }
         receiveHTTPRequest(connection: connection, accumulated: Data())
     }
 
@@ -220,14 +239,16 @@ final class ConnextBridge: ObservableObject {
         let method = parts.count > 0 ? String(parts[0]) : "GET"
         let path = parts.count > 1 ? String(parts[1]) : "/"
 
-        if method == "OPTIONS" {
-            sendHTTP(connection, status: "204 No Content", contentType: "text/plain", body: Data())
+        guard PairingCode.allows(target: path, code: accessCode) else {
+            sendHTTP(connection, status: "403 Forbidden", contentType: "text/plain",
+                     body: Data("Scan the QR code on the Flight Stream 510 page again.".utf8))
             return
         }
 
         if method == "GET" && (path == "/" || path.hasPrefix("/?")) {
             let activeRoute = navigator.map { FlightPlanImport.foreflightRouteString(from: $0.plan) } ?? ""
-            let ffURL = navigator.flatMap { FlightPlanImport.foreflightURL(from: $0.plan) } ?? ""
+            let ffURL = (navigator.flatMap { FlightPlanImport.foreflightURL(from: $0.plan) } ?? "")
+                .replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
             let html = Self.companionHTML(activeRoute: activeRoute, foreflightURL: ffURL)
             sendHTTP(connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(html.utf8))
             return
@@ -286,9 +307,7 @@ final class ConnextBridge: ObservableObject {
         let header = "HTTP/1.1 \(status)\r\n"
             + "Content-Type: \(contentType)\r\n"
             + "Content-Length: \(body.count)\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
-            + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            + "Access-Control-Allow-Headers: Content-Type\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
             + "Connection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)
@@ -358,7 +377,7 @@ final class ConnextBridge: ObservableObject {
           const st=document.getElementById('status');
           st.className='';st.textContent='Sending to panel…';
           try{
-            const res=await fetch('/fpl',{method:'POST',headers:{'Content-Type':'text/plain'},body});
+            const res=await fetch('/fpl'+location.search,{method:'POST',headers:{'Content-Type':'text/plain'},body});
             const j=await res.json();
             if(j.ok){st.className='ok';st.textContent='Sent: '+j.name+' ('+j.waypoints+' wpts) — check GTN MSG!';}
             else{st.className='err';st.textContent=j.error||'Import failed';}

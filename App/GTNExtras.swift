@@ -392,8 +392,8 @@ extension GTNView {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Flight Stream 510 Bridge").font(.headline).foregroundStyle(.cyan)
-                        Text(connext.isListening ? "Wi-Fi Bridge Active" : "Starting Bridge…")
-                            .font(.subheadline).foregroundStyle(connext.isListening ? .green : .yellow)
+                        Text(connext.isListening ? "Wi-Fi Bridge Active" : (connext.wifiBridgeEnabled ? "Starting Bridge…" : "Wi-Fi Bridge Off"))
+                            .font(.subheadline).foregroundStyle(connext.isListening ? .green : (connext.wifiBridgeEnabled ? .yellow : .gray))
                         if let url = connext.bridgeURLString {
                             Text(url).font(.system(size: 14, design: .monospaced)).foregroundStyle(.white)
                             Text("Scan QR with iPhone camera to push ForeFlight routes or .fpl/.gpx files.")
@@ -419,6 +419,9 @@ extension GTNView {
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
 
                 HStack(spacing: 8) {
+                    key("Wi-Fi Bridge", lit: connext.wifiBridgeEnabled) {
+                        connext.wifiBridgeEnabled.toggle()
+                    }
                     key("Auto-Clipboard", lit: connext.watchClipboard) {
                         connext.watchClipboard.toggle()
                     }
