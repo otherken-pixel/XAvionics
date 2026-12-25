@@ -20,6 +20,7 @@ final class CockpitAudio: ObservableObject {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
     private let speech = AVSpeechSynthesizer()
     private let radioSpeech = AVSpeechSynthesizer()
+    let vhfDSP = VHFRadioAudioDSP()
     private var engineReady = false
 
     private var lastCallout: [String: Date] = [:]
@@ -132,12 +133,46 @@ final class CockpitAudio: ObservableObject {
         }
     }
 
-    var isRadioSpeaking: Bool { radioSpeech.isSpeaking }
+    var isRadioSpeaking: Bool { radioSpeech.isSpeaking || vhfDSP.isPlaying }
 
     func stopRadioSpeech() {
         if radioSpeech.isSpeaking {
             radioSpeech.stopSpeaking(at: .immediate)
         }
+        vhfDSP.stop()
+    }
+
+    /// Plays Gemini TTS WAV/PCM audio through the VHF AM aviation headset DSP chain.
+    func playRadioAudioData(
+        _ data: Data,
+        sampleRate: Double = 24_000,
+        distanceFactor: Float = 0.12,
+        volume: Float = 0.92,
+        interrupt: Bool = true,
+        onFinished: (() -> Void)? = nil
+    ) {
+        guard enabled, voiceEnabled else {
+            onFinished?()
+            return
+        }
+        if interrupt && radioSpeech.isSpeaking {
+            radioSpeech.stopSpeaking(at: .immediate)
+        }
+        playRadioSquelch(keyDown: false)
+        vhfDSP.playAudioData(
+            data,
+            sampleRate: sampleRate,
+            distanceFactor: distanceFactor,
+            volume: volume,
+            interrupt: interrupt,
+            onFinished: onFinished
+        )
+    }
+
+    /// Streams raw 24 kHz PCM16 chunks from `gemini-live-1` through the VHF AM DSP chain.
+    func enqueueLiveRadioPCM(_ pcmData: Data, distanceFactor: Float = 0.10) {
+        guard enabled, voiceEnabled else { return }
+        vhfDSP.enqueueLivePCM16Chunk(pcmData, sampleRate: 24_000, distanceFactor: distanceFactor)
     }
 
     // MARK: - Garmin Voice Callouts

@@ -52,9 +52,9 @@ final class Cockpit: ObservableObject {
             return (desired, gpFpm)
         }
         connext.start(navigator: navigator, link: link)
-        panelSync.start(navigator: navigator, link: link)
+        panelSync.start(navigator: navigator, link: link, atc: atc)
         fmsBridge.start(navigator: navigator, link: link)
-        midi.start(link: link, navigator: navigator)
+        midi.start(link: link, navigator: navigator, atc: atc)
         rsgGfc500.start(link: link, navigator: navigator)
         tracker.start(link: link, navigator: navigator)
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in

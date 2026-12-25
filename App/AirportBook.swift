@@ -1,7 +1,7 @@
 import Foundation
 
-/// Airport names, frequencies, and runways, made by tools/build_airports.py.
-/// Backwards-compatible with both 3-column (ident|name|radios) and 4-column (+|runways) files.
+/// Airport names, frequencies, runways, and taxiways, made by tools/build_airports.py.
+/// Backwards-compatible with 3-column (ident|name|radios), 4-column (+|runways), and 5-column (+|taxiways) files.
 struct AirportBook: Sendable {
     struct Radio: Hashable, Sendable {
         let code: String   // TWR, GND, ATIS, CLNC, APP, DEP, UNICOM...
@@ -48,6 +48,14 @@ struct AirportBook: Sendable {
         let name: String
         let radios: [Radio]
         let runways: [Runway]
+        let taxiways: [String]
+
+        init(name: String, radios: [Radio], runways: [Runway], taxiways: [String] = []) {
+            self.name = name
+            self.radios = radios
+            self.runways = runways
+            self.taxiways = taxiways
+        }
     }
 
     var entries: [String: Entry] = [:]
@@ -75,7 +83,13 @@ struct AirportBook: Sendable {
                                           surface: String(r[3]), lighted: lighted))
                 }
             }
-            book.entries[String(f[0])] = Entry(name: String(f[1]), radios: radios, runways: runways)
+            var taxiways: [String] = []
+            if f.count >= 5 {
+                taxiways = f[4].split(separator: ",")
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+            }
+            book.entries[String(f[0])] = Entry(name: String(f[1]), radios: radios, runways: runways, taxiways: taxiways)
         }
         return book
     }

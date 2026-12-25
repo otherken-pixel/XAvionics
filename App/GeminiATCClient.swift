@@ -1,0 +1,870 @@
+import Foundation
+import Security
+
+// MARK: - Keychain Storage for Gemini API Key
+
+enum GeminiKeychain {
+    private static let service = "com.xavionics.gemini-atc"
+    private static let account = "GEMINI_API_KEY"
+
+    static func loadAPIKey() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data,
+              let key = String(data: data, encoding: .utf8), !key.isEmpty else {
+            return ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
+        }
+        return key
+    }
+
+    @discardableResult
+    static func saveAPIKey(_ key: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        deleteAPIKey()
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    @discardableResult
+    static func deleteAPIKey() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+// MARK: - Pipeline Configuration
+
+enum GeminiATCPipelineMode: String, CaseIterable, Identifiable, Codable {
+    case structured = "Precision IFR (Transcribe + Helium + TTS)"
+    case liveRealtime = "Ultra-Low Latency (Gemini Live 1)"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .structured: return "Precision IFR"
+        case .liveRealtime: return "Live 1 (Fast)"
+        }
+    }
+}
+
+enum GeminiTTSQuality: String, CaseIterable, Identifiable, Codable {
+    case fast = "Fast (3.8 Flash-Lite TTS)"
+    case expressive = "Expressive (3.8 Flash TTS)"
+
+    var id: String { rawValue }
+
+    var modelName: String {
+        switch self {
+        case .fast: return "gemini-3.8-flash-lite-tts"
+        case .expressive: return "gemini-3.8-flash-tts"
+        }
+    }
+}
+
+// MARK: - Structured Data Contracts (Swift <-> Gemini)
+
+struct IFRWorldSnapshot: Codable {
+    struct PositionState: Codable {
+        let lat: Double
+        let lon: Double
+        let altFt: Int
+        let iasKt: Int
+        let gsKt: Int
+        let hdgMag: Int
+        let vsFpm: Int
+        let onGround: Bool
+    }
+
+    struct RadioState: Codable {
+        let com1Khz: Int
+        let com2Khz: Int
+        let micSelect: Int // 6 = COM1, 7 = COM2
+        let activeTxKhz: Int
+        let tunedStationName: String
+        let squawk: Int
+        let xpdrMode: Int
+        let identActive: Bool
+    }
+
+    struct FiledIFRPlan: Codable {
+        let departure: String
+        let destination: String
+        let alternate: String?
+        let routeString: String
+        let cruiseAltFt: Int
+        let loadedApproach: String?
+        let activeFix: String?
+        let distToActiveNm: Double?
+        let distToDestNm: Double?
+    }
+
+    struct WeatherContext: Codable {
+        let depMetar: String?
+        let dstMetar: String?
+        let depAtisLetter: String
+        let dstAtisLetter: String
+        let activeDepRunway: String
+        let activeDstRunway: String
+        let windDirMag: Int
+        let windSpeedKt: Int
+        let altimeterInHg: Double
+    }
+
+    struct ApproachVectorHint: Codable {
+        let approachName: String
+        let runway: String
+        let fafIdent: String
+        let distToFafNm: Double
+        let bearingToFafMag: Int
+        let finalApproachCourseMag: Int
+        let interceptHeadingMag: Int
+        let minSafeAltFt: Int
+        let isLocalizer: Bool
+        let suggestedPTAC: String
+    }
+
+    struct FacilityFreq: Codable {
+        let airport: String
+        let role: String
+        let name: String
+        let frequencyKhz: Int
+    }
+
+    struct ARTCCInfo: Codable {
+        let id: String
+        let name: String
+        let frequencyKhz: Int
+    }
+
+    let callsign: String
+    let aircraftType: String
+    let flightPhase: String
+    let position: PositionState
+    let radios: RadioState
+    let filedPlan: FiledIFRPlan
+    let weather: WeatherContext
+    let activeClearance: ActiveIFRClearance
+    let tacticalGeometry: ApproachVectorHint?
+    let nearbyFacilities: [FacilityFreq]
+    let depTaxiways: [String]
+    let dstTaxiways: [String]
+    let currentARTCC: ARTCCInfo
+    let activeFailures: [String]
+    let triggerReason: String
+}
+
+struct ActiveIFRClearance: Codable, Equatable {
+    var clearanceLimit: String? = nil
+    var route: String? = nil
+    var assignedAltFt: Int? = nil
+    var expectAltFt: Int? = nil
+    var assignedHdgMag: Int? = nil
+    var assignedSquawk: Int? = nil
+    var clearedDirectFix: String? = nil
+    var clearedApproach: String? = nil
+    var clearedRunway: String? = nil
+    var holdInstruction: String? = nil
+    var activeFacilityName: String = "Clearance"
+    var activeFacilityRole: String = "clearance"
+    var activeFacilityFreqKhz: Int = 121900
+    var expectNextFreqKhz: Int? = nil
+    var expectNextFacilityName: String? = nil
+    var isReleasedForTakeoff: Bool = false
+    var isClearedToLand: Bool = false
+    var voidTimeUTC: String? = nil
+}
+
+struct ActiveClearanceDelta: Codable, Equatable {
+    var clearanceLimit: String?
+    var route: String?
+    var assignedAltFt: Int?
+    var expectAltFt: Int?
+    var assignedHdgMag: Int?
+    var assignedSquawk: Int?
+    var clearedDirectFix: String?
+    var clearedApproach: String?
+    var clearedRunway: String?
+    var holdInstruction: String?
+    var isReleasedForTakeoff: Bool?
+    var isClearedToLand: Bool?
+    var voidTimeUTC: String?
+}
+
+struct FacilityHandoff: Codable, Equatable {
+    let stationName: String
+    let frequencyKhz: Int
+    let facilityRole: String
+}
+
+struct ReadbackAudit: Codable, Equatable {
+    let expectedItems: [String]
+    let matchedItems: [String]
+    let missedItems: [String]
+    let requiresCorrection: Bool
+    let coachingNote: String?
+}
+
+struct GeminiATCResponse: Codable, Equatable {
+    let shouldRespond: Bool
+    let stationName: String
+    let facilityRole: String
+    let spokenText: String
+    let clearanceSegments: [String]
+    let numbersSummary: String?
+    let maskInTranscript: Bool
+    let updatedClearance: ActiveClearanceDelta?
+    let handoff: FacilityHandoff?
+    let readbackAudit: ReadbackAudit?
+    let pilotSuggestion: String?
+}
+
+// MARK: - Gemini REST Client (Native URLSession, Interactions API v1 / v1beta)
+
+actor GeminiATCClient {
+    enum ClientError: LocalizedError {
+        case missingAPIKey
+        case httpError(Int, String)
+        case emptyResponse
+        case decodeFailure(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingAPIKey:
+                return "Gemini API key not configured. Add it in AI IFR Settings."
+            case .httpError(let code, let msg):
+                return "Gemini API HTTP \(code): \(msg)"
+            case .emptyResponse:
+                return "Gemini returned an empty response."
+            case .decodeFailure(let msg):
+                return "Failed to parse Gemini ATC response: \(msg)"
+            }
+        }
+    }
+
+    private let session: URLSession
+    private static let baseV1 = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
+    private static let baseV1Beta = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 45
+        self.session = URLSession(configuration: cfg)
+    }
+
+    /// Maps each ATC facility role to a distinct, realistic prebuilt Gemini voice so
+    /// Clearance, Ground, Tower, Departure, Center, Approach, and ATIS sound like different controllers.
+    nonisolated static func voiceName(for facilityRole: String) -> String {
+        switch facilityRole.lowercased() {
+        case "atis":       return "Orus"
+        case "clearance":  return "Kore"
+        case "ground":     return "Puck"
+        case "tower":      return "Fenrir"
+        case "departure":  return "Charon"
+        case "center":     return "Aoede"
+        case "approach":   return "Leda"
+        default:           return "Fola"
+        }
+    }
+
+    // MARK: - 1. Aviation STT (`gemini-transcribe-1` on v1beta with custom_vocabulary)
+
+    func transcribeAudio(wavData: Data, customVocabulary: [String]) async throws -> String {
+        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw ClientError.missingAPIKey
+        }
+        // Keep custom_vocabulary compact and high-signal (API allows up to 1,000; best results <= 100)
+        let dedupedVocab = Array(NSOrderedSet(array: customVocabulary.filter { !$0.isEmpty }).compactMap { $0 as? String }.prefix(100))
+
+        let body: [String: Any] = [
+            "model": "gemini-transcribe-1",
+            "store": false,
+            "input": [
+                [
+                    "type": "audio",
+                    "data": wavData.base64EncodedString(),
+                    "mime_type": "audio/wav",
+                ]
+            ],
+            "generation_config": [
+                "transcription_config": [
+                    "custom_vocabulary": dedupedVocab
+                ]
+            ]
+        ]
+
+        let root = try await postJSON(url: Self.baseV1Beta, apiKey: apiKey, body: body)
+        guard let text = Self.extractOutputText(from: root)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            throw ClientError.emptyResponse
+        }
+        return text
+    }
+
+    // MARK: - 2. IFR Controller Brain (`gemini-helium` on v1 Interactions with Strict JSON Schema)
+
+    func requestControllerTurn(
+        snapshot: IFRWorldSnapshot,
+        pilotTransmission: String?,
+        previousInteractionId: String?,
+        coachMode: RadioCoachMode
+    ) async throws -> (response: GeminiATCResponse, interactionId: String?) {
+        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw ClientError.missingAPIKey
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let snapData = try encoder.encode(snapshot)
+        let snapJSON = String(data: snapData, encoding: .utf8) ?? "{}"
+
+        let userPrompt: String
+        if let pilotText = pilotTransmission, !pilotText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            userPrompt = """
+            WORLD_SNAPSHOT_JSON:
+            \(snapJSON)
+
+            PILOT_TRANSMISSION (on \(String(format: "%.3f", Double(snapshot.radios.activeTxKhz) / 1000.0)) MHz, tuned to \(snapshot.radios.tunedStationName)):
+            "\(pilotText)"
+
+            Respond strictly as the tuned FAA IFR controller using ONLY real frequencies, fixes, runways, and tactical geometry from WORLD_SNAPSHOT_JSON.
+            """
+        } else {
+            userPrompt = """
+            WORLD_SNAPSHOT_JSON:
+            \(snapJSON)
+
+            PROACTIVE_TRIGGER: \(snapshot.triggerReason)
+
+            Initiate the appropriate proactive FAA 7110.65 IFR controller callout (handoff, radar contact, vector turn, PTAC approach clearance, or compliance correction) based on WORLD_SNAPSHOT_JSON.
+            """
+        }
+
+        var body: [String: Any] = [
+            "model": "gemini-helium",
+            "system_instruction": Self.ifrSystemInstruction(coachMode: coachMode),
+            "input": userPrompt,
+            "response_format": [
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": Self.atcResponseJSONSchema,
+            ],
+            "generation_config": [
+                "temperature": 0.25,
+                "thinking_level": "low",
+            ]
+        ]
+        if let prev = previousInteractionId, !prev.isEmpty {
+            body["previous_interaction_id"] = prev
+        }
+
+        let root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        let interactionId = root["id"] as? String
+        guard let rawText = Self.extractOutputText(from: root) else {
+            throw ClientError.emptyResponse
+        }
+
+        let cleaned = Self.stripCodeFences(rawText)
+        guard let jsonData = cleaned.data(using: .utf8) else {
+            throw ClientError.decodeFailure("Invalid UTF-8")
+        }
+        do {
+            let decoded = try JSONDecoder().decode(GeminiATCResponse.self, from: jsonData)
+            return (decoded, interactionId)
+        } catch {
+            throw ClientError.decodeFailure("\(error.localizedDescription) — raw: \(cleaned.prefix(240))")
+        }
+    }
+
+    // MARK: - 3. Multi-Voice Controller TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`)
+
+    func synthesizeSpeech(
+        text: String,
+        facilityRole: String,
+        pace: ControllerPace,
+        quality: GeminiTTSQuality
+    ) async throws -> Data {
+        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw ClientError.missingAPIKey
+        }
+        let voice = Self.voiceName(for: facilityRole)
+        let styleCue: String
+        switch (facilityRole.lowercased(), pace) {
+        case ("atis", _):
+            styleCue = "Read briskly, neutrally, and clearly like an automated aviation ATIS broadcast:"
+        case (_, .slow):
+            styleCue = "Speak calmly, clearly, and deliberately like a helpful FAA air traffic controller giving a clearance to copy:"
+        case (_, .brisk):
+            styleCue = "Speak crisply, professionally, and briskly like a busy TRACON air traffic controller:"
+        default:
+            styleCue = "Speak concisely and professionally like an FAA air traffic controller on VHF radio:"
+        }
+
+        let body: [String: Any] = [
+            "model": quality.modelName,
+            "store": false,
+            "input": "\(styleCue) \(text)",
+            "response_format": [
+                "type": "audio",
+                "mime_type": "audio/wav",
+            ],
+            "generation_config": [
+                "speech_config": [
+                    ["voice": voice]
+                ]
+            ]
+        ]
+
+        let root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        guard let audioData = Self.extractOutputAudio(from: root) else {
+            throw ClientError.emptyResponse
+        }
+        return audioData
+    }
+
+    // MARK: - 4. Optional Ambient "Party-Line" Traffic Chatter
+
+    func generateAmbientChatterLine(
+        stationName: String,
+        airportIdent: String,
+        activeRunway: String,
+        trafficCount: Int
+    ) async throws -> String {
+        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw ClientError.missingAPIKey
+        }
+        let prompt = """
+        Generate ONE short, realistic 1-sentence FAA radio transmission from \(stationName) near \(airportIdent) (active runway \(activeRunway), \(max(1, trafficCount)) traffic targets) to a random other aircraft (e.g. Delta, SkyWest, Cessna, Piper, Bonanza — NEVER use the user's callsign). Output plain spoken text only, under 18 words.
+        """
+        let body: [String: Any] = [
+            "model": "gemini-helium",
+            "store": false,
+            "input": prompt,
+            "generation_config": [
+                "temperature": 0.85,
+                "thinking_level": "minimal",
+                "max_output_tokens": 60,
+            ]
+        ]
+        let root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        guard let line = Self.extractOutputText(from: root)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !line.isEmpty else {
+            throw ClientError.emptyResponse
+        }
+        return line
+    }
+
+    // MARK: - HTTP & Response Parsing Helpers
+
+    private func postJSON(url: URL, apiKey: String, body: [String: Any]) async throws -> [String: Any] {
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw ClientError.httpError(code, String(msg.prefix(300)))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ClientError.decodeFailure("Top-level JSON is not an object")
+        }
+        return obj
+    }
+
+    /// Extracts trailing text content from Interactions API `steps` (v1/v1beta) or `outputs` fallback.
+    private static func extractOutputText(from root: [String: Any]) -> String? {
+        if let steps = root["steps"] as? [[String: Any]] {
+            var collected: [String] = []
+            for step in steps {
+                let type = step["type"] as? String ?? ""
+                if type == "model_output" || type.isEmpty {
+                    if let content = step["content"] as? [[String: Any]] {
+                        for item in content where (item["type"] as? String) == "text" {
+                            if let t = item["text"] as? String { collected.append(t) }
+                        }
+                    } else if let text = step["text"] as? String {
+                        collected.append(text)
+                    }
+                }
+            }
+            if !collected.isEmpty { return collected.joined(separator: "\n") }
+        }
+        if let outputs = root["outputs"] as? [[String: Any]] {
+            let texts = outputs.compactMap { ($0["type"] as? String == "text") ? ($0["text"] as? String) : nil }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        }
+        return nil
+    }
+
+    /// Extracts base64 audio bytes from Interactions API `steps` or `outputs`.
+    private static func extractOutputAudio(from root: [String: Any]) -> Data? {
+        if let steps = root["steps"] as? [[String: Any]] {
+            for step in steps.reversed() {
+                if let content = step["content"] as? [[String: Any]] {
+                    for item in content.reversed() where (item["type"] as? String) == "audio" {
+                        if let b64 = item["data"] as? String, let data = Data(base64Encoded: b64) {
+                            return data
+                        }
+                    }
+                }
+            }
+        }
+        if let outputs = root["outputs"] as? [[String: Any]] {
+            for item in outputs.reversed() where (item["type"] as? String) == "audio" {
+                if let b64 = item["data"] as? String, let data = Data(base64Encoded: b64) {
+                    return data
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func stripCodeFences(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            if let nl = s.firstIndex(of: "\n") {
+                s = String(s[s.index(after: nl)...])
+            }
+            if s.hasSuffix("```") {
+                s = String(s.dropLast(3))
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - FAA Order JO 7110.65 System Instruction & JSON Schema
+
+    static func ifrSystemInstruction(coachMode: RadioCoachMode) -> String {
+        """
+        You are an authentic FAA Air Traffic Controller operating strictly under FAA Order JO 7110.65 for IFR general aviation operations (Cirrus SR22/G).
+        RULES (MANDATORY):
+        1. NEVER invent frequencies, runways, fixes, taxiways, or approach names. Use ONLY values present in WORLD_SNAPSHOT_JSON (nearbyFacilities, currentARTCC, depTaxiways, dstTaxiways, filedPlan, weather, tacticalGeometry).
+        2. For Ground taxi clearances, route using real taxiway designators from depTaxiways (or dstTaxiways after landing) spoken phonetically (e.g., "Runway 20, taxi via Alpha, Bravo, hold short Runway 20"). For en-route Center handoffs, use currentARTCC.name and currentARTCC.frequencyKhz.
+        3. Use crisp, realistic FAA radio phraseology. Pronounce digits individually for headings, frequencies, squawks, and runways (e.g., "heading two seven zero", "one two zero point zero five", "squawk four five one two").
+        3. For IFR clearances (Clearance Delivery or FSS/Center at non-towered airports), issue full CRAFT: Clearance limit, Route, Altitude (initial + expect cruise in 10 minutes), Departure Frequency, Transponder squawk (and void time/release if non-towered). Put each CRAFT clause in clearanceSegments so the pilot can copy on their EFB scratchpad, and set maskInTranscript=true.
+        4. For Vectors to Final, use tacticalGeometry.suggestedPTAC / interceptHeadingMag / minSafeAltFt to issue a genuine PTAC clearance (Position, Turn, Altitude, Clearance).
+        5. Verify mandatory pilot readbacks (altitude, heading, runway hold-short, clearance limit/route, squawk, frequency). If the pilot missed or misread a mandatory item, set readbackAudit.requiresCorrection=true and issue a realistic controller correction ("Negative, maintain four thousand, Cirrus 4SR").
+        6. If the pilot transmits on a frequency that does not match any active facility in nearbyFacilities (and is not CTAF/UNICOM), set shouldRespond=false.
+        7. If activeFailures is non-empty or the pilot declares unable/Pan-Pan/Mayday, adapt immediately (no-gyro vectors, ILS/VOR instead of RNAV, priority handling, nearest suitable airport).
+        8. Coach mode is "\(coachMode.rawValue)": provide a concise pilotSuggestion only when coachMode is Guided or Prompted; set pilotSuggestion=null in Checkride mode.
+        """
+    }
+
+    static let atcResponseJSONSchema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "shouldRespond": ["type": "boolean"],
+            "stationName": ["type": "string"],
+            "facilityRole": [
+                "type": "string",
+                "enum": ["atis", "clearance", "ground", "tower", "departure", "center", "approach", "ctaf"]
+            ],
+            "spokenText": ["type": "string"],
+            "clearanceSegments": [
+                "type": "array",
+                "items": ["type": "string"]
+            ],
+            "numbersSummary": ["type": "string", "nullable": true],
+            "maskInTranscript": ["type": "boolean"],
+            "updatedClearance": [
+                "type": "object",
+                "nullable": true,
+                "properties": [
+                    "clearanceLimit": ["type": "string", "nullable": true],
+                    "route": ["type": "string", "nullable": true],
+                    "assignedAltFt": ["type": "integer", "nullable": true],
+                    "expectAltFt": ["type": "integer", "nullable": true],
+                    "assignedHdgMag": ["type": "integer", "nullable": true],
+                    "assignedSquawk": ["type": "integer", "nullable": true],
+                    "clearedDirectFix": ["type": "string", "nullable": true],
+                    "clearedApproach": ["type": "string", "nullable": true],
+                    "clearedRunway": ["type": "string", "nullable": true],
+                    "holdInstruction": ["type": "string", "nullable": true],
+                    "isReleasedForTakeoff": ["type": "boolean", "nullable": true],
+                    "isClearedToLand": ["type": "boolean", "nullable": true],
+                    "voidTimeUTC": ["type": "string", "nullable": true],
+                ]
+            ],
+            "handoff": [
+                "type": "object",
+                "nullable": true,
+                "properties": [
+                    "stationName": ["type": "string"],
+                    "frequencyKhz": ["type": "integer"],
+                    "facilityRole": ["type": "string"]
+                ],
+                "required": ["stationName", "frequencyKhz", "facilityRole"]
+            ],
+            "readbackAudit": [
+                "type": "object",
+                "nullable": true,
+                "properties": [
+                    "expectedItems": ["type": "array", "items": ["type": "string"]],
+                    "matchedItems": ["type": "array", "items": ["type": "string"]],
+                    "missedItems": ["type": "array", "items": ["type": "string"]],
+                    "requiresCorrection": ["type": "boolean"],
+                    "coachingNote": ["type": "string", "nullable": true]
+                ],
+                "required": ["expectedItems", "matchedItems", "missedItems", "requiresCorrection"]
+            ],
+            "pilotSuggestion": ["type": "string", "nullable": true]
+        ],
+        "required": [
+            "shouldRespond", "stationName", "facilityRole",
+            "spokenText", "clearanceSegments", "maskInTranscript"
+        ]
+    ]
+}
+
+// MARK: - Optional Ultra-Low-Latency Transport (`gemini-live-1` over WSS /v1beta/interactions/live)
+
+@MainActor
+final class GeminiLiveATCSession: ObservableObject {
+    @Published private(set) var isConnected = false
+    @Published private(set) var statusText = "Idle"
+
+    var onUserTranscript: ((String) -> Void)?
+    var onModelTranscript: ((String, Bool) -> Void)? // (text, isFinal)
+    var onAudioPCM24k: ((Data) -> Void)?
+    var onClearanceUpdate: ((ActiveClearanceDelta) -> Void)?
+    var onTurnIdle: (() -> Void)?
+
+    private var webSocket: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var interactionId: String?
+    private var currentModelTranscript = ""
+    private var currentUserTranscript = ""
+
+    func connect(voice: String, systemInstruction: String, initialSnapshotJSON: String) async throws {
+        disconnect()
+        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw GeminiATCClient.ClientError.missingAPIKey
+        }
+        statusText = "Creating Live 1 session..."
+
+        // 1. Create live interaction on v1beta (store: false, lowercase thinking_level, array speech_config)
+        let createURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
+        var req = URLRequest(url: createURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        let createBody: [String: Any] = [
+            "model": "gemini-live-1",
+            "store": false,
+            "system_instruction": systemInstruction,
+            "input": [
+                [
+                    "type": "text",
+                    "text": "INITIAL_WORLD_SNAPSHOT:\n\(initialSnapshotJSON)",
+                    "input_mode": "silent"
+                ]
+            ],
+            "tools": [
+                [
+                    "type": "function",
+                    "name": "commit_clearance",
+                    "description": "Record an issued FAA IFR clearance or amendment into XAvionics avionics state.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "assignedAltFt": ["type": "integer"],
+                            "assignedHdgMag": ["type": "integer"],
+                            "assignedSquawk": ["type": "integer"],
+                            "clearedDirectFix": ["type": "string"],
+                            "clearedApproach": ["type": "string"],
+                            "clearedRunway": ["type": "string"],
+                            "holdInstruction": ["type": "string"]
+                        ]
+                    ]
+                ]
+            ],
+            "generation_config": [
+                "thinking_level": "low",
+                "speech_config": [
+                    ["voice": voice, "language": "en-US"]
+                ],
+                "audio_config": [
+                    "input_stream": "audio/pcm;rate=16000",
+                    "vad_mode": "manual"
+                ]
+            ]
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: createBody)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = json["id"] as? String else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
+            throw GeminiATCClient.ClientError.httpError(code, String(msg.prefix(240)))
+        }
+        interactionId = id
+
+        // 2. Connect WebSocket to wss://generativelanguage.googleapis.com/v1beta/interactions/live
+        var wsReq = URLRequest(url: URL(string: "wss://generativelanguage.googleapis.com/v1beta/interactions/live")!)
+        wsReq.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        let ws = URLSession.shared.webSocketTask(with: wsReq)
+        webSocket = ws
+        ws.resume()
+
+        try await sendEvent([
+            "event_type": "interaction.connect",
+            "interaction_id": id
+        ])
+
+        isConnected = true
+        statusText = "Live 1 Connected"
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop()
+        }
+    }
+
+    func disconnect() {
+        receiveTask?.cancel()
+        receiveTask = nil
+        if let ws = webSocket {
+            Task {
+                try? await self.sendEvent(["event_type": "interaction.complete"])
+                ws.cancel(with: .normalClosure, reason: nil)
+            }
+        }
+        webSocket = nil
+        interactionId = nil
+        isConnected = false
+        statusText = "Idle"
+    }
+
+    func beginPTT() {
+        guard isConnected else { return }
+        currentUserTranscript = ""
+        currentModelTranscript = ""
+        Task { try? await sendEvent(["event_type": "input.audio.activity_start"]) }
+    }
+
+    func appendPCM16k(_ pcmData: Data) {
+        guard isConnected, !pcmData.isEmpty else { return }
+        let b64 = pcmData.base64EncodedString()
+        Task {
+            try? await sendEvent([
+                "event_type": "input.audio.append",
+                "data": b64
+            ])
+        }
+    }
+
+    func endPTT() {
+        guard isConnected else { return }
+        Task { try? await sendEvent(["event_type": "input.audio.activity_end"]) }
+    }
+
+    func sendTextTurn(_ text: String, immediate: Bool = false) {
+        guard isConnected else { return }
+        Task {
+            try? await sendEvent([
+                "event_type": "input",
+                "mode": immediate ? "immediate" : "queue",
+                "content": [["type": "text", "text": text]]
+            ])
+        }
+    }
+
+    private func sendEvent(_ dict: [String: Any]) async throws {
+        guard let ws = webSocket else { return }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        guard let str = String(data: data, encoding: .utf8) else { return }
+        try await ws.send(.string(str))
+    }
+
+    private func receiveLoop() async {
+        while !Task.isCancelled, let ws = webSocket {
+            do {
+                let message = try await ws.receive()
+                let text: String?
+                switch message {
+                case .string(let s): text = s
+                case .data(let d): text = String(data: d, encoding: .utf8)
+                @unknown default: text = nil
+                }
+                guard let text, let data = text.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                handleServerEvent(obj)
+            } catch {
+                isConnected = false
+                statusText = "Live 1 Disconnected"
+                break
+            }
+        }
+    }
+
+    private func handleServerEvent(_ obj: [String: Any]) {
+        let type = obj["event_type"] as? String ?? ""
+        switch type {
+        case "output.audio.append":
+            if let b64 = obj["data"] as? String, let pcm = Data(base64Encoded: b64) {
+                onAudioPCM24k?(pcm)
+            }
+        case "output.transcript.delta":
+            let source = obj["source"] as? String ?? "model"
+            let chunk = obj["text"] as? String ?? ""
+            let isFinal = (obj["transcription_type"] as? String) == "final"
+            if source == "user" {
+                currentUserTranscript += chunk
+                if isFinal { onUserTranscript?(currentUserTranscript) }
+            } else {
+                currentModelTranscript += chunk
+                onModelTranscript?(currentModelTranscript, isFinal)
+            }
+        case "function_call":
+            guard let callId = obj["call_id"] as? String,
+                  let name = obj["name"] as? String else { return }
+            if name == "commit_clearance",
+               let args = obj["arguments"] as? [String: Any],
+               let argData = try? JSONSerialization.data(withJSONObject: args),
+               let delta = try? JSONDecoder().decode(ActiveClearanceDelta.self, from: argData) {
+                onClearanceUpdate?(delta)
+            }
+            Task {
+                try? await sendEvent([
+                    "event_type": "function_result",
+                    "call_id": callId,
+                    "name": name,
+                    "is_error": false,
+                    "result": ["status": "applied"]
+                ])
+            }
+        case "interaction.status_update":
+            if (obj["status"] as? String) == "idle" {
+                onTurnIdle?()
+            }
+        case "interaction.requires_reconnection":
+            statusText = "Reconnecting..."
+            isConnected = false
+        default:
+            break
+        }
+    }
+}

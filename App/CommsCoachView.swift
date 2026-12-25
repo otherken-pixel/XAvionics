@@ -20,7 +20,9 @@ struct CommsCoachView: View {
             headerBar
             Divider().background(Color(white: 0.25))
 
-            if let scenario = atc.activeScenario {
+            if atc.atcMode == .freeFlightAI {
+                FreeFlightAIView()
+            } else if let scenario = atc.activeScenario {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         statusBanner(scenario)
@@ -107,13 +109,23 @@ struct CommsCoachView: View {
                 }
             }
 
-            // Full-width segmented mode picker
-            Picker("Coach", selection: $atc.coachMode) {
-                ForEach(RadioCoachMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
+            // Operating Mode (Scripted Scenarios vs Free-Flight AI IFR) + Coach Mode
+            HStack(spacing: 8) {
+                Picker("Mode", selection: $atc.atcMode) {
+                    ForEach(ATCMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 168)
+
+                Picker("Coach", selection: $atc.coachMode) {
+                    ForEach(RadioCoachMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

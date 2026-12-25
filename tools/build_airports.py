@@ -4,7 +4,7 @@
 Usage: python3 tools/build_airports.py "~/X-Plane 12/Global Scenery/Global Airports/Earth nav data/apt.dat"
 
 Writes App/NavData/airports.txt and App/NavData/runways.txt, US airports only:
-  airports.txt: ident|name|CODE:kHz[:label],...|ENDS:lenFt:widFt:surface:lighted,...
+  airports.txt: ident|name|CODE:kHz[:label],...|ENDS:lenFt:widFt:surface:lighted,...|TAXIWAY,...
   runways.txt:  ident|elevFt|end1:lat1:lon1:end2:lat2:lon2:widFt,...
 Ignored by git like the rest of NavData. Don't publish it.
 """
@@ -33,11 +33,26 @@ def dist_ft(lat1, lon1, lat2, lon2):
     return int(round(2 * r * math.asin(min(1.0, math.sqrt(a)))))
 
 
+def clean_taxiway_name(raw):
+    name = raw.replace("|", " ").replace(",", " ").replace(":", " ").strip().upper()
+    if not name or len(name) > 12:
+        return None
+    if name in ("TAXIWAY", "TWY", "RAMP", "APRON", "SERVICE", "GROUND", "NONE", "UNNAMED"):
+        return None
+    if not any(ch.isalpha() for ch in name):
+        return None
+    return name
+
+
 def keep():
     if current and current["ident"][:1] in ("K", "P"):
         radios = ",".join(dict.fromkeys(current["radios"]))
         runways = ",".join(current["runways"])
-        airports.append(f"{current['ident']}|{current['name']}|{radios}|{runways}")
+        # Sort taxiways by frequency of edges (main parallel taxiways first), cap at 24
+        twy_counts = current["taxiways"]
+        sorted_twys = [k for k, _ in sorted(twy_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:24]]
+        taxiways = ",".join(sorted_twys)
+        airports.append(f"{current['ident']}|{current['name']}|{radios}|{runways}|{taxiways}")
         if current["runways_geo"]:
             geo = ",".join(current["runways_geo"])
             runways_geo.append(f"{current['ident']}|{current['elev']}|{geo}")
@@ -55,7 +70,7 @@ with open(source, encoding="utf-8", errors="replace") as file:
             except ValueError:
                 elev = 0
             current = {"ident": f[4], "elev": elev, "name": " ".join(f[5:]).replace("|", " "),
-                       "radios": [], "runways": [], "runways_geo": []}
+                       "radios": [], "runways": [], "runways_geo": [], "taxiways": {}}
         elif current and f[0] == "1302" and len(f) > 2 and f[1] == "icao_code":
             current["ident"] = f[2]
         elif current and f[0] == "100" and len(f) >= 20:
@@ -70,6 +85,18 @@ with open(source, encoding="utf-8", errors="replace") as file:
                 current["runways_geo"].append(f"{end1}:{lat1:.6f}:{lon1:.6f}:{end2}:{lat2:.6f}:{lon2:.6f}:{wid_ft}")
             except (ValueError, IndexError):
                 pass
+        elif current and f[0] == "1202" and len(f) >= 6:
+            # 1202 <start> <end> <dir> <taxiway_class|runway> <name...>
+            if f[4].lower().startswith("taxiway"):
+                twy = clean_taxiway_name(" ".join(f[5:]))
+                if twy:
+                    current["taxiways"][twy] = current["taxiways"].get(twy, 0) + 1
+        elif current and f[0] == "1201" and len(f) >= 6:
+            # 1201 <lat> <lon> <usage> <id> <name...> (fallback when 1202 edges are unnamed)
+            if f[3].lower() in ("both", "init", "dest", "junc"):
+                twy = clean_taxiway_name(" ".join(f[5:]))
+                if twy and twy not in current["taxiways"]:
+                    current["taxiways"][twy] = 1
         elif current and f[0] in CODES and len(f) > 1 and f[1].isdigit():
             khz = int(f[1])
             if len(f[0]) == 2:

@@ -35,6 +35,7 @@ final class MIDIKnobController: ObservableObject {
         case cdi = "CDI GPS/VLOC"
         case obsUnsusp = "OBS / UNSUSP"
         case ident = "XPDR IDENT"
+        case pttHold = "PTT (Hold)"
 
         var id: String { rawValue }
         var isRotary: Bool {
@@ -68,6 +69,7 @@ final class MIDIKnobController: ObservableObject {
 
     private weak var link: XPlaneLink?
     private weak var navigator: Navigator?
+    private weak var atc: ATCEngine?
     private var client = MIDIClientRef()
     private var inputPort = MIDIPortRef()
     private var lastCCValue: [BindingKey: UInt8] = [:]
@@ -80,9 +82,10 @@ final class MIDIKnobController: ObservableObject {
         }
     }
 
-    func start(link: XPlaneLink, navigator: Navigator) {
+    func start(link: XPlaneLink, navigator: Navigator, atc: ATCEngine? = nil) {
         self.link = link
         self.navigator = navigator
+        if let atc { self.atc = atc }
         guard client == 0 else { refreshSources(); return }
 
         let status = MIDIClientCreateWithBlock("XAVIONICS MIDI" as CFString, &client) { [weak self] _ in
@@ -147,15 +150,16 @@ final class MIDIKnobController: ObservableObject {
         let cmd = status & 0xF0
         let ch = status & 0x0F
         let isNoteOn = (cmd == 0x90 && data2 > 0)
+        let isNoteOff = (cmd == 0x80) || (cmd == 0x90 && data2 == 0)
         let isCC = (cmd == 0xB0)
-        guard isNoteOn || isCC else { return }
+        guard isNoteOn || isNoteOff || isCC else { return }
 
-        let key = BindingKey(isNote: isNoteOn, channel: ch, number: data1)
+        let key = BindingKey(isNote: isNoteOn || isNoteOff, channel: ch, number: data1)
         lastEventDescription = "\(key.label) = \(data2)"
 
         if let target = learningAction {
-            // Avoid accidentally binding CC release (0) when learning a button
-            if !target.isRotary && isCC && data2 == 0 { return }
+            // Avoid accidentally binding NoteOff or CC release (0) when learning a button
+            if isNoteOff || (!target.isRotary && isCC && data2 == 0) { return }
             bindings[target] = key
             learningAction = nil
             saveBindings()
@@ -164,11 +168,19 @@ final class MIDIKnobController: ObservableObject {
         }
 
         guard let match = bindings.first(where: { $0.value == key })?.key else { return }
+        if match == .pttHold {
+            if isNoteOn || (isCC && data2 >= 64) {
+                atc?.beginHoldPTT()
+            } else if isNoteOff || (isCC && data2 < 64) {
+                atc?.endHoldPTT()
+            }
+            return
+        }
         if match.isRotary {
             let delta = rotaryDelta(for: key, value: data2)
             if delta != 0 { performRotary(match, delta: delta) }
         } else {
-            if isNoteOn || data2 >= 64 { performButton(match) }
+            if isNoteOn || (isCC && data2 >= 64) { performButton(match) }
         }
     }
 

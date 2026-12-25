@@ -27,10 +27,34 @@ struct TelemetrySyncSnapshot: Codable, Equatable {
     let endpoint: String
 }
 
+/// Compact transcript item relayed over `_xavionics._tcp` for iPad Companion ATC sync.
+struct ATCSyncTranscriptItem: Codable, Equatable {
+    let speaker: String
+    let station: String
+    let text: String
+    let badge: String?
+    let isMasked: Bool
+}
+
+/// Synced Free-Flight AI IFR state relayed from Mac (Master) to iPad (Companion).
+struct ATCSyncSnapshot: Codable, Equatable {
+    let atcMode: ATCMode
+    let filedFlight: FiledIFRFlight?
+    let clearance: ActiveIFRClearance
+    let statusLine: String
+    let isListeningMic: Bool
+    let isThinking: Bool
+    let recentTranscript: [ATCSyncTranscriptItem]
+}
+
 /// Wire envelope exchanged over `_xavionics._tcp` (newline-delimited JSON).
 enum PanelSyncMessage: Codable, Equatable {
     case navigator(NavigatorSyncSnapshot)
     case telemetry(TelemetrySyncSnapshot)
+    case atc(ATCSyncSnapshot)
+    case pttPress
+    case pttBegin
+    case pttEnd
     case command(XCommand)
     case setDataRef(DataRef, Double)
     case levelFlight
@@ -74,6 +98,7 @@ final class PanelSync: ObservableObject {
 
     private weak var navigator: Navigator?
     private weak var link: XPlaneLink?
+    private weak var atc: ATCEngine?
     private let queue = DispatchQueue(label: "com.xavionics.panelsync", qos: .userInitiated)
     private var listener: NWListener?
     private var browser: NWBrowser?
@@ -102,9 +127,19 @@ final class PanelSync: ObservableObject {
         manualMasterHost = defaults.string(forKey: "panelSyncMasterHost") ?? ""
     }
 
-    func start(navigator: Navigator, link: XPlaneLink? = nil) {
+    func start(navigator: Navigator, link: XPlaneLink? = nil, atc: ATCEngine? = nil) {
         self.navigator = navigator
         if let link { self.link = link }
+        if let atc {
+            self.atc = atc
+            atc.onATCSyncBroadcast = { [weak self] snap in
+                guard let self, self.role == .master, !self.connections.isEmpty else { return }
+                self.send(.atc(snap), to: self.connections)
+            }
+            atc.onCompanionPTTPress = { [weak self] in self?.sendToMaster(.pttPress) }
+            atc.onCompanionPTTBegin = { [weak self] in self?.sendToMaster(.pttBegin) }
+            atc.onCompanionPTTEnd = { [weak self] in self?.sendToMaster(.pttEnd) }
+        }
         restart()
     }
 
@@ -422,6 +457,22 @@ final class PanelSync: ObservableObject {
             guard role == .master else { return }
             link?.toggleESP()
             broadcastTelemetryNow()
+
+        case .atc(let snap):
+            guard role == .companion else { return }
+            atc?.applySyncSnapshot(snap)
+
+        case .pttPress:
+            guard role == .master else { return }
+            atc?.handlePTTPress()
+
+        case .pttBegin:
+            guard role == .master else { return }
+            atc?.beginHoldPTT()
+
+        case .pttEnd:
+            guard role == .master else { return }
+            atc?.endHoldPTT()
         }
     }
 

@@ -1,0 +1,740 @@
+import Foundation
+import AVFoundation
+import Speech
+
+/// Operating mode for XAvionics's ATC & Radio Coach.
+enum ATCMode: String, CaseIterable, Identifiable, Codable {
+    case scenarios = "Scenarios"
+    case freeFlightAI = "AI IFR"
+
+    var id: String { rawValue }
+}
+
+/// Free-Flight AI IFR Controller extension for `ATCEngine`.
+/// Connects `IFRControllerDirector`, `GeminiATCClient`, `GeminiLiveATCSession`, and `VHFRadioAudioDSP`
+/// to live X-Plane 12 or Offline Bench Mode with seamless offline fallback.
+extension ATCEngine {
+
+    // MARK: - API Key & Settings
+
+    func saveGeminiAPIKey(_ key: String) {
+        GeminiKeychain.saveAPIKey(key)
+        hasGeminiAPIKey = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
+        if hasGeminiAPIKey {
+            aiUsingOfflineFallback = false
+            aiStatusLine = "Gemini Ready (\(aiPipelineMode.shortLabel))"
+        } else {
+            aiStatusLine = "No API Key · Offline IFR Fallback"
+        }
+    }
+
+    func clearGeminiAPIKey() {
+        GeminiKeychain.deleteAPIKey()
+        hasGeminiAPIKey = false
+        liveSession.disconnect()
+        aiUsingOfflineFallback = true
+        aiStatusLine = "Offline IFR Fallback"
+    }
+
+    // MARK: - Flight Filing & Session Lifecycle
+
+    /// Files an IFR flight plan (from GTN active plan or custom sheet) and initializes the AI IFR Director.
+    func startFreeFlightIFR(flight: FiledIFRFlight) {
+        Task { @MainActor in
+            await ensureDatabasesLoaded()
+            atcMode = .freeFlightAI
+            filedIFRFlight = flight
+            transcript.removeAll()
+            aiLastResponse = nil
+            aiLastSuggestion = nil
+            aiLastAudioData = nil
+            frequencyWarning = nil
+            missionComplete = false
+            lastPartyLineAt = Date()
+
+            ifrDirector.startSession(flight: flight, book: book, link: link, navigator: navigator)
+            activeIFRClearance = ifrDirector.clearance
+            hasGeminiAPIKey = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
+            aiUsingOfflineFallback = !hasGeminiAPIKey
+
+            let freqStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+            let modeLabel = hasGeminiAPIKey ? "Gemini \(aiPipelineMode.shortLabel)" : "Offline IFR Fallback"
+            aiStatusLine = "\(modeLabel) · \(activeIFRClearance.activeFacilityName) (\(freqStr))"
+
+            appendLog(
+                .coach,
+                station: "AI IFR FILED",
+                text: "Filed \(flight.departure) → \(flight.destination) via \(flight.route.isEmpty ? "Direct" : flight.route) at \(flight.cruiseAltitudeFt) ft (\(flight.equipmentSuffix)). Tune \(activeIFRClearance.activeFacilityName) \(freqStr) MHz (or ATIS) and press PTT.",
+                badge: hasGeminiAPIKey ? "GEMINI" : "OFFLINE"
+            )
+
+            // Fetch live METARs in background for authentic ATIS & runway selection
+            Task { await fetchFreeFlightMetars(dep: flight.departure, dst: flight.destination) }
+
+            // If Live 1 mode is selected and API key is present, connect WebSocket session
+            if aiPipelineMode == .liveRealtime && hasGeminiAPIKey {
+                await connectGeminiLiveSession()
+            } else {
+                liveSession.disconnect()
+            }
+
+            refreshFreeFlightLiveChecks()
+            broadcastATCSync()
+        }
+    }
+
+    /// 1-tap filing directly from the currently loaded GTN 650Xi flight plan.
+    func fileActiveGTNFlightPlan(cruiseAltitudeFt: Int = 6000, practiceLoop: Bool = false) {
+        let dep = navigator?.plan.first?.ident ?? nearestAirportIdent() ?? "KUZA"
+        let dst = practiceLoop ? dep : (navigator?.plan.last?.ident ?? dep)
+        let routeIdents = navigator?.plan.map(\.ident) ?? []
+        let route = routeIdents.count > 2 ? routeIdents.dropFirst().dropLast().joined(separator: " ") : "Direct"
+        let flight = FiledIFRFlight(
+            departure: dep,
+            destination: dst,
+            alternate: "",
+            route: route,
+            cruiseAltitudeFt: cruiseAltitudeFt,
+            equipmentSuffix: "/G",
+            practiceApproachLoop: practiceLoop
+        )
+        startFreeFlightIFR(flight: flight)
+    }
+
+    func endFreeFlightIFR() {
+        liveSession.disconnect()
+        if let flight = filedIFRFlight {
+            let totalRB = max(1, ifrDirector.readbacksEvaluated)
+            let rbPct = ifrDirector.readbacksEvaluated == 0 ? 100 : Int((Double(ifrDirector.readbacksAccurate) / Double(totalRB) * 100).rounded())
+            let devs = ifrDirector.altitudeDeviations + ifrDirector.headingDeviations + ifrDirector.squawkWarnings
+            let grade: String
+            if rbPct >= 90 && devs == 0 { grade = "A (ACS Checkride Ready)" }
+            else if rbPct >= 75 && devs <= 2 { grade = "B (Proficient IFR)" }
+            else { grade = "C (Review Readbacks & Vectors)" }
+            let report = MissionDebriefReport(
+                scenarioTitle: "AI IFR · \(flight.routeBadge)",
+                route: flight.route.isEmpty ? "Direct" : flight.route,
+                completedAt: Date(),
+                stepsCompleted: max(1, transcript.filter { $0.speaker == .pilot }.count),
+                totalSteps: max(1, transcript.filter { $0.speaker == .pilot }.count),
+                wrongFreqAttempts: ifrDirector.missedHandoffWarnings,
+                readbackScorePct: rbPct,
+                cockpitChecksPassed: liveChecks.filter(\.satisfied).count,
+                cockpitChecksTotal: liveChecks.count,
+                grade: grade,
+                highlights: [
+                    "Altitude deviations: \(ifrDirector.altitudeDeviations)",
+                    "Heading deviations: \(ifrDirector.headingDeviations)",
+                    "Squawk/XPDR reminders: \(ifrDirector.squawkWarnings)",
+                    "Readbacks verified: \(ifrDirector.readbacksAccurate)/\(ifrDirector.readbacksEvaluated)"
+                ]
+            )
+            debriefReports.insert(report, at: 0)
+        }
+        filedIFRFlight = nil
+        aiIsThinking = false
+        aiStatusLine = "Idle"
+        liveChecks = []
+        CockpitAudio.shared.stopRadioSpeech()
+        broadcastATCSync()
+    }
+
+    // MARK: - 1 Hz Free-Flight AI Monitor (Live X-Plane 12 & Offline Bench Mode)
+
+    func tickFreeFlightAI() {
+        guard let link, link.isLive, let flight = filedIFRFlight else { return }
+        let v = link.values
+
+        // 1. Live COM1/COM2 ATIS Monitoring (works independently on COM2 while flying on COM1!)
+        checkFreeFlightATIS(values: v, flight: flight)
+
+        // 2. Live Cockpit Checks from ActiveIFRClearance
+        refreshFreeFlightLiveChecks()
+
+        // 3. Closed-Loop Proactive Milestones & Compliance Deviations
+        if proactiveHandoffsEnabled && !aiIsThinking && !isListeningMic && !CockpitAudio.shared.isRadioSpeaking {
+            if let trigger = ifrDirector.evaluateProactiveTrigger(link: link, navigator: navigator, book: book) {
+                Task { @MainActor in
+                    await sendFreeFlightTurn(pilotText: nil, triggerReason: trigger)
+                }
+                return
+            }
+        }
+
+        // 4. Optional Ambient "Party-Line" Traffic Chatter (every ~55-90s when airborne on busy freq)
+        if aiPartyLineEnabled && hasGeminiAPIKey && !aiIsThinking && !isListeningMic && !CockpitAudio.shared.isRadioSpeaking {
+            let interval = Date().timeIntervalSince(lastPartyLineAt)
+            let onBusyRole = ["approach", "departure", "tower", "center", "ground"].contains(activeIFRClearance.activeFacilityRole)
+            let tunedActive = isListeningTo(frequencyKhz: activeIFRClearance.activeFacilityFreqKhz, values: v)
+            if interval > 72 && onBusyRole && tunedActive {
+                lastPartyLineAt = Date()
+                Task { @MainActor in await playAmbientPartyLineChatter(flight: flight) }
+            }
+        }
+    }
+
+    func refreshFreeFlightLiveChecks() {
+        liveChecks = ifrDirector.buildLiveChecks(link: link, navigator: navigator)
+    }
+
+    // MARK: - Free-Flight PTT & Audio Capture (16 kHz PCM + Live 1 Streaming + On-Device Fallback)
+
+    func beginFreeFlightPTT() {
+        guard filedIFRFlight != nil else { return }
+        CockpitAudio.shared.stopRadioSpeech()
+        frequencyWarning = nil
+        hasUnreadATC = false
+
+        if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+            liveSession.beginPTT()
+        }
+        startFreeFlightMicCapture()
+    }
+
+    func endFreeFlightPTT() {
+        guard isListeningMic else { return }
+        let (wavData, localTranscript) = stopFreeFlightMicCapture()
+
+        if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+            liveSession.endPTT()
+            return
+        }
+
+        Task { @MainActor in
+            await handleRecordedFreeFlightPTT(wavData: wavData, fallbackTranscript: localTranscript)
+        }
+    }
+
+    func toggleFreeFlightPTT() {
+        if isListeningMic {
+            endFreeFlightPTT()
+        } else {
+            beginFreeFlightPTT()
+        }
+    }
+
+    /// Sends a typed or quick-chip pilot transmission (e.g. "Say again", "Unable", or custom text).
+    func sendFreeFlightTextCall(_ text: String) {
+        guard filedIFRFlight != nil else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        CockpitAudio.shared.stopRadioSpeech()
+        frequencyWarning = nil
+        hasUnreadATC = false
+
+        if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+            appendLog(.pilot, station: currentTxBadge(), text: trimmed, badge: "LIVE")
+            liveSession.sendTextTurn(trimmed, immediate: true)
+            broadcastATCSync()
+            return
+        }
+
+        Task { @MainActor in
+            await sendFreeFlightTurn(pilotText: trimmed, triggerReason: "pilot_transmission")
+        }
+    }
+
+    func sayAgainFreeFlight(numbersOnly: Bool = false) {
+        guard let last = aiLastResponse else { return }
+        if numbersOnly, let nums = last.numbersSummary, !nums.isEmpty {
+            appendLog(.atc, station: last.stationName, text: "(Numbers) \(nums)", badge: "NUMS", isMasked: copyByEarEnabled && last.maskInTranscript)
+            speakFreeFlightText(nums, facilityRole: last.facilityRole, slower: true)
+            return
+        }
+        if let audio = aiLastAudioData {
+            CockpitAudio.shared.playRadioAudioData(audio, distanceFactor: 0.12)
+        } else {
+            speakFreeFlightText(last.spokenText, facilityRole: last.facilityRole, slower: false)
+        }
+    }
+
+    // MARK: - Core Turn Execution (STT -> Gemini Helium -> Gemini TTS / Offline Fallback)
+
+    private func handleRecordedFreeFlightPTT(wavData: Data?, fallbackTranscript: String) async {
+        aiIsThinking = true
+        defer { aiIsThinking = false }
+
+        var pilotText = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Prefer `gemini-transcribe-1` with dynamic aviation custom_vocabulary when online
+        if hasGeminiAPIKey, let wav = wavData, wav.count > 1600 {
+            aiStatusLine = "Transcribing (Aviation STT)..."
+            let vocab = ifrDirector.buildCustomVocabulary(callsign: tailNumber, navigator: navigator, book: book, link: link)
+            do {
+                let transcribed = try await geminiClient.transcribeAudio(wavData: wav, customVocabulary: vocab)
+                if !transcribed.isEmpty {
+                    pilotText = transcribed
+                }
+            } catch {
+                // Fall back seamlessly to on-device Apple SFSpeechRecognizer transcript
+                if pilotText.isEmpty {
+                    frequencyWarning = "STT fallback: \(error.localizedDescription)"
+                }
+            }
+        }
+
+        guard !pilotText.isEmpty else {
+            aiStatusLine = "Didn't catch audio — hold PTT and speak clearly"
+            return
+        }
+
+        await sendFreeFlightTurn(pilotText: pilotText, triggerReason: "pilot_transmission")
+    }
+
+    func sendFreeFlightTurn(pilotText: String?, triggerReason: String) async {
+        guard filedIFRFlight != nil else { return }
+        aiIsThinking = true
+        defer { aiIsThinking = false }
+
+        if let pilotText, !pilotText.isEmpty {
+            appendLog(.pilot, station: currentTxBadge(), text: pilotText, badge: "TX")
+        }
+
+        let snapshot = ifrDirector.buildSnapshot(
+            callsign: tailNumber,
+            link: link,
+            navigator: navigator,
+            book: book,
+            triggerReason: triggerReason
+        )
+
+        // Enforce real COM1/COM2 frequency tuning before responding on pilot transmissions
+        if triggerReason == "pilot_transmission" {
+            let activeTx = snapshot.radios.activeTxKhz
+            let tunedKnown = snapshot.nearbyFacilities.contains(where: { abs($0.frequencyKhz - activeTx) < 6 })
+            if !tunedKnown && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
+                let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+                if coachMode != .checkride {
+                    frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(activeIFRClearance.activeFacilityName) on \(expectedStr)."
+                }
+                aiStatusLine = "No reply (check frequency)"
+                broadcastATCSync()
+                return
+            }
+        }
+
+        let response: GeminiATCResponse
+        if hasGeminiAPIKey {
+            aiStatusLine = "\(activeIFRClearance.activeFacilityName) thinking..."
+            do {
+                let (res, newId) = try await geminiClient.requestControllerTurn(
+                    snapshot: snapshot,
+                    pilotTransmission: pilotText,
+                    previousInteractionId: ifrDirector.previousInteractionId,
+                    coachMode: coachMode
+                )
+                ifrDirector.previousInteractionId = newId ?? ifrDirector.previousInteractionId
+                aiUsingOfflineFallback = false
+                response = res
+            } catch {
+                aiUsingOfflineFallback = true
+                frequencyWarning = "Gemini offline fallback: \(error.localizedDescription)"
+                response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+            }
+        } else {
+            aiUsingOfflineFallback = true
+            response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+        }
+
+        guard response.shouldRespond, !response.spokenText.isEmpty else {
+            aiStatusLine = "Standby (\(activeIFRClearance.activeFacilityName))"
+            return
+        }
+
+        ifrDirector.apply(response)
+        activeIFRClearance = ifrDirector.clearance
+        aiLastResponse = response
+        aiLastSuggestion = (coachMode == .checkride) ? nil : response.pilotSuggestion
+
+        if let audit = response.readbackAudit, !audit.expectedItems.isEmpty {
+            lastReadbackEvaluation = (audit.matchedItems, audit.missedItems)
+            needsReadbackCorrection = audit.requiresCorrection
+        } else {
+            needsReadbackCorrection = false
+        }
+
+        let badge: String? = {
+            if response.readbackAudit?.requiresCorrection == true { return "CORRECTION" }
+            if response.handoff != nil { return "HANDOFF" }
+            if response.maskInTranscript { return "CLEARANCE" }
+            return aiUsingOfflineFallback ? "OFFLINE" : "ATC"
+        }()
+
+        appendLog(
+            .atc,
+            station: response.stationName,
+            text: response.spokenText,
+            badge: badge,
+            isMasked: copyByEarEnabled && response.maskInTranscript
+        )
+
+        if autoPauseWhileCopying && response.maskInTranscript && link?.isBench == true {
+            simulator?.isPaused = true
+        }
+
+        let freqStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+        aiStatusLine = "\(activeIFRClearance.activeFacilityName) · \(freqStr)"
+        refreshFreeFlightLiveChecks()
+        broadcastATCSync()
+
+        // Speak via Gemini 3.8 TTS through VHF AM DSP (or AVSpeechSynthesizer offline)
+        await synthesizeAndPlayControllerAudio(response)
+    }
+
+    private func synthesizeAndPlayControllerAudio(_ response: GeminiATCResponse) async {
+        let distanceFactor: Float = {
+            guard let dist = navigator?.guidance?.distance else { return 0.12 }
+            return Float(min(0.85, max(0.08, dist / 90.0)))
+        }()
+
+        if hasGeminiAPIKey && !aiUsingOfflineFallback {
+            do {
+                let wav = try await geminiClient.synthesizeSpeech(
+                    text: response.spokenText,
+                    facilityRole: response.facilityRole,
+                    pace: controllerPace,
+                    quality: aiTTSQuality
+                )
+                aiLastAudioData = wav
+                CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: distanceFactor)
+                return
+            } catch {
+                // Fall back smoothly to on-device AVSpeechSynthesizer
+            }
+        }
+
+        aiLastAudioData = nil
+        let segs = response.clearanceSegments.isEmpty ? [response.spokenText] : response.clearanceSegments
+        CockpitAudio.shared.speakRadioSegments(
+            segs,
+            pitch: 1.0,
+            rate: controllerPace.speechRate,
+            pauseSeconds: controllerPace.segmentPauseSeconds
+        )
+    }
+
+    private func speakFreeFlightText(_ text: String, facilityRole: String, slower: Bool) {
+        Task { @MainActor in
+            if hasGeminiAPIKey && !aiUsingOfflineFallback {
+                if let wav = try? await geminiClient.synthesizeSpeech(
+                    text: text,
+                    facilityRole: facilityRole,
+                    pace: slower ? .slow : controllerPace,
+                    quality: aiTTSQuality
+                ) {
+                    CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
+                    return
+                }
+            }
+            CockpitAudio.shared.speakRadio(text, pitch: 1.0, rate: slower ? ControllerPace.slow.speechRate : controllerPace.speechRate)
+        }
+    }
+
+    // MARK: - Gemini Live 1 Connection
+
+    func connectGeminiLiveSession() async {
+        guard hasGeminiAPIKey, filedIFRFlight != nil else { return }
+        let snap = ifrDirector.buildSnapshot(
+            callsign: tailNumber,
+            link: link,
+            navigator: navigator,
+            book: book,
+            triggerReason: "session_init"
+        )
+        let snapJSON = (try? String(data: JSONEncoder().encode(snap), encoding: .utf8)) ?? "{}"
+        let voice = GeminiATCClient.voiceName(for: activeIFRClearance.activeFacilityRole)
+
+        liveSession.onUserTranscript = { [weak self] text in
+            guard let self, !text.isEmpty else { return }
+            self.appendLog(.pilot, station: self.currentTxBadge(), text: text, badge: "LIVE")
+            self.broadcastATCSync()
+        }
+        liveSession.onModelTranscript = { [weak self] text, isFinal in
+            guard let self, isFinal, !text.isEmpty else { return }
+            self.appendLog(.atc, station: self.activeIFRClearance.activeFacilityName, text: text, badge: "LIVE 1")
+            self.broadcastATCSync()
+        }
+        liveSession.onAudioPCM24k = { pcm in
+            CockpitAudio.shared.enqueueLiveRadioPCM(pcm, distanceFactor: 0.10)
+        }
+        liveSession.onClearanceUpdate = { [weak self] delta in
+            guard let self else { return }
+            self.ifrDirector.applyClearanceDelta(delta)
+            self.activeIFRClearance = self.ifrDirector.clearance
+            self.refreshFreeFlightLiveChecks()
+            self.broadcastATCSync()
+        }
+        liveSession.onTurnIdle = { [weak self] in
+            self?.aiIsThinking = false
+        }
+
+        do {
+            try await liveSession.connect(
+                voice: voice,
+                systemInstruction: GeminiATCClient.ifrSystemInstruction(coachMode: coachMode),
+                initialSnapshotJSON: snapJSON
+            )
+            aiStatusLine = "Live 1 Ready · \(activeIFRClearance.activeFacilityName)"
+        } catch {
+            frequencyWarning = "Live 1 failed (\(error.localizedDescription)) — using Precision IFR pipeline."
+            aiPipelineMode = .structured
+        }
+    }
+
+    // MARK: - Dual-Radio ATIS & Ambient Party-Line Chatter
+
+    private func checkFreeFlightATIS(values: [DataRef: Double], flight: FiledIFRFlight) {
+        let depAtis = IFRControllerDirector.facilities(for: flight.departure, book: book).first(where: { $0.role == "atis" })
+        let dstAtis = IFRControllerDirector.facilities(for: flight.destination, book: book).first(where: { $0.role == "atis" })
+
+        var matched: (ident: String, letter: String, metar: String?)? = nil
+        if let d = depAtis, isListeningTo(frequencyKhz: d.frequencyKhz, values: values) {
+            matched = (flight.departure, ifrDirector.depAtisLetter, ifrDirector.depMetarRaw)
+        } else if let a = dstAtis, isListeningTo(frequencyKhz: a.frequencyKhz, values: values) {
+            matched = (flight.destination, ifrDirector.dstAtisLetter, ifrDirector.dstMetarRaw)
+        }
+
+        if let m = matched {
+            activeATISStation = "\(m.ident) ATIS · Info \(m.letter)"
+            if !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastFreeFlightATISAt) > 28 && !isListeningMic {
+                lastFreeFlightATISAt = Date()
+                let baro = (values[.baro] ?? 29.92) > 25 ? (values[.baro] ?? 29.92) : 29.92
+                let wDir = IFRControllerDirector.normalizeHeading(values[.windFrom] ?? 220)
+                let wSpd = Int((values[.windSpeed] ?? 8).rounded())
+                let text = "\(m.ident) automated terminal information \(m.letter). Wind \(String(format: "%03d", wDir)) at \(wSpd). Altimeter \(String(format: "%.2f", baro)). Advise on initial contact you have information \(m.letter)."
+                appendLog(.atis, station: "\(m.ident) ATIS", text: text, badge: "INFO \(m.letter.prefix(1))")
+                speakFreeFlightText(text, facilityRole: "atis", slower: false)
+            }
+        } else if activeATISStation != nil {
+            activeATISStation = nil
+        }
+    }
+
+    private func playAmbientPartyLineChatter(flight: FiledIFRFlight) async {
+        let trafficCount = link?.traffic.count ?? 0
+        do {
+            let line = try await geminiClient.generateAmbientChatterLine(
+                stationName: activeIFRClearance.activeFacilityName,
+                airportIdent: flight.destination,
+                activeRunway: activeIFRClearance.clearedRunway ?? "20",
+                trafficCount: trafficCount
+            )
+            let wav = try await geminiClient.synthesizeSpeech(
+                text: line,
+                facilityRole: activeIFRClearance.activeFacilityRole,
+                pace: .brisk,
+                quality: .fast
+            )
+            guard !isListeningMic && !CockpitAudio.shared.isRadioSpeaking else { return }
+            CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.45, volume: 0.42, interrupt: false)
+        } catch {
+            // Silently ignore ambient chatter failures
+        }
+    }
+
+    private func fetchFreeFlightMetars(dep: String, dst: String) async {
+        let idents = dep == dst ? dep : "\(dep),\(dst)"
+        guard let url = URL(string: "https://aviationweather.gov/api/data/metar?ids=\(idents)&format=raw") else { return }
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let raw = String(data: data, encoding: .utf8) else { return }
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let s = String(line).trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix(dep) { ifrDirector.depMetarRaw = s }
+            if s.hasPrefix(dst) { ifrDirector.dstMetarRaw = s }
+        }
+    }
+
+    // MARK: - 16 kHz PCM16 Mic Recorder (Dual-Feeds Gemini Transcribe / Live 1 + Local Speech Fallback)
+
+    private func startFreeFlightMicCapture() {
+        #if os(iOS)
+        Task.detached(priority: .userInitiated) {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+            try? session.setActive(true, options: .notifyOthersOnDeactivation)
+        }
+        #endif
+
+        freeFlightPCM16Buffer.removeAll(keepingCapacity: true)
+        liveSpokenText = ""
+        micInputLevel = 0
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true),
+              let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+            frequencyWarning = "Microphone format unavailable."
+            return
+        }
+
+        // Also feed on-device SFSpeechRecognizer for instant live captions & offline fallback
+        let localReq = SFSpeechAudioBufferRecognitionRequest()
+        localReq.shouldReportPartialResults = true
+        if let rec = speechRecognizer, rec.isAvailable {
+            if rec.supportsOnDeviceRecognition { localReq.requiresOnDeviceRecognition = true }
+            recognitionRequest = localReq
+            recognitionTask = rec.recognitionTask(with: localReq) { [weak self] result, _ in
+                if let text = result?.bestTranscription.formattedString {
+                    Task { @MainActor [weak self] in self?.liveSpokenText = text }
+                }
+            }
+        }
+
+        let isLiveMode = (aiPipelineMode == .liveRealtime && liveSession.isConnected)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            localReq.append(buffer)
+
+            // RMS mic meter
+            var norm: Float = 0
+            if let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+                let n = Int(buffer.frameLength)
+                var sum: Float = 0
+                for i in 0..<n { sum += ch[i] * ch[i] }
+                norm = min(1.0, max(0.0, sqrt(sum / Float(n)) * 14.0))
+            }
+
+            // Convert to 16 kHz Int16 mono PCM
+            let ratio = 16_000.0 / hwFormat.sampleRate
+            let outFrames = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
+            var provided = false
+            var err: NSError?
+            converter.convert(to: outBuf, error: &err) { _, status in
+                if provided { status.pointee = .noDataNow; return nil }
+                provided = true
+                status.pointee = .haveData
+                return buffer
+            }
+            if err == nil, outBuf.frameLength > 0, let int16Ptr = outBuf.int16ChannelData?[0] {
+                let byteCount = Int(outBuf.frameLength) * 2
+                let chunk = Data(bytes: int16Ptr, count: byteCount)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.micInputLevel = norm
+                    if isLiveMode {
+                        self.liveSession.appendPCM16k(chunk)
+                    } else {
+                        self.freeFlightPCM16Buffer.append(chunk)
+                    }
+                }
+            }
+        }
+
+        do {
+            engine.prepare()
+            try engine.start()
+            speechAudioEngine = engine
+            isListeningMic = true
+            CockpitAudio.shared.playRadioSquelch(keyDown: true)
+        } catch {
+            frequencyWarning = "Mic start failed: \(error.localizedDescription)"
+            isListeningMic = false
+        }
+    }
+
+    private func stopFreeFlightMicCapture() -> (wavData: Data?, localTranscript: String) {
+        let local = liveSpokenText
+        speechAudioEngine?.stop()
+        speechAudioEngine?.inputNode.removeTap(onBus: 0)
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        speechAudioEngine = nil
+        recognitionRequest = nil
+        recognitionTask = nil
+        isListeningMic = false
+        micInputLevel = 0
+        #if os(iOS)
+        Task.detached(priority: .utility) {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+        }
+        #endif
+        let pcm = freeFlightPCM16Buffer
+        freeFlightPCM16Buffer.removeAll(keepingCapacity: true)
+        let wav = pcm.isEmpty ? nil : Self.wrapPCM16AsWAV(pcm, sampleRate: 16_000)
+        return (wav, local)
+    }
+
+    private static func wrapPCM16AsWAV(_ pcm: Data, sampleRate: UInt32) -> Data {
+        var header = Data()
+        let byteRate = sampleRate * 2
+        let blockAlign: UInt16 = 2
+        let bitsPerSample: UInt16 = 16
+        let dataSize = UInt32(pcm.count)
+        let riffSize = 36 + dataSize
+
+        func appendU32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
+        func appendU16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
+
+        header.append("RIFF".data(using: .ascii)!)
+        appendU32(riffSize)
+        header.append("WAVE".data(using: .ascii)!)
+        header.append("fmt ".data(using: .ascii)!)
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(1) // Mono
+        appendU32(sampleRate)
+        appendU32(byteRate)
+        appendU16(blockAlign)
+        appendU16(bitsPerSample)
+        header.append("data".data(using: .ascii)!)
+        appendU32(dataSize)
+        header.append(pcm)
+        return header
+    }
+
+    private func currentTxBadge() -> String {
+        let v = link?.values ?? [:]
+        let mic = Int((v[.micSelect] ?? 6).rounded())
+        let khz = Int(((mic == 7 ? v[.com2Active] : v[.com1Active]) ?? 121900).rounded())
+        return String(format: "YOU (%.3f)", Double(khz) / 1000.0)
+    }
+
+    private func nearestAirportIdent() -> String? {
+        guard let lat = link?.values[.latitude], let lon = link?.values[.longitude] else { return nil }
+        let pos = GeoPoint(lat: lat, lon: lon)
+        return navigator?.database.nearby(pos, radius: 30)
+            .filter { $0.type == "A" }
+            .min { pos.distance(to: $0.point) < pos.distance(to: $1.point) }?
+            .ident
+    }
+
+    // MARK: - PanelSync Relay (Mac Master <-> iPad Companion)
+
+    func makeSyncSnapshot() -> ATCSyncSnapshot {
+        ATCSyncSnapshot(
+            atcMode: atcMode,
+            filedFlight: filedIFRFlight,
+            clearance: activeIFRClearance,
+            statusLine: aiStatusLine,
+            isListeningMic: isListeningMic,
+            isThinking: aiIsThinking,
+            recentTranscript: transcript.suffix(12).map {
+                ATCSyncTranscriptItem(speaker: $0.speaker.rawValue, station: $0.station, text: $0.text, badge: $0.badge, isMasked: $0.isMasked)
+            }
+        )
+    }
+
+    func applySyncSnapshot(_ snap: ATCSyncSnapshot) {
+        atcMode = snap.atcMode
+        filedIFRFlight = snap.filedFlight
+        activeIFRClearance = snap.clearance
+        aiStatusLine = snap.statusLine
+        isListeningMic = snap.isListeningMic
+        aiIsThinking = snap.isThinking
+        transcript = snap.recentTranscript.map {
+            RadioTranscriptEntry(
+                timestamp: Date(),
+                speaker: RadioTranscriptEntry.Speaker(rawValue: $0.speaker) ?? .atc,
+                station: $0.station,
+                text: $0.text,
+                badge: $0.badge,
+                isMasked: $0.isMasked
+            )
+        }
+    }
+
+    func broadcastATCSync() {
+        onATCSyncBroadcast?(makeSyncSnapshot())
+    }
+}

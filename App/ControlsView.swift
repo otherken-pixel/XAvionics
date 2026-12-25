@@ -5,6 +5,7 @@ import SwiftUI
 struct ControlsView: View {
     @ObservedObject var navigator: Navigator
     @EnvironmentObject private var rsg: RealSimGearGFC500
+    @EnvironmentObject private var atc: ATCEngine
     let level: () -> Void
     let nudge: (Double) -> Void
     var gfc: GFC500Status = GFC500Status()
@@ -23,6 +24,7 @@ struct ControlsView: View {
     @State private var wheelClicks = 0
     @State private var apDiscHoldStart: Date?
     @State private var apDiscHoldTask: Task<Void, Never>?
+    @State private var yokePTTHeld = false
     @AppStorage("displayBrightness") private var brightness = 1.0
     @AppStorage("com833") private var com833 = false
 
@@ -247,6 +249,32 @@ struct ControlsView: View {
 
             key("CWS", lit: false) { press(.cws) }
                 .frame(width: 72, height: 38)
+
+            // Yoke Push-to-Talk (Press & Hold)
+            HStack(spacing: 4) {
+                Image(systemName: atc.isListeningMic ? "mic.fill" : "mic")
+                    .font(.caption.bold())
+                Text("PTT")
+                    .font(.subheadline.bold())
+            }
+            .foregroundStyle(.white)
+            .frame(width: 74, height: 38)
+            .background(atc.isListeningMic ? Color.red : Color.blue.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if !yokePTTHeld {
+                            yokePTTHeld = true
+                            atc.beginHoldPTT()
+                        }
+                    }
+                    .onEnded { _ in
+                        if yokePTTHeld {
+                            yokePTTHeld = false
+                            atc.endHoldPTT()
+                        }
+                    }
+            )
 
             Button(action: toggleESP) {
                 let espText = gfc.espActiveReason.map { "ESP \($0)" } ?? (gfc.espEnabled ? "ESP ON" : "ESP OFF")

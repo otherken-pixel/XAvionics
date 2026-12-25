@@ -230,6 +230,54 @@ final class ATCEngine: ObservableObject {
     @Published var missionComplete: Bool = false
     @Published var hasUnreadATC: Bool = false
 
+    // MARK: - Free-Flight AI IFR Controller State (Gemini + Offline Fallback)
+    @Published var atcMode: ATCMode = {
+        if let raw = UserDefaults.standard.string(forKey: "atcOperatingMode"),
+           let mode = ATCMode(rawValue: raw) { return mode }
+        return .scenarios
+    }() {
+        didSet { UserDefaults.standard.set(atcMode.rawValue, forKey: "atcOperatingMode") }
+    }
+    @Published var filedIFRFlight: FiledIFRFlight? = nil
+    @Published var activeIFRClearance = ActiveIFRClearance()
+    @Published var aiPipelineMode: GeminiATCPipelineMode = {
+        if let raw = UserDefaults.standard.string(forKey: "atcGeminiPipelineMode"),
+           let mode = GeminiATCPipelineMode(rawValue: raw) { return mode }
+        return .structured
+    }() {
+        didSet { UserDefaults.standard.set(aiPipelineMode.rawValue, forKey: "atcGeminiPipelineMode") }
+    }
+    @Published var aiTTSQuality: GeminiTTSQuality = {
+        if let raw = UserDefaults.standard.string(forKey: "atcGeminiTTSQuality"),
+           let q = GeminiTTSQuality(rawValue: raw) { return q }
+        return .fast
+    }() {
+        didSet { UserDefaults.standard.set(aiTTSQuality.rawValue, forKey: "atcGeminiTTSQuality") }
+    }
+    @Published var aiPartyLineEnabled: Bool = {
+        UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")
+    }() {
+        didSet { UserDefaults.standard.set(aiPartyLineEnabled, forKey: "atcPartyLineEnabled") }
+    }
+    @Published var aiIsThinking: Bool = false
+    @Published var aiStatusLine: String = "Idle"
+    @Published var aiLastSuggestion: String? = nil
+    @Published var aiLastResponse: GeminiATCResponse? = nil
+    @Published var aiUsingOfflineFallback: Bool = false
+    @Published var hasGeminiAPIKey: Bool = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
+
+    let geminiClient = GeminiATCClient()
+    let liveSession = GeminiLiveATCSession()
+    let ifrDirector = IFRControllerDirector()
+    var aiLastAudioData: Data? = nil
+    var freeFlightPCM16Buffer = Data()
+    var lastFreeFlightATISAt: Date = .distantPast
+    var lastPartyLineAt: Date = .distantPast
+    var onATCSyncBroadcast: ((ATCSyncSnapshot) -> Void)?
+    var onCompanionPTTPress: (() -> Void)?
+    var onCompanionPTTBegin: (() -> Void)?
+    var onCompanionPTTEnd: (() -> Void)?
+
     // Telemetry / scoring counters
     private var wrongFreqAttempts = 0
     private var readbackChecksTotal = 0
@@ -241,10 +289,10 @@ final class ATCEngine: ObservableObject {
     private var lastPreloadSetting: Bool = true
     private var lastStartPoint: SimStartPoint = .ramp
 
-    private weak var link: XPlaneLink?
-    private weak var navigator: Navigator?
-    private weak var simulator: FlightSimulator?
-    private var book: AirportBook = AirportBook()
+    weak var link: XPlaneLink?
+    weak var navigator: Navigator?
+    weak var simulator: FlightSimulator?
+    var book: AirportBook = AirportBook()
     private var runways: RunwayDatabase = .empty
     private var databasesLoaded = false
     private var dbLoadTask: Task<Void, Never>?
@@ -256,10 +304,10 @@ final class ATCEngine: ObservableObject {
     private var dstAtisKhz: Int? = nil
 
     // On-device Speech Recognition
-    private var speechAudioEngine: AVAudioEngine?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    var speechAudioEngine: AVAudioEngine?
+    var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    var recognitionTask: SFSpeechRecognitionTask?
+    let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
 
     var currentStep: ATCStep? {
         steps.indices.contains(currentStepIndex) ? steps[currentStepIndex] : nil
@@ -475,6 +523,14 @@ final class ATCEngine: ObservableObject {
 
     /// Primary PTT tap action (silent mode or tap-to-toggle mic).
     func handlePTTPress() {
+        if link?.isCompanionRelayed == true {
+            onCompanionPTTPress?()
+            return
+        }
+        if atcMode == .freeFlightAI {
+            toggleFreeFlightPTT()
+            return
+        }
         guard link?.isBench == true, activeScenario != nil else { return }
         CockpitAudio.shared.stopRadioSpeech()
         frequencyWarning = nil
@@ -493,6 +549,14 @@ final class ATCEngine: ObservableObject {
 
     /// Yoke-style press-and-hold PTT begin (only activates mic when Voice Mic Check is ON).
     func beginHoldPTT() {
+        if link?.isCompanionRelayed == true {
+            onCompanionPTTBegin?()
+            return
+        }
+        if atcMode == .freeFlightAI {
+            if !isListeningMic { beginFreeFlightPTT() }
+            return
+        }
         guard link?.isBench == true, activeScenario != nil, voiceRecognitionEnabled, !isListeningMic else { return }
         CockpitAudio.shared.stopRadioSpeech()
         frequencyWarning = nil
@@ -502,6 +566,14 @@ final class ATCEngine: ObservableObject {
 
     /// Yoke-style press-and-hold PTT release.
     func endHoldPTT() {
+        if link?.isCompanionRelayed == true {
+            onCompanionPTTEnd?()
+            return
+        }
+        if atcMode == .freeFlightAI {
+            endFreeFlightPTT()
+            return
+        }
         guard isListeningMic else { return }
         stopVoiceRecognition(evaluate: true)
     }
@@ -565,6 +637,10 @@ final class ATCEngine: ObservableObject {
 
     /// Replays the full ATC transmission at the current Controller Pace.
     func sayAgain() {
+        if atcMode == .freeFlightAI {
+            sayAgainFreeFlight(numbersOnly: false)
+            return
+        }
         guard let step = currentStep else { return }
         if step.atcSpoken {
             CockpitAudio.shared.speakRadioSegments(
@@ -595,6 +671,10 @@ final class ATCEngine: ObservableObject {
 
     /// Repeats ONLY the key numbers (altitudes, heading, departure freq, squawk, runway) — like asking "Say again squawk / altitudes".
     func sayAgainNumbers() {
+        if atcMode == .freeFlightAI {
+            sayAgainFreeFlight(numbersOnly: true)
+            return
+        }
         guard let step = currentStep else { return }
         if let nums = step.numbersSummary, !nums.isEmpty {
             let parts = nums.components(separatedBy: " | ")
@@ -748,6 +828,10 @@ final class ATCEngine: ObservableObject {
     // MARK: - 1 Hz Background Monitor (ATIS Loop, Auto-ATIS, Proactive Handoffs, Scripted Events)
 
     private func tick() {
+        if atcMode == .freeFlightAI {
+            tickFreeFlightAI()
+            return
+        }
         guard let link, link.isBench, let scenario = activeScenario else { return }
         let v = link.values
 
@@ -1783,7 +1867,7 @@ final class ATCEngine: ObservableObject {
 
     // MARK: - Helpers
 
-    private func isListeningTo(frequencyKhz: Int, values: [DataRef: Double]) -> Bool {
+    func isListeningTo(frequencyKhz: Int, values: [DataRef: Double]) -> Bool {
         let com1 = Int((values[.com1Active] ?? 0).rounded())
         let com2 = Int((values[.com2Active] ?? 0).rounded())
         let l1 = (values[.listenCom1] ?? 1) >= 1
@@ -1801,7 +1885,7 @@ final class ATCEngine: ObservableObject {
         return radios.first(where: { $0.isVhfCom && $0.khz != excluding })?.khz
     }
 
-    private func appendLog(_ speaker: RadioTranscriptEntry.Speaker, station: String, text: String, badge: String?, isMasked: Bool = false, stepID: String? = nil) {
+    func appendLog(_ speaker: RadioTranscriptEntry.Speaker, station: String, text: String, badge: String?, isMasked: Bool = false, stepID: String? = nil) {
         transcript.insert(RadioTranscriptEntry(timestamp: Date(), speaker: speaker, station: station, text: text, badge: badge, isMasked: isMasked, stepID: stepID), at: 0)
         if transcript.count > 40 { transcript = Array(transcript.prefix(40)) }
     }
