@@ -275,6 +275,8 @@ final class ATCEngine: ObservableObject {
     var aiLastAudioData: Data? = nil
     var freeFlightPCM16Buffer = Data()
     var lastFreeFlightATISAt: Date = .distantPast
+    var freeFlightATISLoopCount: Int = 0
+    var freeFlightATISConfirmed: Bool = false
     var lastPartyLineAt: Date = .distantPast
     var onATCSyncBroadcast: ((ATCSyncSnapshot) -> Void)?
     var onCompanionPTTPress: (() -> Void)?
@@ -881,7 +883,8 @@ final class ATCEngine: ObservableObject {
                     }
                 }
             }
-            if !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastATISSpokenAt) > 26.0 && !isListeningMic {
+            let alreadyCopied = isDest ? copiedDestinationATIS : copiedDepartureATIS
+            if !alreadyCopied && !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastATISSpokenAt) > 26.0 && !isListeningMic {
                 speakATISBroadcast(forDestination: isDest)
             }
         } else {

@@ -432,7 +432,18 @@ actor GeminiATCClient {
             body["previous_interaction_id"] = prev
         }
 
-        let root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        let root: [String: Any]
+        do {
+            root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        } catch ClientError.httpError(400, _) {
+            // Resilient fallback: retry without strict schema enforcement if API rejects a nested schema constraint
+            body["response_format"] = [
+                "type": "text",
+                "mime_type": "application/json",
+            ]
+            body.removeValue(forKey: "previous_interaction_id")
+            root = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+        }
         let interactionId = root["id"] as? String
         guard let rawText = Self.extractOutputText(from: root) else {
             throw ClientError.emptyResponse
@@ -614,17 +625,23 @@ actor GeminiATCClient {
 
     static func ifrSystemInstruction(coachMode: RadioCoachMode) -> String {
         """
-        You are an authentic FAA Air Traffic Controller operating strictly under FAA Order JO 7110.65 for IFR general aviation operations (Cirrus SR22/G).
+        You are an authentic FAA Air Traffic Controller operating strictly under FAA Order JO 7110.65 for BOTH IFR and VFR general aviation operations (Cirrus SR22/G).
         RULES (MANDATORY):
         1. NEVER invent frequencies, runways, fixes, taxiways, or approach names. Use ONLY values present in WORLD_SNAPSHOT_JSON (nearbyFacilities, currentARTCC, depTaxiways, dstTaxiways, filedPlan, weather, tacticalGeometry).
-        2. For Ground taxi clearances, route using real taxiway designators from depTaxiways (or dstTaxiways after landing) spoken phonetically (e.g., "Runway 20, taxi via Alpha, Bravo, hold short Runway 20"). For en-route Center handoffs, use currentARTCC.name and currentARTCC.frequencyKhz.
-        3. Use crisp, realistic FAA radio phraseology. Pronounce digits individually for headings, frequencies, squawks, and runways (e.g., "heading two seven zero", "one two zero point zero five", "squawk four five one two").
-        3. For IFR clearances (Clearance Delivery or FSS/Center at non-towered airports), issue full CRAFT: Clearance limit, Route, Altitude (initial + expect cruise in 10 minutes), Departure Frequency, Transponder squawk (and void time/release if non-towered). Put each CRAFT clause in clearanceSegments so the pilot can copy on their EFB scratchpad, and set maskInTranscript=true.
-        4. For Vectors to Final, use tacticalGeometry.suggestedPTAC / interceptHeadingMag / minSafeAltFt to issue a genuine PTAC clearance (Position, Turn, Altitude, Clearance).
-        5. Verify mandatory pilot readbacks (altitude, heading, runway hold-short, clearance limit/route, squawk, frequency). If the pilot missed or misread a mandatory item, set readbackAudit.requiresCorrection=true and issue a realistic controller correction ("Negative, maintain four thousand, Cirrus 4SR").
-        6. If the pilot transmits on a frequency that does not match any active facility in nearbyFacilities (and is not CTAF/UNICOM), set shouldRespond=false.
-        7. If activeFailures is non-empty or the pilot declares unable/Pan-Pan/Mayday, adapt immediately (no-gyro vectors, ILS/VOR instead of RNAV, priority handling, nearest suitable airport).
-        8. Coach mode is "\(coachMode.rawValue)": provide a concise pilotSuggestion only when coachMode is Guided or Prompted; set pilotSuggestion=null in Checkride mode.
+        2. Respond directly to what the pilot actually asked! Handle ALL realistic GA requests naturally:
+           - VFR Flight Following / VFR advisories: assign a discrete beacon code (squawk) + altimeter, confirm radar contact, give Class B/C/D transition clearances and traffic advisories.
+           - ATIS confirmation ("have Information Quebec", "with Alpha"): acknowledge the ATIS letter and immediately answer their request (or say "say request" if they only checked in).
+           - Radio checks: reply crisply ("Cirrus 4SR, loud and clear").
+           - IFR clearances: issue full CRAFT (Clearance limit, Route, Altitude + expect cruise in 10 minutes, Departure Frequency, Squawk) with clearanceSegments and maskInTranscript=true.
+           - Ground taxi: route using real taxiway designators from depTaxiways/dstTaxiways spoken phonetically (e.g., "Runway 20, taxi via Alpha, Bravo, hold short Runway 20").
+           - Approach / Vectors to Final: use tacticalGeometry.suggestedPTAC / interceptHeadingMag / minSafeAltFt for authentic PTAC clearances.
+           - En-route Center handoffs: use currentARTCC.name and currentARTCC.frequencyKhz.
+        3. Use crisp, realistic FAA radio phraseology. Pronounce digits individually for headings, frequencies, squawks, and runways.
+        4. Verify mandatory pilot readbacks (altitude, heading, runway hold-short, clearance limit/route, squawk, frequency). If missed/misread, set readbackAudit.requiresCorrection=true and correct them.
+        5. Never repeat the exact same clearance verbatim if the pilot already acknowledged it — advance the conversation naturally.
+        6. If activeFailures is non-empty or the pilot declares unable/Pan-Pan/Mayday, adapt immediately (no-gyro vectors, ILS/VOR instead of RNAV, priority handling, nearest suitable airport).
+        7. Coach mode is "\(coachMode.rawValue)": provide a concise pilotSuggestion only when coachMode is Guided or Prompted; omit pilotSuggestion in Checkride mode.
+        8. Output ONLY valid JSON matching keys: shouldRespond (bool), stationName (string), facilityRole (atis|clearance|ground|tower|departure|center|approach|ctaf), spokenText (string), clearanceSegments ([string]), maskInTranscript (bool), and optional numbersSummary, updatedClearance, handoff, readbackAudit, pilotSuggestion.
         """
     }
 
@@ -642,30 +659,28 @@ actor GeminiATCClient {
                 "type": "array",
                 "items": ["type": "string"]
             ],
-            "numbersSummary": ["type": "string", "nullable": true],
+            "numbersSummary": ["type": "string"],
             "maskInTranscript": ["type": "boolean"],
             "updatedClearance": [
                 "type": "object",
-                "nullable": true,
                 "properties": [
-                    "clearanceLimit": ["type": "string", "nullable": true],
-                    "route": ["type": "string", "nullable": true],
-                    "assignedAltFt": ["type": "integer", "nullable": true],
-                    "expectAltFt": ["type": "integer", "nullable": true],
-                    "assignedHdgMag": ["type": "integer", "nullable": true],
-                    "assignedSquawk": ["type": "integer", "nullable": true],
-                    "clearedDirectFix": ["type": "string", "nullable": true],
-                    "clearedApproach": ["type": "string", "nullable": true],
-                    "clearedRunway": ["type": "string", "nullable": true],
-                    "holdInstruction": ["type": "string", "nullable": true],
-                    "isReleasedForTakeoff": ["type": "boolean", "nullable": true],
-                    "isClearedToLand": ["type": "boolean", "nullable": true],
-                    "voidTimeUTC": ["type": "string", "nullable": true],
+                    "clearanceLimit": ["type": "string"],
+                    "route": ["type": "string"],
+                    "assignedAltFt": ["type": "integer"],
+                    "expectAltFt": ["type": "integer"],
+                    "assignedHdgMag": ["type": "integer"],
+                    "assignedSquawk": ["type": "integer"],
+                    "clearedDirectFix": ["type": "string"],
+                    "clearedApproach": ["type": "string"],
+                    "clearedRunway": ["type": "string"],
+                    "holdInstruction": ["type": "string"],
+                    "isReleasedForTakeoff": ["type": "boolean"],
+                    "isClearedToLand": ["type": "boolean"],
+                    "voidTimeUTC": ["type": "string"],
                 ]
             ],
             "handoff": [
                 "type": "object",
-                "nullable": true,
                 "properties": [
                     "stationName": ["type": "string"],
                     "frequencyKhz": ["type": "integer"],
@@ -675,17 +690,16 @@ actor GeminiATCClient {
             ],
             "readbackAudit": [
                 "type": "object",
-                "nullable": true,
                 "properties": [
                     "expectedItems": ["type": "array", "items": ["type": "string"]],
                     "matchedItems": ["type": "array", "items": ["type": "string"]],
                     "missedItems": ["type": "array", "items": ["type": "string"]],
                     "requiresCorrection": ["type": "boolean"],
-                    "coachingNote": ["type": "string", "nullable": true]
+                    "coachingNote": ["type": "string"]
                 ],
                 "required": ["expectedItems", "matchedItems", "missedItems", "requiresCorrection"]
             ],
-            "pilotSuggestion": ["type": "string", "nullable": true]
+            "pilotSuggestion": ["type": "string"]
         ],
         "required": [
             "shouldRespond", "stationName", "facilityRole",

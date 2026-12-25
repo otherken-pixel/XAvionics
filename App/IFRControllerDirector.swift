@@ -657,7 +657,42 @@ final class IFRControllerDirector {
             break
         }
 
-        // Pilot-initiated deterministic responses
+        // Pilot-initiated deterministic responses (supports VFR flight following, radio checks, ATIS confirmation, & IFR)
+        if low.contains("radio check") || low.contains("how do you read") {
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), \(station), loud and clear.",
+                clearanceSegments: ["\(cs), \(station), loud and clear."],
+                numbersSummary: nil, maskInTranscript: false, updatedClearance: nil,
+                handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+            )
+        }
+
+        if low.contains("flight following") || low.contains("vfr") || low.contains("advisories") {
+            let sqk = clearance.assignedSquawk ?? Self.randomIFRBeaconCode()
+            let delta = ActiveClearanceDelta(assignedSquawk: sqk)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: "approach",
+                spokenText: "\(cs), \(station), squawk \(String(format: "%04d", sqk)) and ident, altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg)). Advise altitude and destination.",
+                clearanceSegments: ["\(cs), squawk \(String(format: "%04d", sqk)) and ident, altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg))."],
+                numbersSummary: "Squawk \(String(format: "%04d", sqk)), altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg)).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Squawking \(String(format: "%04d", sqk)) and ident, VFR to \(dst), \(cs)."
+            )
+        }
+
+        if (low.contains("information") || low.contains("atis") || low.contains("quebec") || low.contains("alpha") || low.contains("bravo")) &&
+           !low.contains("clearance") && !low.contains("taxi") && !low.contains("takeoff") {
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), \(station), roger, altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg)), say request.",
+                clearanceSegments: ["\(cs), roger, altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg)), say request."],
+                numbersSummary: "Altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg)).",
+                maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "\(station), \(cs), ready to copy IFR clearance to \(dst) (or request VFR flight following)."
+            )
+        }
+
         if role == "clearance" || low.contains("clearance") || low.contains("ifr to") {
             let initAlt = min(snapshot.filedPlan.cruiseAltFt, max(3000, ((snapshot.position.altFt + 2200) / 1000) * 1000))
             let sqk = clearance.assignedSquawk ?? Self.randomIFRBeaconCode()

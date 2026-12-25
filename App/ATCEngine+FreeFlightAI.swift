@@ -23,6 +23,8 @@ extension ATCEngine {
         aiTestStatus = nil
         if hasGeminiAPIKey {
             aiUsingOfflineFallback = false
+            // Automatically activate AI IFR/VFR mode when user saves a Gemini key
+            atcMode = .freeFlightAI
             aiStatusLine = "Gemini Ready (\(aiPipelineMode.shortLabel))"
         } else {
             aiStatusLine = "No API Key · Offline IFR Fallback"
@@ -75,6 +77,8 @@ extension ATCEngine {
             aiLastAudioData = nil
             frequencyWarning = nil
             missionComplete = false
+            freeFlightATISLoopCount = 0
+            freeFlightATISConfirmed = false
             // Allow first ambient traffic callout within ~15s so the frequency feels alive right away
             lastPartyLineAt = Date().addingTimeInterval(-32)
 
@@ -335,11 +339,29 @@ extension ATCEngine {
             triggerReason: triggerReason
         )
 
-        // Enforce real COM1/COM2 frequency tuning before responding on pilot transmissions
+        // Enforce real COM1/COM2 frequency tuning & detect receive-only ATIS transmissions
         if triggerReason == "pilot_transmission" {
             let activeTx = snapshot.radios.activeTxKhz
-            let tunedKnown = snapshot.nearbyFacilities.contains(where: { abs($0.frequencyKhz - activeTx) < 6 })
-            if !tunedKnown && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
+            if let low = pilotText?.lowercased(),
+               (low.contains("information ") || low.contains("with information") || low.contains("have information") || low.contains("atis")) {
+                freeFlightATISConfirmed = true
+            }
+            if let tunedFacility = snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 }) {
+                if tunedFacility.role == "atis" {
+                    let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+                    frequencyWarning = "You are transmitting on ATIS (receive-only). Tune \(activeIFRClearance.activeFacilityName) on \(expectedStr) MHz to talk."
+                    aiStatusLine = "ATIS is receive-only · Tune \(expectedStr)"
+                    broadcastATCSync()
+                    return
+                }
+                // Pilot tuned another valid controller (e.g. Approach for VFR flight following or Ground/Tower) — adopt it!
+                if abs(tunedFacility.frequencyKhz - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
+                    ifrDirector.clearance.activeFacilityName = tunedFacility.name
+                    ifrDirector.clearance.activeFacilityFreqKhz = tunedFacility.frequencyKhz
+                    ifrDirector.clearance.activeFacilityRole = tunedFacility.role
+                    activeIFRClearance = ifrDirector.clearance
+                }
+            } else if abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
                 let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
                 if coachMode != .checkride {
                     frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(activeIFRClearance.activeFacilityName) on \(expectedStr)."
@@ -533,8 +555,11 @@ extension ATCEngine {
 
         if let m = matched {
             activeATISStation = "\(m.ident) ATIS · Info \(m.letter)"
-            if !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastFreeFlightATISAt) > 28 && !isListeningMic {
+            // Cap automatic ATIS broadcast to 2 loops per tuning and stop immediately once pilot confirms ATIS
+            if !freeFlightATISConfirmed && freeFlightATISLoopCount < 2 &&
+               !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastFreeFlightATISAt) > 28 && !isListeningMic {
                 lastFreeFlightATISAt = Date()
+                freeFlightATISLoopCount += 1
                 let baro = (values[.baro] ?? 29.92) > 25 ? (values[.baro] ?? 29.92) : 29.92
                 let wDir = IFRControllerDirector.normalizeHeading(values[.windFrom] ?? 220)
                 let wSpd = Int((values[.windSpeed] ?? 8).rounded())
@@ -544,6 +569,7 @@ extension ATCEngine {
             }
         } else if activeATISStation != nil {
             activeATISStation = nil
+            freeFlightATISLoopCount = 0
         }
     }
 
