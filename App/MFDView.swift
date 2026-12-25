@@ -73,11 +73,11 @@ struct MFDView: View {
             let eisWidth: CGFloat = geo.size.width < 960 ? 118 : 140
             VStack(spacing: 0) {
                 data(compact: compact)
-                if compact {
+                if compact && page != .engine {
                     compactEngineBar
                 }
                 HStack(spacing: 0) {
-                    if !compact {
+                    if !compact && page != .engine {
                         engine(width: eisWidth)
                     }
                     ZStack {
@@ -91,7 +91,10 @@ struct MFDView: View {
                             Text("NO MAP DATA IN THIS BUILD").font(.headline).padding(6).background(.red)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 pageBar(compact: compact)
             }
         }
@@ -344,7 +347,7 @@ struct MFDView: View {
                 .background(Color(white: 0.11))
             } else {
                 HStack(spacing: 4) {
-                    ForEach([Page.home, .map, .traffic, .engine, .weather, .charts,
+                    ForEach([Page.home, .map, .charts, .terrain, .traffic, .engine, .weather,
                              .flightPlan, .waypoints, .nearest, .checklists], id: \.self) { item in
                         Button {
                             page = item

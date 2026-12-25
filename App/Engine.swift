@@ -287,20 +287,24 @@ struct EnginePage: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 10) {
-                HStack(spacing: 14) {
-                    RoundGauge(name: "RPM", value: value(.rpm), range: 0...3000, caution: 2550, limit: 2710)
-                    RoundGauge(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31, caution: 29.6, limit: 30.5)
-                    RoundGauge(name: "FFLOW GPH", value: isLive ? EngineComputer.gph(values) : nil,
-                               format: "%.1f", range: 0...30, caution: 24, limit: 28)
+            VStack(spacing: 8) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 14) {
+                            RoundGauge(name: "RPM", value: value(.rpm), range: 0...3000, caution: 2550, limit: 2710)
+                            RoundGauge(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31, caution: 29.6, limit: 30.5)
+                            RoundGauge(name: "FFLOW GPH", value: isLive ? EngineComputer.gph(values) : nil,
+                                       format: "%.1f", range: 0...30, caution: 24, limit: 28)
+                        }
+                        .frame(height: 136)
+                        cylinderGraph
+                        HStack(alignment: .top, spacing: 24) {
+                            engineData
+                            fuelData
+                        }
+                    }
+                    .padding(.bottom, 4)
                 }
-                .frame(maxHeight: 170)
-                cylinderGraph
-                HStack(alignment: .top, spacing: 24) {
-                    engineData
-                    fuelData
-                }
-                Spacer(minLength: 0)
                 HStack(spacing: 8) {
                     if computer.leanMode == nil {
                         key("Lean") { flyout = flyout == .lean ? .none : .lean }
@@ -315,7 +319,7 @@ struct EnginePage: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(10)
             if flyout != .none { panel }
         }
         .overlay { if entry != nil { keypad } }

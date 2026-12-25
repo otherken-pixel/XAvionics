@@ -609,11 +609,16 @@ struct PortraitPFDView: View {
 
     private func drawActiveLegBanner(_ ctx: GraphicsContext) {
         guard let g = navigator.guidance else { return }
-        let bar = CGRect(x: 112, y: 432, width: 372, height: 28)
+        let bar = CGRect(x: 92, y: 428, width: 412, height: 32)
         fill(ctx, bar, .black.opacity(0.84))
         ctx.stroke(Path(bar), with: .color(pMagenta.opacity(0.65)), lineWidth: 1)
-        let txt = String(format: "%@  DTK %03.0f°  DIS %.1f NM", g.to.ident, g.course, g.distance)
-        drawText(ctx, txt, at: CGPoint(x: bar.midX, y: bar.midY), size: 15, color: pMagenta)
+        let gs = values[.groundSpeed]
+        let ete = Navigator.formatETE(navigator.activeETESeconds(gsKt: gs))
+        let useUTC = UserDefaults.standard.object(forKey: "navTimeUTC") == nil
+            ? true : UserDefaults.standard.bool(forKey: "navTimeUTC")
+        let eta = Navigator.formatETA(navigator.activeETESeconds(gsKt: gs), useUTC: useUTC)
+        let txt = String(format: "%@  %03.0f°  %.1fNM  %@  %@", g.to.ident, g.course, g.distance, ete, eta)
+        drawText(ctx, txt, at: CGPoint(x: bar.midX, y: bar.midY), size: 13, color: pMagenta)
     }
 
     private func drawHSI(_ ctx: GraphicsContext) {

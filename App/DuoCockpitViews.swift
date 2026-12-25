@@ -6,6 +6,7 @@ import SwiftUI
 
 struct CompactGFC500Bar: View {
     @ObservedObject var navigator: Navigator
+    @EnvironmentObject private var atc: ATCEngine
     let level: () -> Void
     let nudge: (Double) -> Void
     let values: [DataRef: Double]
@@ -46,6 +47,10 @@ struct CompactGFC500Bar: View {
         if on(.speedMode, 2) { return String(format: "IAS %.0f", values[.selectedAirspeed] ?? 0) }
         if on(.altitudeMode, 2) {
             let held = values[.altitudeHoldFt] ?? values[.altitude] ?? 0
+            let altSel = values[.selectedAltitude] ?? held
+            if abs(altSel - held) > 150 {
+                return String(format: "ALT %.0f · %.0f ARMED", (held / 10).rounded() * 10, altSel)
+            }
             return String(format: "ALT %.0f", (held / 10).rounded() * 10)
         }
         return isLive ? "STBY" : "NO X-PLANE"
@@ -143,10 +148,21 @@ struct CompactGFC500Bar: View {
                     HStack(spacing: 5) {
                         apKey("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
                         apKey("VS", lit: on(.vsMode, 2)) {
-                            if !on(.vsMode, 2), let vs = values[.verticalSpeed] {
-                                set(.selectedVerticalSpeed, (vs / 100).rounded() * 100)
-                            }
+                            let wasVS = on(.vsMode, 2)
                             press(.verticalSpeed)
+                            if !wasVS {
+                                let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+                                let alt = values[.altitude] ?? 0
+                                let altSel = values[.selectedAltitude] ?? alt
+                                let targetVS = (abs(curVS) < 120 && abs(altSel - alt) > 150)
+                                    ? (altSel > alt ? 500.0 : -500.0)
+                                    : XPlaneLink.clampVS(curVS)
+                                set(.selectedVerticalSpeed, targetVS)
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 75_000_000)
+                                    set(.selectedVerticalSpeed, targetVS)
+                                }
+                            }
                         }
                         apKey("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
                               armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
@@ -178,6 +194,9 @@ struct CompactGFC500Bar: View {
 
                 smallPill("TO/GA", lit: on(.togaStatus)) { press(.goAround) }
                 smallPill("CWS", lit: false) { press(.cws) }
+                smallPill(atc.isListeningMic ? "TX" : "PTT", lit: atc.isListeningMic, accent: .red) {
+                    atc.handlePTTPress()
+                }
 
                 Text("GFC 500")
                     .font(.caption2.bold()).foregroundStyle(.gray)

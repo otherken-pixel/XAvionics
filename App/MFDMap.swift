@@ -119,6 +119,11 @@ struct MFDMap: View {
     let openInfo: (Waypoint) -> Void
 
     @AppStorage("mapRange") private var range = 20.0
+    @AppStorage("gtnMapCornerTL") private var cornerTL = GTNMapCornerField.dis
+    @AppStorage("gtnMapCornerTR") private var cornerTR = GTNMapCornerField.dtk
+    @AppStorage("gtnMapCornerBL") private var cornerBL = GTNMapCornerField.ete
+    @AppStorage("gtnMapCornerBR") private var cornerBR = GTNMapCornerField.eta
+    @AppStorage("navTimeUTC") private var navTimeUTC = true
     @AppStorage("mapOrientation") private var orientation = Orientation.heading
     @AppStorage("mapNorthUpAbove") private var northUpAbove = 0.0   // nm; 0 is off
     @AppStorage("mapAutoZoom") private var autoZoom = false
@@ -270,7 +275,7 @@ struct MFDMap: View {
                 .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
             } else if isGTN {
-                gtnCornerField("DTK", navigator.guidance.map { String(format: "%03.0f°", $0.course) } ?? "___°")
+                tappableGTNCorner($cornerTL, align: .leading)
             }
             Text(effective.rawValue + (autoZoom ? " · AUTO" : ""))
                 .font(.caption2.bold())
@@ -291,8 +296,7 @@ struct MFDMap: View {
             }
             Spacer()
             if isGTN && !glide.isActive {
-                let speed = values[.groundSpeed] ?? 0
-                gtnCornerField("GS", String(format: "%.0f kt", speed))
+                tappableGTNCorner($cornerBL, align: .leading)
             }
         }
         .padding(6)
@@ -328,7 +332,7 @@ struct MFDMap: View {
                 .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
             } else if isGTN {
-                gtnCornerField("DIS", navigator.guidance.map { String(format: "%.1f nm", $0.distance) } ?? "___ nm")
+                tappableGTNCorner($cornerTR, align: .trailing)
             }
             if !isGTN {
                 key("Menu") { flyout = flyout == .none ? .menu : .none }.frame(width: 82)
@@ -338,6 +342,9 @@ struct MFDMap: View {
                 key("Back") { panned = nil }.frame(width: 72)
             }
             Spacer()
+            if isGTN && !glide.isActive {
+                tappableGTNCorner($cornerBR, align: .trailing)
+            }
             HStack(spacing: 6) {
                 key("Out") { autoZoom = false; step(1) }.frame(width: isGTN ? 54 : 70)
                 key("In") { autoZoom = false; step(-1) }.frame(width: isGTN ? 54 : 70)
@@ -345,6 +352,63 @@ struct MFDMap: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         .padding(6)
+    }
+
+    private func tappableGTNCorner(_ binding: Binding<GTNMapCornerField>, align: HorizontalAlignment) -> some View {
+        let field = binding.wrappedValue
+        return Button {
+            let all = GTNMapCornerField.allCases
+            let idx = all.firstIndex(of: field) ?? 0
+            binding.wrappedValue = all[(idx + 1) % all.count]
+            CockpitHaptics.softkeyTap()
+        } label: {
+            if field == .off {
+                Text("···")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.gray)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+            } else {
+                VStack(alignment: align, spacing: 0) {
+                    Text(field.rawValue).font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
+                    Text(gtnCornerValue(for: field))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundStyle(field == .gs || field == .trk ? .white : magenta)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.35), lineWidth: 1))
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func gtnCornerValue(for field: GTNMapCornerField) -> String {
+        let g = navigator.guidance
+        let gs = values[.groundSpeed]
+        switch field {
+        case .dis: return g.map { String(format: "%.1f nm", $0.distance) } ?? "---"
+        case .dtk: return g.map { String(format: "%03.0f°", $0.course == 0 ? 360 : $0.course) } ?? "---°"
+        case .ete: return Navigator.formatETE(navigator.activeETESeconds(gsKt: gs))
+        case .eta: return Navigator.formatETA(navigator.activeETESeconds(gsKt: gs), useUTC: navTimeUTC)
+        case .gs: return gs.map { String(format: "%.0f kt", $0) } ?? "---"
+        case .trk:
+            guard let gs, gs > 5, let t = values[.groundTrack] else { return "---°" }
+            let n = normalized(t)
+            return String(format: "%03.0f°", n == 0 ? 360 : n)
+        case .disDest: return navigator.remainingDistanceNM.map { String(format: "%.1f nm", $0) } ?? "---"
+        case .eteDest: return Navigator.formatETE(navigator.destETESeconds(gsKt: gs))
+        case .etaDest: return Navigator.formatETA(navigator.destETESeconds(gsKt: gs), useUTC: navTimeUTC)
+        case .brg: return g.map { String(format: "%03.0f°", $0.bearing == 0 ? 360 : $0.bearing) } ?? "---°"
+        case .vsr: return navigator.vertical.map { String(format: "%.0f", $0.required) } ?? "---"
+        case .fod:
+            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
+            guard let rem, let flow = EngineComputer.gph(values), flow > 0.5,
+                  let sec = navigator.destETESeconds(gsKt: gs) else { return "---" }
+            return String(format: "%.1f g", rem - flow * (sec / 3600.0))
+        case .off: return ""
+        }
     }
 
     private func updateTerrainOverlay(force: Bool = false) {

@@ -3,16 +3,11 @@ import SwiftUI
 /// The Default Nav, map, Smart Glide Emergency, VNAV, utilities, checklists, user waypoint creator, and system pages.
 extension GTNView {
     var mapPage: some View {
-        ZStack {
-            MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive,
-                   data: map, traffic: traffic, book: book, set: set,
-                   externalMenuOpen: $mapMenuOpen, isGTN: true,
-                   onDirectTo: { openDirectTo($0) }) {
-                show(.info($0))
-            }
-            if !mapMenuOpen {
-                GTNMapCornerFieldsOverlay(navigator: navigator, computer: computer, values: values)
-            }
+        MFDMap(navigator: navigator, computer: computer, values: values, isLive: isLive,
+               data: map, traffic: traffic, book: book, set: set,
+               externalMenuOpen: $mapMenuOpen, isGTN: true,
+               onDirectTo: { openDirectTo($0) }) {
+            show(.info($0))
         }
     }
 
@@ -1342,124 +1337,19 @@ struct DefaultNav650View: View {
     }
 }
 
-/// Authentic Garmin GTN 650Xi 4-Corner Map User Data Fields (Pilot's Guide §3):
-/// Tap any corner pill to cycle DIS, DTK, ETE, ETA, GS, TRK, DIS DST, ETE DST, ETA DST, BRG, VSR, FOD, or OFF.
-struct GTNMapCornerFieldsOverlay: View {
-    enum CornerField: String, CaseIterable {
-        case dis = "DIS"
-        case dtk = "DTK"
-        case ete = "ETE"
-        case eta = "ETA"
-        case gs = "GS"
-        case trk = "TRK"
-        case disDest = "DIS DST"
-        case eteDest = "ETE DST"
-        case etaDest = "ETA DST"
-        case brg = "BRG"
-        case vsr = "VSR"
-        case fod = "FOD"
-        case off = "OFF"
-    }
-
-    @ObservedObject var navigator: Navigator
-    @ObservedObject var computer: EngineComputer
-    let values: [DataRef: Double]
-
-    @AppStorage("gtnMapCornerTL") private var tl = CornerField.dis
-    @AppStorage("gtnMapCornerTR") private var tr = CornerField.dtk
-    @AppStorage("gtnMapCornerBL") private var bl = CornerField.ete
-    @AppStorage("gtnMapCornerBR") private var br = CornerField.eta
-    @AppStorage("navTimeUTC") private var navTimeUTC = true
-
-    private let magenta = Color(red: 1, green: 0.2, blue: 1)
-
-    var body: some View {
-        VStack {
-            HStack {
-                cornerPill($tl, alignment: .leading)
-                Spacer()
-                cornerPill($tr, alignment: .trailing)
-            }
-            Spacer()
-            HStack {
-                cornerPill($bl, alignment: .leading)
-                Spacer()
-                cornerPill($br, alignment: .trailing)
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 6)
-    }
-
-    private func cornerPill(_ binding: Binding<CornerField>, alignment: HorizontalAlignment) -> some View {
-        let field = binding.wrappedValue
-        return Button {
-            let all = CornerField.allCases
-            let idx = all.firstIndex(of: field) ?? 0
-            binding.wrappedValue = all[(idx + 1) % all.count]
-            CockpitHaptics.softkeyTap()
-        } label: {
-            if field == .off {
-                Text("···")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.gray)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 5))
-            } else {
-                VStack(alignment: alignment, spacing: 0) {
-                    Text(field.rawValue)
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.gray)
-                    Text(formattedValue(for: field))
-                        .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundStyle(field == .gs || field == .trk ? .white : magenta)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.35), lineWidth: 1))
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func formattedValue(for field: CornerField) -> String {
-        let g = navigator.guidance
-        let gs = values[.groundSpeed]
-        switch field {
-        case .dis:
-            return g.map { String(format: "%.1f NM", $0.distance) } ?? "---"
-        case .dtk:
-            return g.map { String(format: "%03.0f°", $0.course == 0 ? 360 : $0.course) } ?? "---°"
-        case .ete:
-            return Navigator.formatETE(navigator.activeETESeconds(gsKt: gs))
-        case .eta:
-            return Navigator.formatETA(navigator.activeETESeconds(gsKt: gs), useUTC: navTimeUTC)
-        case .gs:
-            return gs.map { String(format: "%.0f KT", $0) } ?? "---"
-        case .trk:
-            guard let gs, gs > 5, let t = values[.groundTrack] else { return "---°" }
-            let n = normalized(t)
-            return String(format: "%03.0f°", n == 0 ? 360 : n)
-        case .disDest:
-            return navigator.remainingDistanceNM.map { String(format: "%.1f NM", $0) } ?? "---"
-        case .eteDest:
-            return Navigator.formatETE(navigator.destETESeconds(gsKt: gs))
-        case .etaDest:
-            return Navigator.formatETA(navigator.destETESeconds(gsKt: gs), useUTC: navTimeUTC)
-        case .brg:
-            return g.map { String(format: "%03.0f°", $0.bearing == 0 ? 360 : $0.bearing) } ?? "---°"
-        case .vsr:
-            return navigator.vertical.map { String(format: "%.0f", $0.required) } ?? "---"
-        case .fod:
-            let rem = computer.remaining ?? values[.fuelLeft].flatMap { l in values[.fuelRight].map { EngineComputer.tankGallons(l + $0) } }
-            guard let rem, let flow = EngineComputer.gph(values), flow > 0.5,
-                  let sec = navigator.destETESeconds(gsKt: gs) else { return "---" }
-            return String(format: "%.1f G", rem - flow * (sec / 3600.0))
-        case .off:
-            return ""
-        }
-    }
+/// Shared Garmin GTN 650Xi Map corner field options (used directly inside `MFDMap`'s native `isGTN` corners).
+enum GTNMapCornerField: String, CaseIterable {
+    case dis = "DIS"
+    case dtk = "DTK"
+    case ete = "ETE"
+    case eta = "ETA"
+    case gs = "GS"
+    case trk = "TRK"
+    case disDest = "DIS DST"
+    case eteDest = "ETE DST"
+    case etaDest = "ETA DST"
+    case brg = "BRG"
+    case vsr = "VSR"
+    case fod = "FOD"
+    case off = "OFF"
 }

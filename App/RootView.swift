@@ -40,6 +40,7 @@ struct RootView: View {
     @AppStorage("coverTab") private var coverTabRaw = CoverTab.gi275.rawValue
     @AppStorage("autoFlexPose") private var autoFlexPose = true
     @AppStorage("duoSplitRightPane") private var duoSplitRightPane = "MFD"
+    @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     /// What this window shows when unfolded / full-screen.
     @Binding var screen: Screen
     /// Plain reference to the shared cockpit so RootView never re-evaluates on 20–30 Hz telemetry ticks.
@@ -314,6 +315,11 @@ struct RootView: View {
                         .padding(.trailing, 10)
                     }
                     .transition(.opacity)
+                }
+
+                // Draggable Floating Yoke PTT Thumb-Switch (great for iPad, Duo & Offline flying without opening ATC drawer)
+                if floatingPTTEnabled && !showATC && screen != .atcCoach && (session.isBench || cockpit.atc.atcMode == .freeFlightAI) {
+                    FloatingPTTButton(containerSize: proxy.size)
                 }
 
                 // Compact floating top-trailing pill when NOT in Offline Trainer mode (or when Trainer bar is collapsed)
@@ -705,6 +711,13 @@ private struct DockedTrainerTopBar: View {
     }
 
     private var stepTag: String {
+        if atc.atcMode == .freeFlightAI {
+            if atc.isListeningMic { return "TX" }
+            if atc.filedIFRFlight != nil {
+                return String(format: "AI %.2f", Double(atc.activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+            }
+            return "AI IFR"
+        }
         guard !atc.steps.isEmpty else { return "ATC" }
         return "ATC \(min(atc.currentStepIndex + 1, atc.steps.count))/\(atc.steps.count)"
     }
@@ -871,6 +884,7 @@ struct SettingsView: View {
     @AppStorage("cockpitHaptics") private var cockpitHaptics = true
     @AppStorage("pfdSvt60Fps") private var svt60Fps = false
     @AppStorage("autoFlexPose") private var autoFlexPose = true
+    @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     @State private var geminiKeyDraft = ""
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @Environment(\.dismiss) private var dismiss
@@ -939,6 +953,7 @@ struct SettingsView: View {
                         }
                     Toggle("Ambient Party-Line Traffic Chatter", isOn: $atc.aiPartyLineEnabled)
                     Toggle("Proactive Handoffs & Deviation Callouts", isOn: $atc.proactiveHandoffsEnabled)
+                    Toggle("Floating Yoke PTT Button (Draggable)", isOn: $floatingPTTEnabled)
                     Button {
                         atc.testGeminiKeyAndVoice()
                         CockpitHaptics.softkeyTap()
