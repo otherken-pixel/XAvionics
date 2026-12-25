@@ -630,4 +630,98 @@ final class XAvionicsTests: XCTestCase {
         let c1 = mesh.vertices[50 * 100 + 50].position.x
         XCTAssertLessThan(abs(c1 - c0), 200.0)
     }
+
+    // MARK: - Offline UX, Baro Altimeter, VNAV ALTS Capture & EFB Copy-by-Ear
+
+    @MainActor
+    func testBaroAltimeterMovesIndicatedAltitudeAndVNAVAltsCapture() {
+        // +0.20 inHg baro change raises indicated altitude by +200 ft
+        XCTAssertEqual(FlightSimulator.indicatedAltitude(trueAltFt: 666, baroInHg: 29.92, localAltimeterInHg: 30.12), 466, accuracy: 0.5)
+        XCTAssertEqual(FlightSimulator.indicatedAltitude(trueAltFt: 666, baroInHg: 30.12, localAltimeterInHg: 30.12), 666, accuracy: 0.5)
+
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        let nav = Navigator()
+        let sim = FlightSimulator()
+        defer { sim.stopLoop(); link.stop() }
+        nav.attach(link)
+        sim.attach(link: link, navigator: nav)
+        link.start(host: "")
+
+        let wx = SimWeather(altimeterInHg: 30.12)
+        sim.configureFlight(departure: "KUZA", destination: "KGSP", depRunway: "02", destRunway: "04",
+                            cruiseAltFt: 6000, weather: wx, startPoint: .ramp)
+
+        // Turning PFD Baro while paused immediately moves the altimeter tape!
+        sim.isPaused = true
+        let altBefore = link.values[.altitude] ?? 0
+        link.set(.baro, to: 30.12)
+        sim.step(dt: 0.05)
+        let altAfter = link.values[.altitude] ?? 0
+        XCTAssertEqual(altAfter - altBefore, 200.0, accuracy: 5.0)
+
+        // VNAV ALTS capture: VS mode with selectedVS == 0 within 60 ft of ALT SEL must capture ALT (altitudeMode = 2)
+        sim.reposition(to: .enroute)
+        sim.isPaused = false
+        let curAlt = link.values[.altitude] ?? 6000
+        link.set(.selectedAltitude, to: curAlt - 40)
+        link.set(.altitudeMode, to: 0)
+        link.set(.vsMode, to: 2)
+        link.set(.selectedVerticalSpeed, to: 0)
+        sim.step(dt: 0.05)
+        XCTAssertEqual(link.values[.altitudeMode] ?? 0, 2, "VNAV zero-VS near ALT SEL must capture ALT hold")
+        XCTAssertEqual(link.values[.vsMode] ?? 2, 0)
+    }
+
+    func testStandaloneLocalizerLookupWorksWithoutGTNApproach() {
+        let db = NavDatabase.load()
+        guard !db.isEmpty else { return }
+        // KCLT / KUZA area has multiple real ILS localizers in navpoints.txt (e.g. KCLT ILS 18C 111.30 / 11130 or KGSP 110.50)
+        let kclt = GeoPoint(lat: 35.214, lon: -80.943)
+        let candidateFreqs = [11130, 11090, 11170, 10890, 11050, 10950]
+        let found = candidateFreqs.compactMap { db.nearestLocalizer(frequency: $0, near: kclt, radius: 28.0) }.first
+        XCTAssertNotNil(found, "NavDatabase should resolve localizers by frequency without requiring a loaded GTN approach")
+    }
+
+    @MainActor
+    func testEFBCopyByEarMaskingReadbackFrequencyAndRepositionSync() {
+        // Frequency readback matches even when trailing zero is omitted in speech ("120.05" matches "120.050")
+        let eval = ATCEngine.evaluateReadback(
+            spoken: "Climb and maintain three thousand, expect six thousand, departure one two zero point zero five, squawk four five one two",
+            requiredKeywords: ["3000", "6000", "120.050", "4512"]
+        )
+        XCTAssertEqual(eval.matched.count, 4)
+        XCTAssertTrue(eval.missed.isEmpty)
+
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        let nav = Navigator()
+        let sim = FlightSimulator()
+        let atc = ATCEngine()
+        defer { sim.stopLoop(); atc.stopAll(); link.stop() }
+        nav.attach(link)
+        sim.attach(link: link, navigator: nav)
+        atc.attach(link: link, navigator: nav, simulator: sim)
+        link.start(host: "")
+
+        atc.copyByEarEnabled = true
+        atc.voiceRecognitionEnabled = false
+        let scenario = FlightScenario.all.first(where: { $0.id == "ifr-05-kuza-kgsp" })!
+        atc.loadScenario(scenario, startPoint: .ramp, preloadPlan: false)
+
+        // Reposition to 7 NM Final must sync ATC step & active COM1 frequency automatically!
+        atc.repositionAndSync(to: .finalApproach)
+        XCTAssertGreaterThan(atc.currentStepIndex, 0)
+        if let step = atc.currentStep {
+            XCTAssertEqual(Int((link.values[.com1Active] ?? 0).rounded()), step.frequencyKhz)
+        }
+    }
 }

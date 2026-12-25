@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Interactive Virtual ATC, Real-Frequency ATIS, Radio Phraseology Coach, and Live Cockpit-Step Checklist.
-/// Can be docked as a collapsible drawer in Offline Training Mode or opened in its own window (`Screen.atcCoach`).
+/// Interactive Virtual ATC, Real-Frequency ATIS, External-EFB Copy-by-Ear Clearance Trainer,
+/// Yoke-Style Press-and-Hold PTT, and Live Cockpit-Step Checklist.
 struct CommsCoachView: View {
     @EnvironmentObject private var link: XPlaneLink
     @EnvironmentObject private var navigator: Navigator
@@ -12,6 +12,8 @@ struct CommsCoachView: View {
 
     @State private var peekScript = false
     @State private var showAllSteps = false
+    @State private var showPaceSettings = false
+    @State private var isHoldingPTT = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,6 +24,9 @@ struct CommsCoachView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         statusBanner(scenario)
+                        if showPaceSettings {
+                            efbSettingsCard
+                        }
                         if let step = atc.currentStep {
                             activeStepCard(step)
                         } else if atc.missionComplete {
@@ -43,6 +48,8 @@ struct CommsCoachView: View {
         }
         .background(Color(white: 0.08))
         .foregroundStyle(.white)
+        .onAppear { atc.markATCRead() }
+        .onChange(of: atc.hasUnreadATC) { _, _ in atc.markATCRead() }
     }
 
     // MARK: - Header
@@ -64,6 +71,17 @@ struct CommsCoachView: View {
                         .minimumScaleFactor(0.8)
                 }
                 Spacer(minLength: 4)
+
+                Button {
+                    showPaceSettings.toggle()
+                    CockpitHaptics.softkeyTap()
+                } label: {
+                    Image(systemName: showPaceSettings ? "slider.horizontal.2.square.on.square" : "slider.horizontal.3")
+                        .font(.body)
+                        .foregroundStyle(showPaceSettings ? .cyan : .gray)
+                }
+                .buttonStyle(.plain)
+                .help("EFB Copy-by-Ear & Controller Pace settings")
 
                 Button {
                     showAllSteps.toggle()
@@ -89,7 +107,7 @@ struct CommsCoachView: View {
                 }
             }
 
-            // Full-width segmented mode picker (zero truncation of Guided / Prompted / Checkride)
+            // Full-width segmented mode picker
             Picker("Coach", selection: $atc.coachMode) {
                 ForEach(RadioCoachMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -102,7 +120,46 @@ struct CommsCoachView: View {
         .background(Color(white: 0.12))
     }
 
-    // MARK: - Active Step & PTT
+    // MARK: - EFB Scratchpad & Controller Pace Settings Card
+
+    private var efbSettingsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("EXTERNAL EFB SCRATCHPAD & ATC PACING")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.cyan)
+
+            HStack {
+                Text("Controller Pace").font(.caption2).foregroundStyle(.gray)
+                Spacer()
+                Picker("Pace", selection: $atc.controllerPace) {
+                    ForEach(ControllerPace.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 195)
+            }
+
+            Toggle("Copy-by-Ear (Mask Clearance Text Until Read Back)", isOn: $atc.copyByEarEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption2)
+
+            Toggle("Auto-Pause Sim When Copying Airborne Clearances", isOn: $atc.autoPauseWhileCopying)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption2)
+
+            Toggle("Proactive ATC Handoffs (Climb / Arrival / Final)", isOn: $atc.proactiveHandoffsEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption2)
+        }
+        .padding(10)
+        .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - Status Banner (Phase, IMC/Breakout, ATIS)
 
     private func statusBanner(_ s: FlightScenario) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -119,25 +176,43 @@ struct CommsCoachView: View {
                     .background(Color.green.opacity(0.22), in: Capsule())
                     .foregroundStyle(.green)
 
-                if let atis = atc.activeATISStation {
-                    Label(atis, systemImage: "speaker.wave.2.fill")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.yellow)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
+                // Live IMC / Breakout visibility badge
+                Text(simulator.visibilityBanner)
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background((simulator.isInIMC ? Color.purple : Color.green).opacity(0.22), in: Capsule())
+                    .foregroundStyle(simulator.isInIMC ? .purple : .green)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
                 Spacer(minLength: 0)
             }
-            Text(s.weather.metarSummary)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.gray)
-                .fixedSize(horizontal: false, vertical: true)
+
+            if let atis = atc.activeATISStation {
+                Label(atis, systemImage: "speaker.wave.2.fill")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.yellow)
+            }
+
+            if !atc.copyByEarEnabled || atc.copiedDepartureATIS || atc.copiedDestinationATIS {
+                Text(s.weather.metarSummary)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.gray)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Tune ATIS/AWOS to copy weather onto your EFB scratchpad.")
+                    .font(.caption2.italic())
+                    .foregroundStyle(.gray)
+            }
         }
     }
 
+    // MARK: - Active Step Card & PTT
+
     private func activeStepCard(_ step: ATCStep) -> some View {
         let awaitingReadback = step.initialTransmitted && !step.readbackCompleted && step.pilotReadbackScript != nil
-        let showHints = atc.coachMode == .guided || (atc.coachMode == .prompted && peekScript)
+        let maskReadbackHint = atc.copyByEarEnabled && step.maskClearanceText && awaitingReadback && !peekScript
+        let showHints = (atc.coachMode == .guided && !maskReadbackHint) || (atc.coachMode == .prompted && peekScript) || (atc.coachMode == .guided && !awaitingReadback)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -161,6 +236,7 @@ struct CommsCoachView: View {
                     Button("Load STBY") {
                         let mic = Int(link.values[.micSelect] ?? 6)
                         link.set(mic == 7 ? .com2Standby : .com1Standby, to: Double(step.frequencyKhz))
+                        CockpitHaptics.softkeyTap()
                     }
                     .font(.caption2.bold())
                     .padding(.horizontal, 8).padding(.vertical, 4)
@@ -177,7 +253,7 @@ struct CommsCoachView: View {
                     .foregroundStyle(Color(white: 0.85))
             }
 
-            // Phraseology script box (Guided, or Prompted with Peek)
+            // Phraseology script box OR EFB Copy-by-Ear prompt
             if showHints {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(awaitingReadback ? "READBACK PHRASEOLOGY:" : "SAY ON \(step.frequencyMHz):")
@@ -188,14 +264,16 @@ struct CommsCoachView: View {
                         .foregroundStyle(.white)
                         .fixedSize(horizontal: false, vertical: true)
                     if awaitingReadback && !step.readbackKeywords.isEmpty {
-                        HStack(spacing: 4) {
-                            Text("Must include:").font(.caption2).foregroundStyle(.gray)
-                            ForEach(step.readbackKeywords, id: \.self) { kw in
-                                Text(kw)
-                                    .font(.caption2.bold().monospaced())
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Color.yellow.opacity(0.2), in: Capsule())
-                                    .foregroundStyle(.yellow)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                Text("Must include:").font(.caption2).foregroundStyle(.gray)
+                                ForEach(step.readbackKeywords, id: \.self) { kw in
+                                    Text(kw)
+                                        .font(.caption2.bold().monospaced())
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Color.yellow.opacity(0.2), in: Capsule())
+                                        .foregroundStyle(.yellow)
+                                }
                             }
                         }
                     }
@@ -203,10 +281,104 @@ struct CommsCoachView: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+            } else if awaitingReadback && atc.copyByEarEnabled {
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil.and.outline").foregroundStyle(.yellow)
+                    Text("Read back from your EFB scratchpad notes.")
+                        .font(.caption.bold())
+                        .foregroundStyle(.yellow)
+                    Spacer()
+                    if atc.coachMode != .checkride {
+                        Button("Peek") { peekScript = true }
+                            .font(.caption2.bold())
+                            .foregroundStyle(.cyan)
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+                .background(Color.yellow.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
             } else if atc.coachMode == .prompted {
                 Button("Peek Phraseology Script") { peekScript = true }
                     .font(.caption2.bold())
                     .foregroundStyle(.cyan)
+            }
+
+            // Targeted "Say Again" bar while awaiting readback (copying onto EFB scratchpad!)
+            if awaitingReadback {
+                HStack(spacing: 6) {
+                    repeatChip("Say Again All", icon: "arrow.counterclockwise") { atc.sayAgain() }
+                    repeatChip("Slower", icon: "tortoise.fill") { atc.sayAgainSlower() }
+                    if step.numbersSummary != nil {
+                        repeatChip("Numbers", icon: "number") { atc.sayAgainNumbers() }
+                    }
+                    if !simulator.phase.isOnGround {
+                        repeatChip(simulator.isPaused ? "Resume" : "Pause", icon: simulator.isPaused ? "play.fill" : "pause.fill") {
+                            simulator.togglePause()
+                        }
+                    }
+                }
+            }
+
+            // Silent EFB Scratchpad Self-Check Card (when Voice Mic is OFF + Copy-by-Ear is ON)
+            if atc.awaitingScratchpadSelfCheck {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Compare With Your EFB Scratchpad", systemImage: "checkmark.rectangle.stack.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.cyan)
+                    Text(step.atcResponse)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button {
+                            peekScript = false
+                            atc.confirmScratchpadSelfCheck()
+                            CockpitHaptics.modeEngage()
+                        } label: {
+                            Text("Matches My Notes · Continue")
+                                .font(.caption.bold())
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(Color.green, in: RoundedRectangle(cornerRadius: 7))
+                                .foregroundStyle(.black)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            atc.sayAgainSlower()
+                        } label: {
+                            Text("Replay Slower")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10).frame(minHeight: 34)
+                                .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+                .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            // Real ATC "Negative — Verify" Readback Correction Banner (with 1-tap Accept escape hatch)
+            if atc.needsReadbackCorrection {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.bubble.fill").foregroundStyle(.orange)
+                        Text("ATC requested corrected readback — check your EFB notes and read back again.")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.orange)
+                    }
+                    Button("Accept & Continue (Dictation Misheard)") {
+                        peekScript = false
+                        atc.acceptReadbackOverride()
+                    }
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.22), in: Capsule())
+                    .foregroundStyle(.orange)
+                    .buttonStyle(.plain)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
 
             // Frequency / MIC mismatch warning
@@ -219,13 +391,23 @@ struct CommsCoachView: View {
                 .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
             }
 
-            // Live microphone transcription preview
+            // Live microphone transcription + audio level meter
             if atc.isListeningMic {
-                HStack(spacing: 6) {
-                    Circle().fill(.red).frame(width: 8, height: 8)
-                    Text(atc.liveSpokenText.isEmpty ? "Listening… speak your radio call, then tap STOP & SEND" : atc.liveSpokenText)
-                        .font(.caption.italic())
-                        .foregroundStyle(.cyan)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                        Text(atc.liveSpokenText.isEmpty ? "Listening… speak from your EFB notes, release or tap STOP" : atc.liveSpokenText)
+                            .font(.caption.italic())
+                            .foregroundStyle(.cyan)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color(white: 0.22))
+                            Capsule().fill(Color.green)
+                                .frame(width: max(6, geo.size.width * CGFloat(atc.micInputLevel)))
+                        }
+                    }
+                    .frame(height: 4)
                 }
                 .padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -234,36 +416,25 @@ struct CommsCoachView: View {
 
             // Voice readback evaluation pills
             if let eval = atc.lastReadbackEvaluation {
-                HStack(spacing: 6) {
-                    ForEach(eval.matched, id: \.self) { item in
-                        Label(item, systemImage: "checkmark.circle.fill")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.green)
-                    }
-                    ForEach(eval.missed, id: \.self) { item in
-                        Label(item, systemImage: "xmark.circle.fill")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.orange)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(eval.matched, id: \.self) { item in
+                            Label(item, systemImage: "checkmark.circle.fill")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.green)
+                        }
+                        ForEach(eval.missed, id: \.self) { item in
+                            Label(item, systemImage: "xmark.circle.fill")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.orange)
+                        }
                     }
                 }
             }
 
-            // Primary PTT + Auxiliary Buttons
+            // Primary PTT (supports both Tap-to-Toggle AND Yoke Press-and-Hold when Voice Mic is ON!)
             HStack(spacing: 8) {
-                Button {
-                    peekScript = false
-                    atc.handlePTTPress()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: atc.isListeningMic ? "stop.circle.fill" : (atc.voiceRecognitionEnabled ? "mic.fill" : "dot.radiowaves.left.and.right"))
-                        Text(pttLabel(step: step, awaitingReadback: awaitingReadback))
-                            .font(.subheadline.bold())
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .background(atc.isListeningMic ? Color.red : (awaitingReadback ? Color.orange : Color.green), in: RoundedRectangle(cornerRadius: 8))
-                    .foregroundStyle(atc.isListeningMic ? .white : .black)
-                }
-                .buttonStyle(.plain)
+                pttButton(step: step, awaitingReadback: awaitingReadback)
 
                 if atc.voiceRecognitionEnabled {
                     Button {
@@ -272,7 +443,7 @@ struct CommsCoachView: View {
                     } label: {
                         Text("1-Tap")
                             .font(.caption.bold())
-                            .padding(.horizontal, 10).frame(minHeight: 38)
+                            .padding(.horizontal, 10).frame(minHeight: 40)
                             .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
@@ -281,7 +452,7 @@ struct CommsCoachView: View {
 
                 Button { atc.sayAgain() } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .frame(width: 36, height: 38)
+                        .frame(width: 36, height: 40)
                         .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
@@ -292,16 +463,16 @@ struct CommsCoachView: View {
                     atc.skipCurrentStep()
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 36, height: 38)
+                        .frame(width: 36, height: 40)
                         .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
                 .help("Skip to next ATC step")
             }
 
-            // Voice recognition toggle & phase action shortcuts
+            // Voice recognition toggle & ground-phase shortcuts
             HStack(spacing: 10) {
-                Toggle("Voice Mic Readback Check", isOn: $atc.voiceRecognitionEnabled)
+                Toggle("Voice Mic Readback", isOn: $atc.voiceRecognitionEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .font(.caption2)
@@ -319,11 +490,76 @@ struct CommsCoachView: View {
         .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
     }
 
+    @ViewBuilder
+    private func pttButton(step: ATCStep, awaitingReadback: Bool) -> some View {
+        let label = HStack(spacing: 6) {
+            Image(systemName: atc.isListeningMic ? "stop.circle.fill" : (atc.voiceRecognitionEnabled ? "mic.fill" : "dot.radiowaves.left.and.right"))
+            Text(pttLabel(step: step, awaitingReadback: awaitingReadback))
+                .font(.subheadline.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, minHeight: 40)
+        .background(atc.isListeningMic ? Color.red : (awaitingReadback ? Color.orange : Color.green), in: RoundedRectangle(cornerRadius: 8))
+        .foregroundStyle(atc.isListeningMic ? .white : .black)
+
+        if atc.voiceRecognitionEnabled {
+            // Supports both quick tap-toggle AND press-and-hold (hold >= 0.35s then release to transmit)
+            label
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    peekScript = false
+                    atc.handlePTTPress()
+                    CockpitHaptics.modeEngage()
+                }
+                .onLongPressGesture(minimumDuration: 0.30, maximumDistance: 40, pressing: { pressing in
+                    if pressing && !atc.isListeningMic {
+                        isHoldingPTT = true
+                        peekScript = false
+                        atc.beginHoldPTT()
+                        CockpitHaptics.modeEngage()
+                    } else if !pressing && isHoldingPTT {
+                        isHoldingPTT = false
+                        atc.endHoldPTT()
+                    }
+                }, perform: {})
+        } else {
+            Button {
+                peekScript = false
+                atc.handlePTTPress()
+                CockpitHaptics.modeEngage()
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func repeatChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            CockpitHaptics.softkeyTap()
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.caption2)
+                Text(title).font(.caption2.bold())
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(Color(white: 0.22), in: Capsule())
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
     private func pttLabel(step: ATCStep, awaitingReadback: Bool) -> String {
-        if atc.isListeningMic { return "STOP & TRANSMIT" }
+        if atc.isListeningMic { return isHoldingPTT ? "RELEASE TO TRANSMIT" : "STOP & TRANSMIT" }
         if step.facility == .atis { return "COPY ATIS (\(step.frequencyMHz))" }
-        if awaitingReadback { return atc.voiceRecognitionEnabled ? "PTT · SPEAK READBACK" : "PTT · READBACK" }
-        return atc.voiceRecognitionEnabled ? "PTT · SPEAK CALL" : "PTT · TRANSMIT"
+        if awaitingReadback {
+            if atc.needsReadbackCorrection { return atc.voiceRecognitionEnabled ? "HOLD / TAP · RE-READ" : "RE-READBACK" }
+            if atc.voiceRecognitionEnabled { return "HOLD / TAP · READBACK" }
+            return atc.copyByEarEnabled && step.maskClearanceText ? "READY · CHECK EFB NOTES" : "PTT · READBACK"
+        }
+        return atc.voiceRecognitionEnabled ? "HOLD / TAP · SPEAK CALL" : "PTT · TRANSMIT"
     }
 
     private func quickSimButton(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
@@ -352,21 +588,7 @@ struct CommsCoachView: View {
                     Text(check.label)
                         .font(.caption.bold())
                         .foregroundStyle(check.satisfied ? .white : Color(white: 0.78))
-                    Spacer(minLength: 4)
-                    if !check.satisfied, atc.coachMode == .guided,
-                       check.label.localizedCaseInsensitiveContains("Baro"),
-                       let targetBaro = atc.activeScenario?.weather.altimeterInHg {
-                        Button(String(format: "Set %.2f", targetBaro)) {
-                            link.set(.baro, to: targetBaro)
-                            atc.refreshLiveChecks()
-                            CockpitHaptics.modeEngage()
-                        }
-                        .font(.caption2.bold().monospacedDigit())
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Color.cyan.opacity(0.22), in: Capsule())
-                        .foregroundStyle(.cyan)
-                        .buttonStyle(.plain)
-                    }
+                    Spacer()
                     Text(check.detail)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(check.satisfied ? .green : .orange)
@@ -407,7 +629,7 @@ struct CommsCoachView: View {
         .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - Radio Transcript Log
+    // MARK: - Radio Transcript Log (With Copy-by-Ear Masking)
 
     private var transcriptCard: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -436,10 +658,25 @@ struct CommsCoachView: View {
                                 .font(.system(size: 9).monospacedDigit())
                                 .foregroundStyle(.gray)
                         }
-                        Text(entry.text)
-                            .font(.caption2)
-                            .foregroundStyle(Color(white: 0.88))
-                            .fixedSize(horizontal: false, vertical: true)
+                        if entry.isMasked {
+                            Button {
+                                atc.revealTranscriptEntry(entry.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "eye.slash.fill").font(.caption2)
+                                    Text("Copy by ear on your EFB · Tap to reveal text")
+                                        .font(.caption2.italic())
+                                }
+                                .foregroundStyle(.yellow)
+                                .padding(.vertical, 3)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Text(entry.text)
+                                .font(.caption2)
+                                .foregroundStyle(Color(white: 0.88))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(6)
                     .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
@@ -458,10 +695,18 @@ struct CommsCoachView: View {
             Text("Open Instructor (🎓) → Debrief to view your combined Radio/Procedure Score and FAA ACS Approach Profile.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if let onOpenScenarios {
-                Button("Choose Next Scenario", action: onOpenScenarios)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
+            HStack(spacing: 8) {
+                Button("Repeat Approach") {
+                    atc.repositionAndSync(to: .finalApproach)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+
+                if let onOpenScenarios {
+                    Button("Next Scenario", action: onOpenScenarios)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                }
             }
         }
         .padding(12)

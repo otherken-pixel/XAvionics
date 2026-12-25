@@ -102,7 +102,7 @@ struct InstructorView: View {
                 }
             }
 
-            Section("Inject Individual Failures (Live X-Plane Datarefs)") {
+            Section(link.isBench ? "Inject Individual Failures (Offline Simulator)" : "Inject Individual Failures (Live X-Plane Datarefs)") {
                 ForEach(failures) { item in
                     let isFailed = (link.values[item.ref] ?? 0) >= 6
                     HStack {

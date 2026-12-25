@@ -36,6 +36,7 @@ final class PanelTelemetry: ObservableObject {
 @MainActor
 final class CockpitSessionState: ObservableObject {
     @Published var isBench = false
+    @Published var isLive = false
     @Published var discoveredHost: String?
 }
 
@@ -46,7 +47,9 @@ final class CockpitSessionState: ObservableObject {
 final class XPlaneLink: ObservableObject {
     let session = CockpitSessionState()
     @Published private(set) var values: [DataRef: Double] = [:]
-    @Published private(set) var isLive = false
+    @Published private(set) var isLive = false {
+        didSet { if session.isLive != isLive { session.isLive = isLive } }
+    }
     /// Other aircraft, by X-Plane's TCAS slot.
     @Published private(set) var traffic: [Int: Target] = [:]
     /// Throttled snapshot for MFD/GTN/Controls panels (5 Hz + instant on button/knob actions).

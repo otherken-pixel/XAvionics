@@ -241,6 +241,7 @@ struct RootView: View {
                             atc: cockpit.atc,
                             tracker: cockpit.tracker,
                             link: cockpit.link,
+                            connext: cockpit.connext,
                             screen: $screen,
                             showATC: $showATC,
                             duoSplitRightPane: $duoSplitRightPane,
@@ -351,6 +352,40 @@ struct RootView: View {
                     .background(Color.black.opacity(0.72), in: Capsule())
                     .overlay(Capsule().stroke(Color(white: 0.25), lineWidth: 1))
                     .padding(metrics.topTrailingOcclusionPadding)
+                }
+
+                // 1-Tap Quick-Launch Offline Trainer pill when disconnected from X-Plane
+                if !session.isLive && !session.isBench && metrics.posture != .compactCover {
+                    VStack {
+                        Spacer()
+                        Button {
+                            bench = true
+                            navigator.release()
+                            link.start(host: host)
+                            CockpitHaptics.modeEngage()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "airplane.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.cyan)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("No X-Plane Connected — Practice Offline")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.white)
+                                    Text("Tap to launch 22 IFR/VFR Scenarios, Live ATIS & Virtual ATC")
+                                        .font(.caption2)
+                                        .foregroundStyle(.cyan)
+                                }
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(Color.black.opacity(0.88), in: Capsule())
+                            .overlay(Capsule().stroke(Color.cyan.opacity(0.65), lineWidth: 1.2))
+                            .shadow(color: .black.opacity(0.6), radius: 10)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 18)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
 
                 NavigatorAlertsHost(navigator: navigator)
@@ -632,6 +667,7 @@ private struct DockedTrainerTopBar: View {
     @ObservedObject var atc: ATCEngine
     let tracker: ApproachTracker
     let link: XPlaneLink
+    let connext: ConnextBridge
     @Binding var screen: Screen
     @Binding var showATC: Bool
     @Binding var duoSplitRightPane: String
@@ -718,6 +754,8 @@ private struct DockedTrainerTopBar: View {
                 SimControlsPopover()
                     .environmentObject(simulator)
                     .environmentObject(link)
+                    .environmentObject(atc)
+                    .environmentObject(connext)
             }
 
             if screen != .atcCoach {
@@ -727,16 +765,20 @@ private struct DockedTrainerTopBar: View {
                     } else {
                         withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
                     }
+                    atc.markATCRead()
                     CockpitHaptics.softkeyTap()
                 } label: {
                     HStack(spacing: 4) {
+                        if atc.hasUnreadATC && !atcActive {
+                            Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        }
                         Image(systemName: atc.isListeningMic ? "mic.fill" : "waveform.and.mic")
                         Text(stepTag).monospacedDigit()
                     }
                     .font(.caption2.bold())
                     .padding(.horizontal, 9).frame(height: 26)
-                    .background(atc.isListeningMic ? Color.red : (atcActive ? Color.green : Color(white: 0.22)), in: Capsule())
-                    .foregroundStyle(atc.isListeningMic ? .white : (atcActive ? .black : .white))
+                    .background(atc.isListeningMic ? Color.red : (atcActive ? Color.green : (atc.hasUnreadATC ? Color.orange.opacity(0.32) : Color(white: 0.22))), in: Capsule())
+                    .foregroundStyle(atc.isListeningMic ? .white : (atcActive ? .black : (atc.hasUnreadATC ? .orange : .white)))
                 }
                 .buttonStyle(.plain)
             }
@@ -815,18 +857,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("X-Plane 12 Host (leave blank for automatic BECN discovery)") {
-                    TextField("Auto-discover or e.g. 192.168.1.20", text: $host)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled()
-                    if let found = discoveredHost {
-                        Button("Use discovered X-Plane at \(found)") { host = found }
-                            .foregroundStyle(.cyan)
-                    }
-                }
                 Section("Standalone Offline Flight Trainer (No X-Plane needed)") {
                     Toggle("Offline Flight Trainer Mode (22 Scenarios + ATC)", isOn: $bench)
-                    Text("Run every instrument (PFD/SVT, MFD/EIS, GTN 650Xi, GFC 500, Radios, GI 275) offline with 22 real FAA flight plans, live ATIS, virtual ATC, and radio-call coaching.")
+                    Text("Run every instrument (PFD/SVT, MFD/EIS, GTN 650Xi, GFC 500, Radios, GI 275) offline with 22 real FAA flight plans, live ATIS, virtual ATC, and EFB copy-by-ear readback practice.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if bench {
@@ -841,7 +874,23 @@ struct SettingsView: View {
                                 Text(mode.rawValue).tag(mode)
                             }
                         }
+                        Picker("Controller Speech Pace", selection: $atc.controllerPace) {
+                            ForEach(ControllerPace.allCases) { p in
+                                Text(p.rawValue).tag(p)
+                            }
+                        }
+                        Toggle("Copy-by-Ear (Mask Clearances for EFB Scratchpad)", isOn: $atc.copyByEarEnabled)
                         Toggle("Voice Mic Readback Check (On-Device)", isOn: $atc.voiceRecognitionEnabled)
+                        Toggle("Proactive ATC Handoffs", isOn: $atc.proactiveHandoffsEnabled)
+                    }
+                }
+                Section("X-Plane 12 Host (leave blank for automatic BECN discovery)") {
+                    TextField("Auto-discover or e.g. 192.168.1.20", text: $host)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                    if let found = discoveredHost {
+                        Button("Use discovered X-Plane at \(found)") { host = found }
+                            .foregroundStyle(.cyan)
                     }
                 }
                 Section("Aircraft Profile (V-speeds, Smart Glide & Fuel)") {

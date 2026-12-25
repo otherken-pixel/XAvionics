@@ -23,15 +23,17 @@ final class Cockpit: ObservableObject {
             guard let self else { return }
             if active {
                 Task { @MainActor in
-                    // Wait briefly if NavDatabase is still finishing initial background load
+                    // Wait for NavDatabase, AirportBook, and RunwayDatabase before building cold-boot scenario
                     var tries = 0
-                    while self.navigator.isLoading && tries < 30 {
+                    while self.navigator.isLoading && tries < 40 {
                         try? await Task.sleep(nanoseconds: 100_000_000)
                         tries += 1
                     }
+                    await self.simulator.ensureDatabasesLoaded()
+                    await self.atc.ensureDatabasesLoaded()
                     guard self.link.isBench else { return }
                     if self.atc.activeScenario == nil {
-                        self.atc.ensureDefaultScenarioLoaded()
+                        await self.atc.ensureDefaultScenarioLoaded()
                     } else {
                         self.simulator.startLoop()
                     }

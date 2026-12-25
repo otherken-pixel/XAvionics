@@ -33,8 +33,10 @@ final class CockpitAudio: ObservableObject {
 
     private func setupEngine() {
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
+        Task.detached(priority: .utility) {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
         #endif
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
@@ -102,18 +104,32 @@ final class CockpitAudio: ObservableObject {
     }
 
     /// Speaks an ATC controller transmission or ATIS broadcast on the dedicated radio voice channel.
-    func speakRadio(_ text: String, pitch: Float = 1.0, rate: Float = 0.53, interrupt: Bool = true) {
-        guard enabled, voiceEnabled else { return }
+    func speakRadio(_ text: String, pitch: Float = 1.0, rate: Float = 0.52, interrupt: Bool = true) {
+        speakRadioSegments([text], pitch: pitch, rate: rate, pauseSeconds: 0, interrupt: interrupt)
+    }
+
+    /// Speaks multi-part clearances (CRAFT, holds, ATIS) with realistic breath pauses between segments
+    /// so pilots can comfortably copy onto an external EFB scratchpad.
+    func speakRadioSegments(_ segments: [String], pitch: Float = 1.0, rate: Float = 0.50,
+                            pauseSeconds: TimeInterval = 0.55, interrupt: Bool = true) {
+        let nonEmpty = segments.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard enabled, voiceEnabled, !nonEmpty.isEmpty else { return }
         if interrupt && radioSpeech.isSpeaking {
             radioSpeech.stopSpeaking(at: .immediate)
         }
         playRadioSquelch(keyDown: false)
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
-        utterance.rate = rate
-        utterance.pitchMultiplier = pitch
-        utterance.volume = 0.90
-        radioSpeech.speak(utterance)
+        let voice = AVSpeechSynthesisVoice(language: "en-US")
+        for (idx, seg) in nonEmpty.enumerated() {
+            let utterance = AVSpeechUtterance(string: seg)
+            utterance.voice = voice
+            utterance.rate = rate
+            utterance.pitchMultiplier = pitch
+            utterance.volume = 0.90
+            if idx < nonEmpty.count - 1 && pauseSeconds > 0 {
+                utterance.postUtteranceDelay = pauseSeconds
+            }
+            radioSpeech.speak(utterance)
+        }
     }
 
     var isRadioSpeaking: Bool { radioSpeech.isSpeaking }

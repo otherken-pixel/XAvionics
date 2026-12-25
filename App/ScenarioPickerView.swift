@@ -9,6 +9,7 @@ struct ScenarioPickerView: View {
 
     @State private var selectedCategory: ScenarioCategory? = nil
     @State private var selectedDifficulty: ScenarioDifficulty? = nil
+    @State private var onlyUncompleted = false
     @State private var searchText = ""
     @State private var startPoint: SimStartPoint = .ramp
     @State private var preloadPlan = true
@@ -32,6 +33,7 @@ struct ScenarioPickerView: View {
         FlightScenario.all.filter { s in
             if let cat = selectedCategory, s.category != cat { return false }
             if let diff = selectedDifficulty, s.difficulty != diff { return false }
+            if onlyUncompleted && atc.completedScenarioGrades[s.id] != nil { return false }
             if !searchText.isEmpty {
                 let q = searchText.uppercased()
                 let hay = "\(s.title) \(s.subtitle) \(s.departure) \(s.destination) \(s.approachName) \(s.skills.joined(separator: " "))".uppercased()
@@ -90,6 +92,11 @@ struct ScenarioPickerView: View {
                     .pickerStyle(.menu)
                 }
                 Spacer()
+                Text("\(atc.completedCount)/\(FlightScenario.all.count) Completed")
+                    .font(.caption2.bold().monospacedDigit())
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.green.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.green)
                 Toggle("Pre-load GTN Route & Approach", isOn: $preloadPlan)
                     .toggleStyle(.switch)
                     .font(.caption)
@@ -104,7 +111,13 @@ struct ScenarioPickerView: View {
     private var categoryFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                filterChip("All (22)", active: selectedCategory == nil) { selectedCategory = nil }
+                filterChip("All (22)", active: selectedCategory == nil && !onlyUncompleted) {
+                    selectedCategory = nil
+                    onlyUncompleted = false
+                }
+                filterChip("Uncompleted", symbol: "circle.dashed", active: onlyUncompleted, tint: .green) {
+                    onlyUncompleted.toggle()
+                }
                 ForEach(ScenarioCategory.allCases) { cat in
                     filterChip(cat.rawValue, symbol: cat.symbol, active: selectedCategory == cat) {
                         selectedCategory = (selectedCategory == cat) ? nil : cat
@@ -173,6 +186,12 @@ struct ScenarioPickerView: View {
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.green, in: Capsule())
                                 .foregroundStyle(.black)
+                        } else if let grade = atc.completedScenarioGrades[s.id] {
+                            Label(grade.contains("SHARP") ? "SHARP" : "DONE", systemImage: "checkmark.seal.fill")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.green.opacity(0.22), in: Capsule())
+                                .foregroundStyle(.green)
                         }
                     }
                     Text(s.title).font(.headline)

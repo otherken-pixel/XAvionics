@@ -85,6 +85,23 @@ final class FlightSimulator: ObservableObject {
     @Published var activeRunwayName: String = "02"
     @Published var destRunwayName: String = "02"
     @Published var cruiseAltitudeFt: Double = 5000
+    @Published var assistedTouchdown: Bool = {
+        UserDefaults.standard.object(forKey: "simAssistedTouchdown") == nil
+            ? true : UserDefaults.standard.bool(forKey: "simAssistedTouchdown")
+    }() {
+        didSet { UserDefaults.standard.set(assistedTouchdown, forKey: "simAssistedTouchdown") }
+    }
+    @Published private(set) var isInIMC: Bool = false
+    @Published private(set) var visibilityBanner: String = "VMC"
+    @Published private(set) var distanceToDestinationNM: Double = 0
+    @Published private(set) var distanceFromDepartureNM: Double = 0
+
+    /// True geometric altitude MSL in feet (internal physics); `.altitude` reflects baro setting offset!
+    private var trueAltitudeFt: Double = 666
+    private var wasAPOn: Bool = false
+    private var dbLoadTask: Task<Void, Never>?
+    private(set) var runways: RunwayDatabase = .empty
+    private(set) var book: AirportBook = AirportBook()
 
     private var depAirportPoint = GeoPoint(lat: 34.9878, lon: -81.0572)
     private var depFieldElevFt: Double = 666
@@ -98,8 +115,6 @@ final class FlightSimulator: ObservableObject {
     private var timer: Timer?
     private weak var link: XPlaneLink?
     private weak var navigator: Navigator?
-    private var runways: RunwayDatabase = .empty
-    private var book: AirportBook = AirportBook()
     private var databasesLoaded = false
 
     private struct SimTarget {
@@ -120,13 +135,30 @@ final class FlightSimulator: ObservableObject {
         self.navigator = navigator
         if !databasesLoaded {
             databasesLoaded = true
-            Task {
+            dbLoadTask = Task {
                 async let r = Task.detached { RunwayDatabase.load() }.value
                 async let b = Task.detached { AirportBook.load() }.value
                 self.runways = await r
                 self.book = await b
             }
         }
+    }
+
+    /// Awaits initial background loading of RunwayDatabase & AirportBook so cold-boot scenarios never see empty data.
+    func ensureDatabasesLoaded() async {
+        if let task = dbLoadTask {
+            await task.value
+        } else if runways.byAirport.isEmpty {
+            async let r = Task.detached { RunwayDatabase.load() }.value
+            async let b = Task.detached { AirportBook.load() }.value
+            self.runways = await r
+            self.book = await b
+        }
+    }
+
+    /// Converts true geometric altitude MSL to indicated barometric altitude based on PFD baro vs local altimeter.
+    nonisolated static func indicatedAltitude(trueAltFt: Double, baroInHg: Double, localAltimeterInHg: Double) -> Double {
+        trueAltFt + (baroInHg - localAltimeterInHg) * 1000.0
     }
 
     /// Rough CONUS/North-America magnetic variation in degrees east (true = mag + variation).
@@ -469,17 +501,20 @@ final class FlightSimulator: ObservableObject {
             if let fafIdx = navigator?.plan.firstIndex(where: { $0.leg?.role == .faf }) {
                 navigator?.activateLeg(fafIdx)
             }
-            engageCruiseAP(navMode: true)
+            engageCruiseAP(navMode: false)
+            link.setOfflineValue(.headingMode, 0)
             link.setOfflineValue(.approachMode, 1)
             link.setOfflineValue(.glideslopeMode, 1)
         }
 
-        // Update engine temps & radio nav immediately
-        updateEngineTelemetry(dt: 0.05, ias: link.values[.airspeed] ?? 0, alt: link.values[.altitude] ?? depFieldElevFt)
+        // Update engine temps, IMC status & radio nav immediately
+        let curPos = GeoPoint(lat: link.values[.latitude] ?? depAirportPoint.lat, lon: link.values[.longitude] ?? depAirportPoint.lon)
+        updateWeatherAndDistances(pos: curPos, trueAltFt: trueAltitudeFt, groundFt: groundElevationFt(at: curPos))
+        updateEngineTelemetry(dt: 0.05, ias: link.values[.airspeed] ?? 0, alt: trueAltitudeFt)
         updateSimulatedNavRadios(
-            pos: GeoPoint(lat: link.values[.latitude] ?? depAirportPoint.lat, lon: link.values[.longitude] ?? depAirportPoint.lon),
-            alt: link.values[.altitude] ?? depFieldElevFt,
-            magVar: Self.magneticVariation(lat: link.values[.latitude] ?? depAirportPoint.lat, lon: link.values[.longitude] ?? depAirportPoint.lon)
+            pos: curPos,
+            alt: trueAltitudeFt,
+            magVar: Self.magneticVariation(lat: curPos.lat, lon: curPos.lon)
         )
         link.syncOfflineNow()
     }
@@ -487,7 +522,18 @@ final class FlightSimulator: ObservableObject {
     // MARK: - 20 Hz Simulation Tick
 
     func step(dt rawDt: Double) {
-        guard let link, link.isBench, !isPaused else { return }
+        guard let link, link.isBench else { return }
+
+        // Even while paused, keep indicated altitude responsive when the pilot turns the PFD Baro knob!
+        if isPaused {
+            let baro = link.values[.baro] ?? weather.altimeterInHg
+            let ind = Self.indicatedAltitude(trueAltFt: trueAltitudeFt, baroInHg: baro, localAltimeterInHg: weather.altimeterInHg)
+            if abs((link.values[.altitude] ?? ind) - ind) > 0.5 {
+                link.setOfflineValue(.altitude, ind)
+                link.syncOfflineNow()
+            }
+            return
+        }
 
         // Auto step-down simRate to 1x during takeoff, landing, or final approach below 3,000 ft AGL
         let currentAgl = link.values[.radioAltitude] ?? 0
@@ -504,8 +550,10 @@ final class FlightSimulator: ObservableObject {
 
         // Determine current ground elevation (blend departure/destination or DEM)
         let localGroundFt = groundElevationFt(at: pos)
+        let baro = link.values[.baro] ?? weather.altimeterInHg
 
-        var alt = link.values[.altitude] ?? localGroundFt
+        var alt = trueAltitudeFt
+        var indicatedAlt = Self.indicatedAltitude(trueAltFt: alt, baroInHg: baro, localAltimeterInHg: weather.altimeterInHg)
         var hdg = link.values[.heading] ?? normalized(depRunwayHeadingTrue - magVar)
         var ias = link.values[.airspeed] ?? 0
         var roll = link.values[.roll] ?? 0
@@ -528,6 +576,12 @@ final class FlightSimulator: ObservableObject {
         link.setOfflineValue(.airTemp, Double(weather.tempC) - (agl / 1000.0) * 2.0)
 
         let apOn = (link.values[.autopilot] ?? 0) >= 1 && (link.values[.failServo] ?? 0) < 6
+        // Smooth attitude trim-sync on AP disconnect so the airplane never jolts level at minimums!
+        if wasAPOn && !apOn && !phase.isOnGround {
+            handFlyPitchDeg = max(-10, min(15, pitch))
+            handFlyRollDeg = max(-30, min(30, roll))
+        }
+        wasAPOn = apOn
 
         switch phase {
         case .ramp:
@@ -649,7 +703,10 @@ final class FlightSimulator: ObservableObject {
                     overridePitch = 7.5
                     targetVS = 850
                     targetIAS = Double(profile.vy)
-                    if altSel > alt + 100 && abs(altSel - alt) < 80 {
+                    if altSel > indicatedAlt + 100 {
+                        link.setOfflineValue(.altitudeMode, 1) // ALTS armed
+                    }
+                    if abs(altSel - indicatedAlt) < 80 && altSel >= indicatedAlt - 20 {
                         link.setOfflineValue(.togaStatus, 0)
                         link.setOfflineValue(.altitudeMode, 2)
                         link.setOfflineValue(.altitudeHoldFt, altSel)
@@ -664,7 +721,12 @@ final class FlightSimulator: ObservableObject {
                     phase = .approach
                 } else if (link.values[.vsMode] ?? 0) >= 2 {
                     targetVS = link.values[.selectedVerticalSpeed] ?? 0
-                    if abs(altSel - alt) < 75 && (altSel - alt) * targetVS > 0 {
+                    let towardAltSel = (altSel - indicatedAlt) * targetVS > 0
+                    let nearFromVnav = abs(altSel - indicatedAlt) < 80 && abs(targetVS) < 50
+                    if towardAltSel || nearFromVnav {
+                        link.setOfflineValue(.altitudeMode, 1) // Arm white ALTS on PFD FMA!
+                    }
+                    if abs(altSel - indicatedAlt) < 75 && (towardAltSel || nearFromVnav) {
                         link.setOfflineValue(.vsMode, 0)
                         link.setOfflineValue(.altitudeMode, 2)
                         link.setOfflineValue(.altitudeHoldFt, altSel)
@@ -673,14 +735,16 @@ final class FlightSimulator: ObservableObject {
                     }
                 } else if (link.values[.speedMode] ?? 0) >= 2 {
                     targetIAS = link.values[.selectedAirspeed] ?? Double(profile.vy)
-                    if altSel > alt + 50 {
+                    if altSel > indicatedAlt + 50 {
                         targetVS = max(250, 950 * throttle)
-                    } else if altSel < alt - 50 {
+                        link.setOfflineValue(.altitudeMode, 1)
+                    } else if altSel < indicatedAlt - 50 {
                         targetVS = -650
+                        link.setOfflineValue(.altitudeMode, 1)
                     } else {
                         targetVS = 0
                     }
-                    if abs(altSel - alt) < 75 {
+                    if abs(altSel - indicatedAlt) < 75 {
                         link.setOfflineValue(.speedMode, 0)
                         link.setOfflineValue(.altitudeMode, 2)
                         link.setOfflineValue(.altitudeHoldFt, altSel)
@@ -689,15 +753,25 @@ final class FlightSimulator: ObservableObject {
                     }
                 } else if (link.values[.altitudeMode] ?? 0) >= 2 {
                     let held = link.values[.altitudeHoldFt] ?? altSel
-                    targetVS = max(-500, min(500, (held - alt) * 2.5))
+                    targetVS = max(-500, min(500, (held - indicatedAlt) * 2.5))
                 } else {
                     targetVS = handFlyPitchDeg * 160.0
                 }
             } else {
-                // Hand-fly (AP off): gentle assisted climb if fresh off takeoff, otherwise obeys handFlyPitchDeg
-                if phase == .climb && handFlyPitchDeg == 0 && throttle > 0.75 && alt < altSel {
+                // Hand-fly (AP off)
+                if (link.values[.togaStatus] ?? 0) >= 1 {
+                    overridePitch = 7.5
+                    targetVS = 850
+                    targetIAS = Double(profile.vy)
+                } else if phase == .climb && handFlyPitchDeg == 0 && throttle > 0.75 && indicatedAlt < altSel {
                     targetVS = 750
                     targetIAS = Double(profile.vy)
+                } else if assistedTouchdown && phase == .approach && agl < 700 && handFlyPitchDeg <= 1.5 {
+                    // Assisted stabilized final descent to touchdown when AP disconnected at minimums without a yoke
+                    let nomFpm = -max(ias, 80) * 5.0
+                    let vDots = (link.values[.hasVertical] ?? 0) >= 1 ? (link.values[.verticalDots] ?? 0) : 0
+                    targetVS = max(-900, min(-220, nomFpm - vDots * 220.0))
+                    targetIAS = Double(profile.vref)
                 } else {
                     overridePitch = handFlyPitchDeg
                     targetVS = handFlyPitchDeg * 180.0
@@ -768,10 +842,12 @@ final class FlightSimulator: ObservableObject {
             lon = nextPos.lon
         }
 
+        trueAltitudeFt = alt
+        indicatedAlt = Self.indicatedAltitude(trueAltFt: alt, baroInHg: baro, localAltimeterInHg: weather.altimeterInHg)
         let trackMag = normalized(trackTrue - magVar)
         link.setOfflineValue(.latitude, lat)
         link.setOfflineValue(.longitude, lon)
-        link.setOfflineValue(.altitude, alt)
+        link.setOfflineValue(.altitude, indicatedAlt)
         link.setOfflineValue(.elevation, alt * 0.3048)
         link.setOfflineValue(.radioAltitude, max(0, alt - localGroundFt))
         link.setOfflineValue(.heading, hdg)
@@ -788,10 +864,36 @@ final class FlightSimulator: ObservableObject {
         link.setOfflineValue(.directorRoll, targetBank)
         link.setOfflineValue(.turnRate, turnRateDegSec)
 
+        updateWeatherAndDistances(pos: GeoPoint(lat: lat, lon: lon), trueAltFt: alt, groundFt: localGroundFt)
         updateEngineTelemetry(dt: dt, ias: ias, alt: alt)
         stepTraffic(dt: dt)
         link.evaluateOfflineProtections()
         link.syncOfflineThrottled()
+    }
+
+    private func updateWeatherAndDistances(pos: GeoPoint, trueAltFt: Double, groundFt: Double) {
+        let dDest = pos.distance(to: destAirportPoint)
+        let dDep = pos.distance(to: depAirportPoint)
+        if abs(dDest - distanceToDestinationNM) > 0.2 { distanceToDestinationNM = dDest }
+        if abs(dDep - distanceFromDepartureNM) > 0.2 { distanceFromDepartureNM = dDep }
+
+        let agl = max(0, trueAltFt - groundFt)
+        if let ceil = weather.ceilingFtAGL {
+            let inCloud = agl >= Double(ceil)
+            let banner: String
+            if inCloud {
+                banner = String(format: "IMC · OVC %d · %.1f SM", ceil, weather.visibilitySM)
+            } else if weather.visibilitySM < 1.0 {
+                banner = String(format: "FOG · VIS %.1f SM (NO RUNWAY)", weather.visibilitySM)
+            } else {
+                banner = "BREAKOUT · RUNWAY IN SIGHT"
+            }
+            if isInIMC != (inCloud || weather.visibilitySM < 1.0) { isInIMC = inCloud || weather.visibilitySM < 1.0 }
+            if visibilityBanner != banner { visibilityBanner = banner }
+        } else {
+            if isInIMC { isInIMC = false }
+            if visibilityBanner != "VMC" { visibilityBanner = "VMC" }
+        }
     }
 
     // MARK: - GFC 500 Armed -> Captured Logic
@@ -938,42 +1040,53 @@ final class FlightSimulator: ObservableObject {
         guard freq >= 10800 && freq <= 11795 else { return nil }
         let isLocFreq = freq < 11200 && (freq / 10) % 2 == 1
 
-        // 1. Check loaded approach localizer or destination runway localizer
+        // 1. Check loaded approach localizer OR any nearby US localizer in NavDatabase (works without pre-loaded GTN approach!)
         if isLocFreq {
             let loadedLoc = navigator?.loadedLocalizer
             let matchLoaded = loadedLoc?.frequency == freq
-            if matchLoaded || (destRunwayThreshold != nil) {
-                let threshold: GeoPoint
-                let finalMag: Double
-                let fieldElev: Double
-                if matchLoaded,
-                   let mapLeg = navigator?.plan.first(where: { $0.leg?.role == .map }),
-                   let fafLeg = navigator?.plan.first(where: { $0.leg?.role == .faf }) {
-                    threshold = mapLeg.point
-                    finalMag = loadedLoc?.course ?? normalized(fafLeg.point.bearing(to: mapLeg.point) - magVar)
-                    fieldElev = (mapLeg.leg?.altitude ?? (destFieldElevFt + 50)) - 50
-                } else if matchLoaded, let thresh = destRunwayThreshold, let rwyHdgTrue = destRunwayHeadingTrue {
-                    threshold = thresh
-                    finalMag = loadedLoc?.course ?? normalized(rwyHdgTrue - magVar)
-                    fieldElev = destFieldElevFt
+            var resolved: (threshold: GeoPoint, finalMag: Double, fieldElev: Double)? = nil
+
+            if matchLoaded,
+               let mapLeg = navigator?.plan.first(where: { $0.leg?.role == .map }),
+               let fafLeg = navigator?.plan.first(where: { $0.leg?.role == .faf }) {
+                let crs = loadedLoc?.course ?? normalized(fafLeg.point.bearing(to: mapLeg.point) - magVar)
+                let elev = (mapLeg.leg?.altitude ?? (destFieldElevFt + 50)) - 50
+                resolved = (mapLeg.point, crs, elev)
+            } else if matchLoaded, let thresh = destRunwayThreshold, let rwyHdgTrue = destRunwayHeadingTrue {
+                let crs = loadedLoc?.course ?? normalized(rwyHdgTrue - magVar)
+                resolved = (thresh, crs, destFieldElevFt)
+            } else if let locWp = navigator?.database.nearestLocalizer(frequency: freq, near: pos, radius: 28.0) {
+                // Match localizer antenna to its runway in RunwayDatabase (antenna sits beyond the departure end)
+                let nearbyRwys = runways.nearby(locWp.point, radiusNM: 4.0)
+                if let bestRwy = nearbyRwys.min(by: {
+                    min($0.p1.distance(to: locWp.point), $0.p2.distance(to: locWp.point))
+                    < min($1.p1.distance(to: locWp.point), $1.p2.distance(to: locWp.point))
+                }) {
+                    let d1 = bestRwy.p1.distance(to: locWp.point)
+                    let d2 = bestRwy.p2.distance(to: locWp.point)
+                    let threshold = d1 > d2 ? bestRwy.p1 : bestRwy.p2
+                    let farEnd = d1 > d2 ? bestRwy.p2 : bestRwy.p1
+                    let crsTrue = threshold.bearing(to: farEnd)
+                    resolved = (threshold, normalized(crsTrue - magVar), bestRwy.elevationFt)
                 } else {
-                    return nil
+                    resolved = (locWp.point, obsMag, destFieldElevFt)
                 }
-                let dist = pos.distance(to: threshold)
+            }
+
+            if let r = resolved {
+                let dist = pos.distance(to: r.threshold)
                 guard dist <= 28.0 else { return nil }
-                let finalTrue = normalized(finalMag + magVar)
-                let trk = pos.track(to: threshold, inbound: finalTrue)
-                // Localizer angular width: ±2.5° = full scale (2.5 dots), antenna ~1.0 NM beyond threshold
+                let finalTrue = normalized(r.finalMag + magVar)
+                let trk = pos.track(to: r.threshold, inbound: finalTrue)
                 let antDist = max(0.3, trk.remaining + 1.0)
                 let angDeg = atan2(-trk.cross, antDist).degrees
-                let hdef = max(-2.5, min(2.5, angDeg / 1.0)) // 1° per dot -> 2.5° full scale
-                // 3.0° glideslope, ±0.7° full scale (2.5 dots)
+                let hdef = max(-2.5, min(2.5, angDeg / 1.0))
                 let distFt = max(300.0, trk.remaining * 6076.12)
-                let gsPathFt = fieldElev + 50.0 + distFt * tan(3.0.radians)
+                let gsPathFt = r.fieldElev + 50.0 + distFt * tan(3.0.radians)
                 let gsAngErr = atan2(alt - gsPathFt, distFt).degrees
                 let vdef = max(-2.5, min(2.5, (gsAngErr / 0.7) * 2.5))
                 let hasGs = trk.remaining > 0 && trk.remaining < 18.0 && abs(angDeg) < 12.0
-                let brgMag = normalized(pos.bearing(to: threshold) - magVar)
+                let brgMag = normalized(pos.bearing(to: r.threshold) - magVar)
                 return RadioNavSignal(
                     received: true,
                     hdefDots: hdef,
@@ -983,7 +1096,7 @@ final class FlightSimulator: ObservableObject {
                     dmeDist: dist,
                     bearingMag: brgMag,
                     fromTo: trk.remaining >= 0 ? 1 : 2,
-                    courseMag: finalMag,
+                    courseMag: r.finalMag,
                     isLocalizer: true,
                     distToThresholdNM: trk.remaining
                 )
@@ -1191,12 +1304,15 @@ final class FlightSimulator: ObservableObject {
     private func applyPosition(_ point: GeoPoint, altFt: Double, fieldElevFt: Double,
                                magHeading: Double, ias: Double, vs: Double, pitch: Double, roll: Double) {
         guard let link else { return }
+        trueAltitudeFt = altFt
+        let baro = link.values[.baro] ?? weather.altimeterInHg
+        let indicated = Self.indicatedAltitude(trueAltFt: altFt, baroInHg: baro, localAltimeterInHg: weather.altimeterInHg)
         let magVar = Self.magneticVariation(lat: point.lat, lon: point.lon)
         let trueHdg = normalized(magHeading + magVar)
         let tas = ias * (1.0 + max(0, altFt) * 0.00002)
         link.setOfflineValue(.latitude, point.lat)
         link.setOfflineValue(.longitude, point.lon)
-        link.setOfflineValue(.altitude, altFt)
+        link.setOfflineValue(.altitude, indicated)
         link.setOfflineValue(.elevation, altFt * 0.3048)
         link.setOfflineValue(.radioAltitude, max(0, altFt - fieldElevFt))
         link.setOfflineValue(.heading, magHeading)

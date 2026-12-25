@@ -13,8 +13,33 @@ enum RadioCoachMode: String, CaseIterable, Identifiable, Codable {
     var detail: String {
         switch self {
         case .guided: return "Full FAA phraseology script & frequency hints"
-        case .prompted: return "Situation cue only (tap Peek for script)"
-        case .checkride: return "No hints — look up freqs, listen & execute"
+        case .prompted: return "Copy-by-ear cues (tap Peek/Reveal if stuck)"
+        case .checkride: return "No hints — look up freqs, copy on EFB & execute"
+        }
+    }
+}
+
+/// Controller delivery speed for copying onto an external EFB scratchpad.
+enum ControllerPace: String, CaseIterable, Identifiable, Codable {
+    case slow = "Slow"
+    case normal = "Normal"
+    case brisk = "Brisk"
+
+    var id: String { rawValue }
+
+    var speechRate: Float {
+        switch self {
+        case .slow: return 0.45
+        case .normal: return 0.51
+        case .brisk: return 0.56
+        }
+    }
+
+    var segmentPauseSeconds: TimeInterval {
+        switch self {
+        case .slow: return 0.85
+        case .normal: return 0.55
+        case .brisk: return 0.30
         }
     }
 }
@@ -61,8 +86,16 @@ struct ATCStep: Identifiable, Equatable {
     let situationCue: String
     let pilotInitialScript: String
     let atcResponse: String
+    /// Segmented clearance chunks spoken with brief pauses so pilots can copy onto an external EFB scratchpad.
+    var clearanceSegments: [String] = []
+    /// Concise numbers-only repeat (altitudes, heading, frequency, squawk, runway) for "Say Again Numbers".
+    var numbersSummary: String? = nil
+    /// Spoken ATC confirmation when readback is correct.
+    var readbackConfirmSpeech: String? = nil
+    /// If true, transcript masks ATC clearance text in Copy-by-Ear mode until read back (or manually revealed).
+    var maskClearanceText: Bool = false
     let pilotReadbackScript: String?
-    /// Key tokens checked during voice readback (e.g. ["4512", "3000", "270", "bravo"]).
+    /// Key tokens checked during voice readback (e.g. ["4512", "3000", "270", "120.050"]).
     let readbackKeywords: [String]
     /// If true, step is complete once the initial call is made (no readback exchange needed, e.g., CTAF or ATIS).
     let singleTransmission: Bool
@@ -73,6 +106,10 @@ struct ATCStep: Identifiable, Equatable {
 
     var frequencyMHz: String {
         String(format: "%.3f", Double(frequencyKhz) / 1000.0)
+    }
+
+    var effectiveSegments: [String] {
+        clearanceSegments.isEmpty ? (atcResponse.isEmpty ? [] : [atcResponse]) : clearanceSegments
     }
 }
 
@@ -85,6 +122,8 @@ struct RadioTranscriptEntry: Identifiable, Equatable {
     let station: String
     let text: String
     let badge: String?
+    var isMasked: Bool = false
+    var stepID: String? = nil
 }
 
 /// Post-flight Radio & Procedural Debrief report shown alongside ApproachTracker.
@@ -104,7 +143,7 @@ struct MissionDebriefReport: Identifiable {
 }
 
 /// Virtual ATC controller, real-frequency ATIS broadcaster, live cockpit-action step verifier,
-/// and optional on-device Speech Recognition readback grader.
+/// external-EFB Copy-by-Ear clearance trainer, and optional on-device Speech Recognition readback grader.
 @MainActor
 final class ATCEngine: ObservableObject {
     @Published var activeScenario: FlightScenario? = nil
@@ -114,12 +153,55 @@ final class ATCEngine: ObservableObject {
     @Published var transcript: [RadioTranscriptEntry] = []
     @Published var debriefReports: [MissionDebriefReport] = []
 
+    /// Persisted best grade per scenario ID so ScenarioPickerView shows completion badges (`X/22 Completed`).
+    @Published private(set) var completedScenarioGrades: [String: String] = {
+        (UserDefaults.standard.dictionary(forKey: "completedScenarioGrades") as? [String: String]) ?? [:]
+    }()
+
     @Published var coachMode: RadioCoachMode = {
         if let raw = UserDefaults.standard.string(forKey: "radioCoachMode"),
            let mode = RadioCoachMode(rawValue: raw) { return mode }
         return .guided
     }() {
-        didSet { UserDefaults.standard.set(coachMode.rawValue, forKey: "radioCoachMode") }
+        didSet {
+            UserDefaults.standard.set(coachMode.rawValue, forKey: "radioCoachMode")
+            // Default Copy-by-Ear ON for Prompted & Checkride, OFF for Guided (user can override anytime)
+            copyByEarEnabled = (coachMode != .guided)
+        }
+    }
+
+    @Published var controllerPace: ControllerPace = {
+        if let raw = UserDefaults.standard.string(forKey: "atcControllerPace"),
+           let pace = ControllerPace(rawValue: raw) { return pace }
+        return .normal
+    }() {
+        didSet { UserDefaults.standard.set(controllerPace.rawValue, forKey: "atcControllerPace") }
+    }
+
+    /// Masks ATC clearance text until read back (or tapped to reveal) so pilots copy onto their own EFB scratchpad by ear.
+    @Published var copyByEarEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "atcCopyByEar") != nil {
+            return UserDefaults.standard.bool(forKey: "atcCopyByEar")
+        }
+        let modeRaw = UserDefaults.standard.string(forKey: "radioCoachMode") ?? RadioCoachMode.guided.rawValue
+        return modeRaw != RadioCoachMode.guided.rawValue
+    }() {
+        didSet { UserDefaults.standard.set(copyByEarEnabled, forKey: "atcCopyByEar") }
+    }
+
+    /// Optional auto-pause when an airborne clearance (hold / vectors / approach) is spoken so you can jot on your EFB.
+    @Published var autoPauseWhileCopying: Bool = {
+        UserDefaults.standard.bool(forKey: "atcAutoPauseCopying")
+    }() {
+        didSet { UserDefaults.standard.set(autoPauseWhileCopying, forKey: "atcAutoPauseCopying") }
+    }
+
+    /// When ON, ATC proactively initiates handoffs at real flight milestones (climbout, arrival, final, landing rollout).
+    @Published var proactiveHandoffsEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "atcProactiveHandoffs") == nil
+            ? true : UserDefaults.standard.bool(forKey: "atcProactiveHandoffs")
+    }() {
+        didSet { UserDefaults.standard.set(proactiveHandoffsEnabled, forKey: "atcProactiveHandoffs") }
     }
 
     @Published var tailNumber: String = {
@@ -135,19 +217,29 @@ final class ATCEngine: ObservableObject {
     }
 
     @Published var isListeningMic: Bool = false
+    @Published var micInputLevel: Float = 0.0
     @Published var liveSpokenText: String = ""
     @Published var lastReadbackEvaluation: (matched: [String], missed: [String])? = nil
+    @Published var needsReadbackCorrection: Bool = false
+    /// In silent (non-mic) Copy-by-Ear mode, lets pilot read back from their EFB notes then compare against exact ATC text.
+    @Published var awaitingScratchpadSelfCheck: Bool = false
     @Published var frequencyWarning: String? = nil
     @Published var activeATISStation: String? = nil
     @Published var copiedDepartureATIS: Bool = false
     @Published var copiedDestinationATIS: Bool = false
     @Published var missionComplete: Bool = false
+    @Published var hasUnreadATC: Bool = false
 
     // Telemetry / scoring counters
     private var wrongFreqAttempts = 0
     private var readbackChecksTotal = 0
     private var readbackChecksMatched = 0
     private var eventTriggered = false
+    private var missedPromptTriggered = false
+    private var firedHandoffs: Set<String> = []
+    private var scenarioLoadedAt: Date = Date()
+    private var lastPreloadSetting: Bool = true
+    private var lastStartPoint: SimStartPoint = .ramp
 
     private weak var link: XPlaneLink?
     private weak var navigator: Navigator?
@@ -155,6 +247,7 @@ final class ATCEngine: ObservableObject {
     private var book: AirportBook = AirportBook()
     private var runways: RunwayDatabase = .empty
     private var databasesLoaded = false
+    private var dbLoadTask: Task<Void, Never>?
 
     private var monitorTimer: Timer?
     private var lastATISSpokenAt: Date = .distantPast
@@ -182,20 +275,41 @@ final class ATCEngine: ObservableObject {
         return "Cirrus \(Self.phoneticDigits(suffix))"
     }
 
+    var completedCount: Int {
+        FlightScenario.all.filter { completedScenarioGrades[$0.id] != nil }.count
+    }
+
     func attach(link: XPlaneLink, navigator: Navigator, simulator: FlightSimulator) {
         self.link = link
         self.navigator = navigator
         self.simulator = simulator
         if !databasesLoaded {
             databasesLoaded = true
-            Task {
+            dbLoadTask = Task {
+                await simulator.ensureDatabasesLoaded()
+                self.book = simulator.book.entries.isEmpty ? await Task.detached { AirportBook.load() }.value : simulator.book
+                self.runways = simulator.runways.byAirport.isEmpty ? await Task.detached { RunwayDatabase.load() }.value : simulator.runways
+            }
+        }
+        startMonitor()
+    }
+
+    /// Awaits AirportBook & RunwayDatabase so initial cold-boot scenarios never build with empty airport frequencies.
+    func ensureDatabasesLoaded() async {
+        if let task = dbLoadTask {
+            await task.value
+        } else if book.entries.isEmpty {
+            await simulator?.ensureDatabasesLoaded()
+            if let sim = simulator, !sim.book.entries.isEmpty {
+                self.book = sim.book
+                self.runways = sim.runways
+            } else {
                 async let b = Task.detached { AirportBook.load() }.value
                 async let r = Task.detached { RunwayDatabase.load() }.value
                 self.book = await b
                 self.runways = await r
             }
         }
-        startMonitor()
     }
 
     func startMonitor() {
@@ -211,21 +325,35 @@ final class ATCEngine: ObservableObject {
         activeATISStation = nil
     }
 
-    // MARK: - Load & Initialize Scenario
+    func markATCRead() {
+        if hasUnreadATC { hasUnreadATC = false }
+    }
+
+    // MARK: - Load, Restart & Reposition Sync
 
     func loadScenario(_ scenario: FlightScenario, startPoint: SimStartPoint = .ramp, preloadPlan: Bool = true) {
         stopAll()
         activeScenario = scenario
+        lastPreloadSetting = preloadPlan
+        lastStartPoint = startPoint
+        UserDefaults.standard.set(scenario.id, forKey: "lastPracticeScenarioID")
+
         transcript = []
         lastReadbackEvaluation = nil
+        needsReadbackCorrection = false
+        awaitingScratchpadSelfCheck = false
         frequencyWarning = nil
         copiedDepartureATIS = (startPoint != .ramp)
         copiedDestinationATIS = false
         missionComplete = false
+        hasUnreadATC = false
         wrongFreqAttempts = 0
         readbackChecksTotal = 0
         readbackChecksMatched = 0
         eventTriggered = false
+        missedPromptTriggered = false
+        firedHandoffs = []
+        scenarioLoadedAt = Date()
 
         let navDB = navigator?.database ?? .none
         let built = scenario.buildWaypoints(database: navDB, includeApproach: preloadPlan)
@@ -236,7 +364,6 @@ final class ATCEngine: ObservableObject {
             UserDefaults.standard.set(scenario.destination, forKey: "destination")
         }
 
-        // Configure Cold Temp Comp defaults cleanly
         if case .coldTempComp(let tempC) = scenario.event {
             navigator?.destTempC = Double(tempC)
         } else {
@@ -247,8 +374,12 @@ final class ATCEngine: ObservableObject {
         // Resolve real frequencies from AirportBook
         depAtisKhz = lookupFreq(airport: scenario.departure, codes: ["ATIS"])
         dstAtisKhz = lookupFreq(airport: scenario.destination, codes: ["ATIS"])
-        let initCom1 = depAtisKhz ?? lookupFreq(airport: scenario.departure, codes: ["UNICOM", "CLNC", "GND"]) ?? 123050
-        let stbyCom1 = lookupFreq(airport: scenario.departure, codes: ["CLNC", "GND", "TWR", "APP", "UNICOM"], excluding: initCom1) ?? 121900
+        steps = buildSteps(for: scenario)
+        currentStepIndex = initialStepIndex(for: startPoint, in: steps)
+
+        let firstFreq = currentStep?.frequencyKhz ?? depAtisKhz ?? lookupFreq(airport: scenario.departure, codes: ["UNICOM", "CLNC", "GND"]) ?? 123050
+        let nextFreq = steps.indices.contains(currentStepIndex + 1) ? steps[currentStepIndex + 1].frequencyKhz
+            : (lookupFreq(airport: scenario.departure, codes: ["CLNC", "GND", "TWR", "APP", "UNICOM"], excluding: firstFreq) ?? 121900)
 
         simulator?.configureFlight(
             departure: scenario.departure,
@@ -258,8 +389,8 @@ final class ATCEngine: ObservableObject {
             cruiseAltFt: scenario.cruiseAltitudeFt,
             weather: scenario.weather,
             startPoint: startPoint,
-            initialCom1Khz: initCom1,
-            standbyCom1Khz: stbyCom1,
+            initialCom1Khz: firstFreq,
+            standbyCom1Khz: nextFreq,
             initialNav1Khz: built.localizerKhz ?? 11090,
             squawk: startPoint == .ramp ? 1200 : scenario.assignedSquawk,
             database: navDB,
@@ -267,8 +398,6 @@ final class ATCEngine: ObservableObject {
             airportBook: book.entries.isEmpty ? nil : book
         )
 
-        steps = buildSteps(for: scenario)
-        currentStepIndex = initialStepIndex(for: startPoint, in: steps)
         // Mark prior steps completed if jumping straight to mid-flight
         for i in 0..<currentStepIndex where steps.indices.contains(i) {
             steps[i].completed = true
@@ -281,21 +410,75 @@ final class ATCEngine: ObservableObject {
         refreshLiveChecks()
     }
 
-    /// Ensures a default scenario is ready whenever Offline Mode turns on with none loaded yet.
-    func ensureDefaultScenarioLoaded() {
+    /// Repositions the aircraft AND keeps ATC step, squawk, baro, and standby frequency synced!
+    func repositionAndSync(to start: SimStartPoint) {
+        guard let scenario = activeScenario else {
+            simulator?.reposition(to: start)
+            return
+        }
+        stopAll()
+        lastStartPoint = start
+        scenarioLoadedAt = Date()
+        eventTriggered = false
+        missedPromptTriggered = false
+        needsReadbackCorrection = false
+        awaitingScratchpadSelfCheck = false
+        lastReadbackEvaluation = nil
+        frequencyWarning = nil
+        missionComplete = false
+
+        simulator?.reposition(to: start)
+        if let link {
+            link.set(.squawk, to: Double(start == .ramp ? 1200 : scenario.assignedSquawk))
+        }
+
+        let targetIdx = initialStepIndex(for: start, in: steps)
+        currentStepIndex = targetIdx
+        for i in steps.indices {
+            let done = i < targetIdx
+            steps[i].completed = done
+            steps[i].initialTransmitted = done
+            steps[i].atcSpoken = done
+            steps[i].readbackCompleted = done
+        }
+
+        if let link, let step = currentStep {
+            link.set(.com1Active, to: Double(step.frequencyKhz))
+            if steps.indices.contains(currentStepIndex + 1) {
+                link.set(.com1Standby, to: Double(steps[currentStepIndex + 1].frequencyKhz))
+            }
+        }
+        appendLog(.coach, station: "REPOSITION", text: "Repositioned to \(start.rawValue) — ATC synced to Step \(currentStepIndex + 1): \(currentStep?.title ?? "Ready").", badge: "SYNC")
+        refreshLiveChecks()
+    }
+
+    /// Restarts the active scenario cleanly (great for repeating an approach or full flight).
+    func restartCurrentScenario(at startPoint: SimStartPoint? = nil) {
+        guard let scenario = activeScenario else { return }
+        loadScenario(scenario, startPoint: startPoint ?? lastStartPoint, preloadPlan: lastPreloadSetting)
+    }
+
+    /// Ensures a scenario is ready whenever Offline Mode turns on — resumes last flown scenario if saved!
+    func ensureDefaultScenarioLoaded() async {
+        await ensureDatabasesLoaded()
         guard activeScenario == nil else { return }
-        if let first = FlightScenario.all.first(where: { $0.id == "ifr-05-kuza-kgsp" }) ?? FlightScenario.all.first {
-            loadScenario(first, startPoint: .ramp, preloadPlan: true)
+        let savedID = UserDefaults.standard.string(forKey: "lastPracticeScenarioID")
+        let chosen = FlightScenario.all.first(where: { $0.id == savedID })
+            ?? FlightScenario.all.first(where: { $0.id == "ifr-05-kuza-kgsp" })
+            ?? FlightScenario.all.first
+        if let chosen {
+            loadScenario(chosen, startPoint: .ramp, preloadPlan: true)
         }
     }
 
-    // MARK: - Push-to-Talk & Radio Interaction
+    // MARK: - Push-to-Talk, Copy-by-Ear & Readback Interaction
 
-    /// Primary PTT action (works silently in 1 tap, or starts/stops live microphone recognition if enabled).
+    /// Primary PTT tap action (silent mode or tap-to-toggle mic).
     func handlePTTPress() {
         guard link?.isBench == true, activeScenario != nil else { return }
         CockpitAudio.shared.stopRadioSpeech()
         frequencyWarning = nil
+        hasUnreadATC = false
 
         if voiceRecognitionEnabled {
             if isListeningMic {
@@ -308,27 +491,122 @@ final class ATCEngine: ObservableObject {
         }
     }
 
-    /// Silent fallback button ("Simulate / Complete Call") always available even when voice recognition is on.
+    /// Yoke-style press-and-hold PTT begin (only activates mic when Voice Mic Check is ON).
+    func beginHoldPTT() {
+        guard link?.isBench == true, activeScenario != nil, voiceRecognitionEnabled, !isListeningMic else { return }
+        CockpitAudio.shared.stopRadioSpeech()
+        frequencyWarning = nil
+        hasUnreadATC = false
+        startVoiceRecognition()
+    }
+
+    /// Yoke-style press-and-hold PTT release.
+    func endHoldPTT() {
+        guard isListeningMic else { return }
+        stopVoiceRecognition(evaluate: true)
+    }
+
+    /// Silent fallback button ("1-Tap") always available even when voice recognition is on.
     func simulateTransmissionNow() {
         if isListeningMic { stopVoiceRecognition(evaluate: false) }
         executeCurrentTransmission(spokenTranscript: nil)
     }
 
-    /// Advances to the next step manually if the pilot wants to skip ahead.
-    func skipCurrentStep() {
+    /// Escape hatch if dictation misheard a word during the ATC readback correction loop.
+    func acceptReadbackOverride() {
         guard steps.indices.contains(currentStepIndex) else { return }
+        needsReadbackCorrection = false
+        awaitingScratchpadSelfCheck = false
+        unmaskTranscript(forStepID: steps[currentStepIndex].id)
+        if let confirm = steps[currentStepIndex].readbackConfirmSpeech {
+            appendLog(.atc, station: steps[currentStepIndex].facilityName, text: confirm, badge: "OK")
+            CockpitAudio.shared.speakRadio(confirm, pitch: steps[currentStepIndex].facility.voicePitch, rate: controllerPace.speechRate)
+        }
+        steps[currentStepIndex].readbackCompleted = true
         steps[currentStepIndex].completed = true
         advanceStepIfNeeded()
     }
 
-    /// Replays the last ATC controller transmission audio.
+    /// Completes the silent "Compare With My Scratchpad" self-check after reading back from your EFB notes.
+    func confirmScratchpadSelfCheck() {
+        guard steps.indices.contains(currentStepIndex) else { return }
+        let step = steps[currentStepIndex]
+        awaitingScratchpadSelfCheck = false
+        unmaskTranscript(forStepID: step.id)
+        readbackChecksTotal += max(1, step.readbackKeywords.count)
+        readbackChecksMatched += max(1, step.readbackKeywords.count)
+        let readbackText = step.pilotReadbackScript ?? "Roger, \(shortCallsign)."
+        appendLog(.pilot, station: "YOU (\(step.frequencyMHz))", text: readbackText, badge: "EFB ✓")
+        if let confirm = step.readbackConfirmSpeech {
+            appendLog(.atc, station: step.facilityName, text: confirm, badge: "ROGER")
+            CockpitAudio.shared.speakRadio(confirm, pitch: step.facility.voicePitch, rate: controllerPace.speechRate)
+        }
+        steps[currentStepIndex].readbackCompleted = true
+        steps[currentStepIndex].completed = true
+        advanceStepIfNeeded()
+    }
+
+    /// Reveals a masked Copy-by-Ear transcript entry on tap.
+    func revealTranscriptEntry(_ id: UUID) {
+        if let idx = transcript.firstIndex(where: { $0.id == id }) {
+            transcript[idx].isMasked = false
+        }
+    }
+
+    /// Advances to the next step manually if the pilot wants to skip ahead.
+    func skipCurrentStep() {
+        guard steps.indices.contains(currentStepIndex) else { return }
+        needsReadbackCorrection = false
+        awaitingScratchpadSelfCheck = false
+        unmaskTranscript(forStepID: steps[currentStepIndex].id)
+        steps[currentStepIndex].completed = true
+        advanceStepIfNeeded()
+    }
+
+    /// Replays the full ATC transmission at the current Controller Pace.
     func sayAgain() {
         guard let step = currentStep else { return }
         if step.atcSpoken {
-            CockpitAudio.shared.speakRadio(step.atcResponse, pitch: step.facility.voicePitch)
-            appendLog(.atc, station: step.facilityName, text: "(Say again) \(step.atcResponse)", badge: step.frequencyMHz)
+            CockpitAudio.shared.speakRadioSegments(
+                step.effectiveSegments,
+                pitch: step.facility.voicePitch,
+                rate: controllerPace.speechRate,
+                pauseSeconds: controllerPace.segmentPauseSeconds
+            )
         } else if step.facility == .atis {
             speakATISBroadcast(forDestination: step.id.contains("dest"))
+        }
+    }
+
+    /// Replays the clearance at Slow / Student pace with generous breath pauses for EFB scratchpad copying.
+    func sayAgainSlower() {
+        guard let step = currentStep else { return }
+        if step.atcSpoken {
+            CockpitAudio.shared.speakRadioSegments(
+                step.effectiveSegments,
+                pitch: step.facility.voicePitch,
+                rate: ControllerPace.slow.speechRate,
+                pauseSeconds: 1.05
+            )
+        } else if step.facility == .atis {
+            speakATISBroadcast(forDestination: step.id.contains("dest"), slower: true)
+        }
+    }
+
+    /// Repeats ONLY the key numbers (altitudes, heading, departure freq, squawk, runway) — like asking "Say again squawk / altitudes".
+    func sayAgainNumbers() {
+        guard let step = currentStep else { return }
+        if let nums = step.numbersSummary, !nums.isEmpty {
+            let parts = nums.components(separatedBy: " | ")
+            CockpitAudio.shared.speakRadioSegments(
+                parts,
+                pitch: step.facility.voicePitch,
+                rate: ControllerPace.slow.speechRate,
+                pauseSeconds: 0.75
+            )
+            appendLog(.atc, station: step.facilityName, text: "(Numbers repeat) \(nums.replacingOccurrences(of: " | ", with: ". "))", badge: "NUMS", isMasked: copyByEarEnabled && step.maskClearanceText, stepID: step.id)
+        } else {
+            sayAgainSlower()
         }
     }
 
@@ -376,15 +654,25 @@ final class ATCEngine: ObservableObject {
         CockpitAudio.shared.playRadioSquelch(keyDown: true)
 
         if !step.initialTransmitted {
-            // 1. Pilot Initial Call -> ATC Responds
+            // 1. Pilot Initial Call -> ATC Responds with segmented copyable cadence!
             let pilotText = spokenTranscript?.isEmpty == false ? spokenTranscript! : step.pilotInitialScript
             appendLog(.pilot, station: "YOU (\(step.frequencyMHz))", text: pilotText, badge: nil)
             steps[currentStepIndex].initialTransmitted = true
 
             if !step.atcResponse.isEmpty {
                 steps[currentStepIndex].atcSpoken = true
-                appendLog(.atc, station: step.facilityName, text: step.atcResponse, badge: step.frequencyMHz)
-                CockpitAudio.shared.speakRadio(step.atcResponse, pitch: step.facility.voicePitch)
+                let shouldMask = copyByEarEnabled && step.maskClearanceText
+                appendLog(.atc, station: step.facilityName, text: step.atcResponse, badge: step.frequencyMHz, isMasked: shouldMask, stepID: step.id)
+                CockpitAudio.shared.speakRadioSegments(
+                    step.effectiveSegments,
+                    pitch: step.facility.voicePitch,
+                    rate: controllerPace.speechRate,
+                    pauseSeconds: controllerPace.segmentPauseSeconds
+                )
+                // Optional auto-pause when copying a complex airborne clearance onto your EFB
+                if autoPauseWhileCopying && step.maskClearanceText, let sim = simulator, !sim.phase.isOnGround {
+                    sim.isPaused = true
+                }
             }
             if step.singleTransmission || step.pilotReadbackScript == nil {
                 steps[currentStepIndex].readbackCompleted = true
@@ -392,32 +680,60 @@ final class ATCEngine: ObservableObject {
                 advanceStepIfNeeded()
             }
         } else if !step.readbackCompleted {
-            // 2. Pilot Readback
-            let readbackText = spokenTranscript?.isEmpty == false ? spokenTranscript! : (step.pilotReadbackScript ?? "Roger, \(shortCallsign).")
-            var badge: String? = nil
-            if let spoken = spokenTranscript, !spoken.isEmpty, !step.readbackKeywords.isEmpty {
+            // 2. Pilot Readback (from external EFB scratchpad!)
+            if let spoken = spokenTranscript, !spoken.isEmpty {
                 let eval = Self.evaluateReadback(spoken: spoken, requiredKeywords: step.readbackKeywords)
                 lastReadbackEvaluation = eval
-                readbackChecksTotal += step.readbackKeywords.count
-                readbackChecksMatched += eval.matched.count
-                badge = eval.missed.isEmpty ? "READBACK ✓" : "\(eval.matched.count)/\(step.readbackKeywords.count)"
-                if !eval.missed.isEmpty {
-                    appendLog(.coach, station: "COACH", text: "Readback note — double-check: \(eval.missed.joined(separator: ", "))", badge: "TIP")
-                }
-            } else {
                 readbackChecksTotal += max(1, step.readbackKeywords.count)
-                readbackChecksMatched += max(1, step.readbackKeywords.count)
-                badge = "READBACK ✓"
+                readbackChecksMatched += eval.matched.count
+
+                if !eval.missed.isEmpty {
+                    // Authentic ATC correction loop: ATC catches the missed item and waits for corrected readback!
+                    needsReadbackCorrection = true
+                    appendLog(.pilot, station: "YOU (\(step.frequencyMHz))", text: spoken, badge: "\(eval.matched.count)/\(step.readbackKeywords.count)")
+                    let correction = "\(shortCallsign), negative — verify \(eval.missed.joined(separator: ", ")). Read back."
+                    appendLog(.atc, station: step.facilityName, text: correction, badge: "VERIFY", isMasked: false, stepID: step.id)
+                    CockpitAudio.shared.speakRadio(correction, pitch: step.facility.voicePitch, rate: controllerPace.speechRate)
+                    refreshLiveChecks()
+                    return
+                }
+
+                // All mandatory readback items matched!
+                needsReadbackCorrection = false
+                unmaskTranscript(forStepID: step.id)
+                appendLog(.pilot, station: "YOU (\(step.frequencyMHz))", text: spoken, badge: "READBACK ✓")
+                if let confirm = step.readbackConfirmSpeech {
+                    appendLog(.atc, station: step.facilityName, text: confirm, badge: "ROGER")
+                    CockpitAudio.shared.speakRadio(confirm, pitch: step.facility.voicePitch, rate: controllerPace.speechRate)
+                }
+                steps[currentStepIndex].readbackCompleted = true
+                steps[currentStepIndex].completed = true
+                advanceStepIfNeeded()
+            } else {
+                // Silent / Paper EFB mode (Voice Mic OFF):
+                // If Copy-by-Ear is active on a masked clearance, let pilot read back aloud from their EFB
+                // and compare with the exact clearance card before advancing!
+                if copyByEarEnabled && step.maskClearanceText && !awaitingScratchpadSelfCheck {
+                    awaitingScratchpadSelfCheck = true
+                    unmaskTranscript(forStepID: step.id)
+                    refreshLiveChecks()
+                    return
+                }
+                confirmScratchpadSelfCheck()
             }
-            appendLog(.pilot, station: "YOU (\(step.frequencyMHz))", text: readbackText, badge: badge)
-            steps[currentStepIndex].readbackCompleted = true
-            steps[currentStepIndex].completed = true
-            advanceStepIfNeeded()
         }
         refreshLiveChecks()
     }
 
+    private func unmaskTranscript(forStepID stepID: String) {
+        for i in transcript.indices where transcript[i].stepID == stepID {
+            transcript[i].isMasked = false
+        }
+    }
+
     private func advanceStepIfNeeded() {
+        needsReadbackCorrection = false
+        awaitingScratchpadSelfCheck = false
         if currentStepIndex + 1 < steps.count {
             currentStepIndex += 1
             lastReadbackEvaluation = nil
@@ -429,19 +745,24 @@ final class ATCEngine: ObservableObject {
         refreshLiveChecks()
     }
 
-    // MARK: - 1 Hz Background Monitor (ATIS Loop, Cockpit Checks, Scripted Events)
+    // MARK: - 1 Hz Background Monitor (ATIS Loop, Auto-ATIS, Proactive Handoffs, Scripted Events)
 
     private func tick() {
         guard let link, link.isBench, let scenario = activeScenario else { return }
         let v = link.values
 
-        // 1. Check live ATIS frequency monitoring (COM1 or COM2)
+        // 1. Live ATIS frequency monitoring + auto-complete once listened & Baro set
         checkATISBroadcast(values: v, scenario: scenario)
 
-        // 2. Trigger scripted mid-flight events automatically at cruise / midpoint
+        // 2. Proactive ATC handoffs at real flight milestones
+        if proactiveHandoffsEnabled {
+            checkProactiveHandoffs(values: v, scenario: scenario)
+        }
+
+        // 3. Scripted mid-flight events (with 15s settle grace period!) & Missed Approach DA check
         checkScriptedScenarioEvent(values: v, scenario: scenario)
 
-        // 3. Auto-refresh live cockpit-action checks
+        // 4. Refresh live cockpit-action checks
         refreshLiveChecks()
     }
 
@@ -457,10 +778,23 @@ final class ATCEngine: ObservableObject {
             let ident = isDest ? scenario.destination : scenario.departure
             activeATISStation = "\(ident) ATIS/AWOS · Info \(scenario.weather.atisLetter)"
             tunedATISSeconds += 1.0
-            if tunedATISSeconds >= 3.0 {
+            if tunedATISSeconds >= 4.0 {
                 if isDest { copiedDestinationATIS = true } else { copiedDepartureATIS = true }
+                // Auto-complete the active ATIS step once pilot listened >= 4s AND set PFD Baro!
+                if let step = currentStep, step.facility == .atis,
+                   step.id.contains("dest") == isDest {
+                    let baro = values[.baro] ?? 29.92
+                    if abs(baro - scenario.weather.altimeterInHg) <= 0.025 {
+                        steps[currentStepIndex].initialTransmitted = true
+                        steps[currentStepIndex].atcSpoken = true
+                        steps[currentStepIndex].readbackCompleted = true
+                        steps[currentStepIndex].completed = true
+                        unmaskTranscript(forStepID: step.id)
+                        advanceStepIfNeeded()
+                    }
+                }
             }
-            if !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastATISSpokenAt) > 22.0 && !isListeningMic {
+            if !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastATISSpokenAt) > 26.0 && !isListeningMic {
                 speakATISBroadcast(forDestination: isDest)
             }
         } else {
@@ -472,7 +806,7 @@ final class ATCEngine: ObservableObject {
         }
     }
 
-    private func speakATISBroadcast(forDestination: Bool) {
+    private func speakATISBroadcast(forDestination: Bool, slower: Bool = false) {
         guard let scenario = activeScenario else { return }
         lastATISSpokenAt = Date()
         let apt = forDestination ? scenario.destination : scenario.departure
@@ -482,44 +816,126 @@ final class ATCEngine: ObservableObject {
         let wDir = String(format: "%03.0f", wx.windDirectionMag == 0 ? 360 : wx.windDirectionMag)
         let gustStr = wx.windGustKt.map { ", gusts \(Int($0))" } ?? ""
         let altStr = String(format: "%.2f", wx.altimeterInHg).replacingOccurrences(of: ".", with: " point ")
-        let appNote = forDestination && scenario.isIFR ? " Expect \(scenario.approachName)." : ""
-        let text = "\(aptName) information \(wx.atisLetter). Wind \(wDir) at \(Int(wx.windSpeedKt))\(gustStr). Visibility \(Int(wx.visibilitySM)). Sky condition \(wx.skyCondition). Temperature \(wx.tempC), dewpoint \(wx.dewpointC). Altimeter \(altStr). Landing and departing Runway \(rwy).\(appNote) Advise on initial contact you have information \(wx.atisLetter)."
-        appendLog(.atis, station: "\(apt) ATIS", text: text, badge: "INFO \(wx.atisLetter.prefix(1))")
-        CockpitAudio.shared.speakRadio(text, pitch: 0.94, rate: 0.54, interrupt: true)
+        let appNote = forDestination && scenario.isIFR ? "Expect \(scenario.approachName)." : ""
+        let segments = [
+            "\(aptName) information \(wx.atisLetter).",
+            "Wind \(wDir) at \(Int(wx.windSpeedKt))\(gustStr). Visibility \(Int(wx.visibilitySM)).",
+            "Sky condition \(wx.skyCondition). Temperature \(wx.tempC), dewpoint \(wx.dewpointC).",
+            "Altimeter \(altStr).",
+            "Landing and departing Runway \(rwy). \(appNote)",
+            "Advise on initial contact you have information \(wx.atisLetter)."
+        ]
+        let fullText = segments.joined(separator: " ")
+        let shouldMask = copyByEarEnabled && !(forDestination ? copiedDestinationATIS : copiedDepartureATIS)
+        appendLog(.atis, station: "\(apt) ATIS", text: fullText, badge: "INFO \(wx.atisLetter.prefix(1))", isMasked: shouldMask, stepID: forDestination ? "dest-atis" : "dep-atis")
+        let pace = slower ? ControllerPace.slow : controllerPace
+        CockpitAudio.shared.speakRadioSegments(segments, pitch: 0.94, rate: pace.speechRate, pauseSeconds: pace.segmentPauseSeconds, interrupt: true)
+    }
+
+    private func checkProactiveHandoffs(values: [DataRef: Double], scenario: FlightScenario) {
+        guard let sim = simulator, !sim.isPaused, Date().timeIntervalSince(scenarioLoadedAt) > 6.0 else { return }
+        let agl = values[.radioAltitude] ?? 0
+        let gs = values[.groundSpeed] ?? 0
+
+        // 1. Tower -> Departure handoff climbing through 700 ft AGL
+        if !firedHandoffs.contains("dep"), sim.phase == .climb, agl >= 700,
+           let depStep = steps.first(where: { $0.id == "departure" }), !depStep.completed {
+            firedHandoffs.insert("dep")
+            let msg = "\(shortCallsign), contact \(depStep.facilityName) on \(depStep.frequencyMHz)."
+            announceProactive(station: "\(scenario.departure) Tower", text: msg, pitch: 1.02, badge: depStep.frequencyMHz)
+        }
+
+        // 2. Center -> Approach handoff within 25 NM of destination
+        if !firedHandoffs.contains("app"), scenario.departure != scenario.destination,
+           !sim.phase.isOnGround, sim.distanceToDestinationNM > 8, sim.distanceToDestinationNM <= 25,
+           let appStep = steps.first(where: { $0.id == "approach" }), !appStep.completed {
+            firedHandoffs.insert("app")
+            let msg = "\(shortCallsign), contact \(appStep.facilityName) on \(appStep.frequencyMHz) with \(scenario.destination) weather."
+            announceProactive(station: "Center", text: msg, pitch: 1.08, badge: appStep.frequencyMHz)
+        }
+
+        // 3. Approach -> Tower handoff established within 6.5 NM on approach
+        if !firedHandoffs.contains("twr"), sim.phase == .approach,
+           sim.distanceToDestinationNM > 1.5, sim.distanceToDestinationNM <= 6.5,
+           let twrStep = steps.first(where: { $0.id == "tower-final" || $0.id == "missed-final" }), !twrStep.completed {
+            firedHandoffs.insert("twr")
+            let msg = "\(shortCallsign), contact \(twrStep.facilityName) on \(twrStep.frequencyMHz)."
+            announceProactive(station: "\(scenario.destination) Approach", text: msg, pitch: 0.95, badge: twrStep.frequencyMHz)
+        }
+
+        // 4. Tower -> Ground handoff after landing rollout slows below 25 kt
+        if !firedHandoffs.contains("gnd"), sim.phase == .landingRoll, gs < 25,
+           let gndStep = steps.first(where: { $0.id == "dest-ground" }), !gndStep.completed {
+            firedHandoffs.insert("gnd")
+            let msg = "\(shortCallsign), turn off when able, contact \(gndStep.facilityName) on \(gndStep.frequencyMHz)."
+            announceProactive(station: "\(scenario.destination) Tower", text: msg, pitch: 1.02, badge: gndStep.frequencyMHz)
+        }
+    }
+
+    private func announceProactive(station: String, text: String, pitch: Float, badge: String) {
+        hasUnreadATC = true
+        appendLog(.atc, station: station, text: text, badge: badge)
+        if !isListeningMic {
+            CockpitAudio.shared.speakRadio(text, pitch: pitch, rate: controllerPace.speechRate, interrupt: false)
+        }
     }
 
     private func checkScriptedScenarioEvent(values: [DataRef: Double], scenario: FlightScenario) {
-        guard !eventTriggered, let sim = simulator, !sim.phase.isOnGround else { return }
+        guard let sim = simulator, !sim.phase.isOnGround else { return }
+
+        // Special Missed Approach DA monitor (Scenario #11 or any LIFR scenario below minimums)
+        if case .missedApproach = scenario.event, !missedPromptTriggered {
+            let indAlt = values[.altitude] ?? 9999
+            let da = Double(scenario.minimumsFt ?? 250)
+            let togaPressed = (values[.togaStatus] ?? 0) >= 1
+            if togaPressed || (sim.phase == .approach && indAlt <= da + 40 && sim.isInIMC) {
+                missedPromptTriggered = true
+                hasUnreadATC = true
+                if let missedIdx = steps.firstIndex(where: { $0.id == "missed-final" }) {
+                    currentStepIndex = missedIdx
+                }
+                let cue = togaPressed
+                    ? "TO/GA active! Climbing published missed — report 'Going Missed' to Tower."
+                    : "MINIMUMS (\(Int(da)) ft) — Still IMC, runway NOT in sight! Press TO/GA and call Going Missed!"
+                appendLog(.coach, station: "MINIMUMS", text: cue, badge: "GO AROUND")
+            }
+        }
+
+        guard !eventTriggered else { return }
+        // Require at least 15 seconds after loading/repositioning so cruise starts don't fire instantaneously!
+        guard Date().timeIntervalSince(scenarioLoadedAt) >= 15.0 else { return }
         let agl = values[.radioAltitude] ?? 0
         guard agl > 1500 else { return }
-
-        // Trigger once airborne in cruise or approaching event step
-        let distFromDep: Double = {
-            guard let lat = values[.latitude], let lon = values[.longitude],
-                  let dep = navigator?.database.find(scenario.departure, near: nil).first(where: { $0.type == "A" }) else { return 0 }
-            return GeoPoint(lat: lat, lon: lon).distance(to: dep.point)
-        }()
-        guard distFromDep > 8.0 || sim.phase == .cruise else { return }
+        guard sim.distanceFromDepartureNM > 8.0 || sim.phase == .cruise else { return }
 
         switch scenario.event {
         case .none, .missedApproach, .coldTempComp:
             break
         case .enrouteHold(let fix, let radial, let rightTurns, let efc):
             eventTriggered = true
+            hasUnreadATC = true
             let dir = rightTurns ? "right" : "left"
-            let msg = "\(spokenCallsign), expect holding at \(fix). Hold on the \(radial) radial, \(dir) turns, 1 minute legs. Expect further clearance in \(efc) minutes."
-            appendLog(.atc, station: "CENTER", text: msg, badge: "HOLD")
-            CockpitAudio.shared.speakRadio(msg, pitch: 1.05)
+            let segs = [
+                "\(spokenCallsign), expect holding at \(fix).",
+                "Hold on the \(radial) radial, \(dir) turns, 1 minute legs.",
+                "Maintain \(Int(scenario.cruiseAltitudeFt)), expect further clearance in \(efc) minutes."
+            ]
+            appendLog(.atc, station: "CENTER", text: segs.joined(separator: " "), badge: "HOLD", isMasked: copyByEarEnabled, stepID: "enroute-hold")
+            CockpitAudio.shared.speakRadioSegments(segs, pitch: 1.05, rate: controllerPace.speechRate, pauseSeconds: controllerPace.segmentPauseSeconds)
+            if autoPauseWhileCopying { sim.isPaused = true }
         case .com1Failure:
             eventTriggered = true
+            hasUnreadATC = true
             link?.set(.failCom1, to: 6)
             appendLog(.coach, station: "EVENT", text: "COM 1 transceiver has failed! Squawk 7600 and switch PMA1000BT Audio Panel to MIC 2 / COM 2 to re-establish contact.", badge: "FAIL")
         case .ahrsFailure:
             eventTriggered = true
+            hasUnreadATC = true
             link?.set(.failAhars, to: 6)
             appendLog(.coach, station: "EVENT", text: "Primary AHRS attitude failure (Red-X)! Transition your instrument scan to the GI 275 Standby and notify Approach.", badge: "FAIL")
         case .engineFailure:
             eventTriggered = true
+            hasUnreadATC = true
             sim.setEngineFailure(true)
             appendLog(.coach, station: "EMERGENCY", text: "Engine power loss! Pitch for Vg (\(AircraftProfile.current.vg) kt), activate Garmin Smart Glide, squawk 7700, and transmit Mayday.", badge: "MAYDAY")
         }
@@ -545,7 +961,7 @@ final class ATCEngine: ObservableObject {
         var checks: [CockpitCheck] = []
         checks.append(CockpitCheck(
             id: "freq",
-            label: "Tune \(step.facilityName) \(step.frequencyMHz)",
+            label: coachMode == .checkride ? "Tune \(step.facility.rawValue) freq" : "Tune \(step.facilityName) \(step.frequencyMHz)",
             detail: "COM\(mic == 7 ? "2" : "1") active",
             satisfied: freqTuned
         ))
@@ -553,7 +969,7 @@ final class ATCEngine: ObservableObject {
         if step.id.contains("atis") || step.id.contains("clearance") {
             checks.append(CockpitCheck(
                 id: "baro",
-                label: String(format: "Set Baro %.2f inHg", scenario.weather.altimeterInHg),
+                label: coachMode == .checkride ? "Set PFD Altimeter from ATIS" : String(format: "Set Baro %.2f inHg", scenario.weather.altimeterInHg),
                 detail: String(format: "Current %.2f", baro),
                 satisfied: abs(baro - scenario.weather.altimeterInHg) <= 0.025
             ))
@@ -562,13 +978,13 @@ final class ATCEngine: ObservableObject {
         if step.id.contains("clearance") && scenario.isIFR {
             checks.append(CockpitCheck(
                 id: "sqk",
-                label: String(format: "Set Squawk %04d", scenario.assignedSquawk),
+                label: coachMode == .checkride ? "Set Assigned Squawk" : String(format: "Set Squawk %04d", scenario.assignedSquawk),
                 detail: String(format: "Current %04d", squawk),
                 satisfied: squawk == scenario.assignedSquawk
             ))
             checks.append(CockpitCheck(
                 id: "altsel",
-                label: "Set ALT SEL \(Int(scenario.initialAltitudeFt)) ft",
+                label: coachMode == .checkride ? "Set Initial Cleared ALT SEL" : "Set ALT SEL \(Int(scenario.initialAltitudeFt)) ft",
                 detail: "Current \(altSel) ft",
                 satisfied: abs(altSel - Int(scenario.initialAltitudeFt)) <= 100
             ))
@@ -601,7 +1017,7 @@ final class ATCEngine: ObservableObject {
         if step.id.contains("departure") {
             checks.append(CockpitCheck(
                 id: "cruise-alt",
-                label: "Set ALT SEL \(Int(scenario.cruiseAltitudeFt)) ft",
+                label: coachMode == .checkride ? "Set Cleared Cruise ALT SEL" : "Set ALT SEL \(Int(scenario.cruiseAltitudeFt)) ft",
                 detail: "Current \(altSel) ft",
                 satisfied: abs(altSel - Int(scenario.cruiseAltitudeFt)) <= 100
             ))
@@ -655,7 +1071,7 @@ final class ATCEngine: ObservableObject {
         liveChecks = checks
     }
 
-    // MARK: - On-Device Speech Recognition (Optional Voice Readback Check)
+    // MARK: - On-Device Speech Recognition (Non-Blocking Audio Session + Live Mic Meter)
 
     func startVoiceRecognition() {
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
@@ -667,12 +1083,12 @@ final class ATCEngine: ObservableObject {
                     self.executeCurrentTransmission(spokenTranscript: nil)
                     return
                 }
-                self.beginAudioCapture()
+                await self.beginAudioCaptureAsync()
             }
         }
     }
 
-    private func beginAudioCapture() {
+    private func beginAudioCaptureAsync() async {
         stopVoiceRecognition(evaluate: false)
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
             frequencyWarning = "Speech recognizer unavailable — completing call via 1-tap PTT."
@@ -680,13 +1096,25 @@ final class ATCEngine: ObservableObject {
             return
         }
 
-        do {
-            #if os(iOS)
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-            #endif
+        #if os(iOS)
+        let sessionOK = await Task.detached(priority: .userInitiated) { () -> Bool in
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+                try session.setActive(true, options: .notifyOthersOnDeactivation)
+                return true
+            } catch {
+                return false
+            }
+        }.value
+        guard sessionOK else {
+            frequencyWarning = "Microphone session unavailable — using 1-tap PTT."
+            executeCurrentTransmission(spokenTranscript: nil)
+            return
+        }
+        #endif
 
+        do {
             let audioEngine = AVAudioEngine()
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
@@ -696,8 +1124,19 @@ final class ATCEngine: ObservableObject {
 
             let inputNode = audioEngine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
                 request.append(buffer)
+                // Compute RMS level for live PTT mic bar
+                guard let ch = buffer.floatChannelData?[0] else { return }
+                let count = Int(buffer.frameLength)
+                guard count > 0 else { return }
+                var sum: Float = 0
+                for i in 0..<count { sum += ch[i] * ch[i] }
+                let rms = sqrt(sum / Float(count))
+                let normalizedLvl = min(1.0, max(0.0, rms * 14.0))
+                Task { @MainActor [weak self] in
+                    self?.micInputLevel = normalizedLvl
+                }
             }
 
             audioEngine.prepare()
@@ -706,6 +1145,7 @@ final class ATCEngine: ObservableObject {
             self.speechAudioEngine = audioEngine
             self.recognitionRequest = request
             self.liveSpokenText = ""
+            self.micInputLevel = 0
             self.isListeningMic = true
             CockpitAudio.shared.playRadioSquelch(keyDown: true)
 
@@ -723,6 +1163,7 @@ final class ATCEngine: ObservableObject {
         } catch {
             frequencyWarning = "Microphone capture error — using 1-tap PTT."
             isListeningMic = false
+            micInputLevel = 0
             executeCurrentTransmission(spokenTranscript: nil)
         }
     }
@@ -737,8 +1178,11 @@ final class ATCEngine: ObservableObject {
         recognitionRequest = nil
         recognitionTask = nil
         isListeningMic = false
+        micInputLevel = 0
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+        Task.detached(priority: .utility) {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+        }
         #endif
         if evaluate {
             executeCurrentTransmission(spokenTranscript: captured.isEmpty ? nil : captured)
@@ -749,11 +1193,18 @@ final class ATCEngine: ObservableObject {
 
     nonisolated static func evaluateReadback(spoken: String, requiredKeywords: [String]) -> (matched: [String], missed: [String]) {
         let norm = normalizeAviationSpeech(spoken)
+        let normDigits = digitsOnly(norm)
         var matched: [String] = []
         var missed: [String] = []
         for kw in requiredKeywords {
             let target = normalizeAviationSpeech(kw)
-            if norm.contains(target) || digitsOnly(norm).contains(digitsOnly(target)) && !digitsOnly(target).isEmpty {
+            let targetDigits = digitsOnly(target)
+            let hitText = !target.isEmpty && norm.contains(target)
+            let hitDigits = !targetDigits.isEmpty && normDigits.contains(targetDigits)
+            // Also match frequencies with trailing zero omitted ("120.05" matches "120.050")
+            let trimmedTarget = targetDigits.hasSuffix("0") && targetDigits.count >= 5 ? String(targetDigits.dropLast()) : targetDigits
+            let hitTrimmedFreq = !trimmedTarget.isEmpty && trimmedTarget.count >= 4 && normDigits.contains(trimmedTarget)
+            if hitText || hitDigits || hitTrimmedFreq {
                 matched.append(kw)
             } else {
                 missed.append(kw)
@@ -777,7 +1228,6 @@ final class ATCEngine: ObservableObject {
             return wordMap[s] ?? s
         }
         cleaned = tokens.joined(separator: " ")
-        // Collapse spaced digits like "4 5 1 2" -> "4512" and "3 000" -> "3000"
         var compact = ""
         let arr = Array(cleaned)
         for i in arr.indices {
@@ -793,7 +1243,7 @@ final class ATCEngine: ObservableObject {
         String(s.filter(\.isNumber))
     }
 
-    // MARK: - Scenario Step Graph Builder (Uses Real AirportBook Frequencies)
+    // MARK: - Scenario Step Graph Builder (Uses Real AirportBook Frequencies + CRAFT Pacing)
 
     private func buildSteps(for s: FlightScenario) -> [ATCStep] {
         var list: [ATCStep] = []
@@ -825,33 +1275,61 @@ final class ATCEngine: ObservableObject {
                 facility: .atis,
                 facilityName: "\(s.departure) ATIS",
                 frequencyKhz: depAtis,
-                situationCue: "Tune \(s.departure) ATIS/AWOS, copy weather & active runway, and set PFD altimeter to \(String(format: "%.2f", s.weather.altimeterInHg)).",
-                pilotInitialScript: "(Listen to ATIS broadcast on \(Self.fmt(depAtis)) and set Baro \(String(format: "%.2f", s.weather.altimeterInHg)))",
+                situationCue: "Tune \(s.departure) ATIS/AWOS, copy weather onto your EFB scratchpad, and dial the altimeter into the PFD Baro.",
+                pilotInitialScript: "(Listen to ATIS broadcast on \(Self.fmt(depAtis)) and set PFD Baro \(String(format: "%.2f", s.weather.altimeterInHg)))",
                 atcResponse: "",
+                maskClearanceText: true,
                 pilotReadbackScript: nil,
                 readbackKeywords: [],
                 singleTransmission: true
             ))
         }
 
-        // 2. Clearance Delivery (IFR) or Untowered IFR Release
+        // 2. Clearance Delivery (IFR) or Untowered IFR Release — segmented for EFB CRAFT copying!
         if s.isIFR {
             let clncFreq = depTowered ? (depClnc ?? depGnd ?? depDep) : depDep
             let clncName = depTowered ? "\(s.departure) Clearance" : "\(s.departure) Approach (IFR Release)"
             let depHdgText = s.departureHeadingMag.map { String(format: "fly heading %03d", $0) } ?? "fly runway heading"
-            let voidNote = depTowered ? "" : " Released for departure, clearance void if not off in 10 minutes."
+            let voidSeg = depTowered ? nil : "Released for departure, clearance void if not off in 10 minutes."
             let sqkStr = String(format: "%04d", s.assignedSquawk)
+            let depFreqStr = Self.fmt(depDep)
+            var segments = [
+                "\(cs), cleared to \(dstName) airport,",
+                "via \(s.routeString).",
+                "On departure \(depHdgText),",
+                "climb and maintain \(Int(s.initialAltitudeFt)), expect \(Int(s.cruiseAltitudeFt)) ten minutes after departure.",
+                "Departure frequency \(depFreqStr),",
+                "squawk \(sqkStr)."
+            ]
+            if let voidSeg { segments.append(voidSeg) }
+
+            var keywords = [String(Int(s.initialAltitudeFt)), String(Int(s.cruiseAltitudeFt)), depFreqStr, sqkStr]
+            if let hdg = s.departureHeadingMag { keywords.append(String(format: "%03d", hdg)) }
+
+            let nextFreqHint = depTowered ? (depGnd.map { "Contact \(s.departure) Ground on \(Self.fmt($0)) when ready to taxi." } ?? "Ready to taxi.") : "Advise when airborne."
+            let nums = [
+                s.departureHeadingMag.map { String(format: "Heading %03d", $0) },
+                "Climb and maintain \(Int(s.initialAltitudeFt))",
+                "Expect \(Int(s.cruiseAltitudeFt)) in ten",
+                "Departure frequency \(depFreqStr)",
+                "Squawk \(sqkStr)"
+            ].compactMap { $0 }.joined(separator: " | ")
+
             list.append(ATCStep(
                 id: "clearance",
                 title: depTowered ? "IFR Clearance (CRAFT)" : "Untowered IFR Clearance & Release",
                 facility: .clearance,
                 facilityName: clncName,
                 frequencyKhz: clncFreq,
-                situationCue: "Call \(clncName) requesting IFR clearance to \(s.destination) with Information \(s.weather.atisLetter).",
+                situationCue: "Call \(clncName) requesting IFR clearance to \(s.destination) with Information \(s.weather.atisLetter), copy CRAFT onto your EFB, and read back.",
                 pilotInitialScript: "\(clncName), \(cs), at the ramp with information \(s.weather.atisLetter), IFR to \(dstName), ready to copy.",
-                atcResponse: "\(cs), cleared to \(dstName) airport via \(s.routeString). On departure \(depHdgText), climb and maintain \(Int(s.initialAltitudeFt)), expect \(Int(s.cruiseAltitudeFt)) ten minutes after departure. Departure frequency \(Self.fmt(depDep)), squawk \(sqkStr).\(voidNote)",
-                pilotReadbackScript: "Cleared to \(dstName) via \(s.routeString), \(depHdgText), climb and maintain \(Int(s.initialAltitudeFt)), expect \(Int(s.cruiseAltitudeFt)) in ten, departure \(Self.fmt(depDep)), squawk \(sqkStr), \(shortCS).",
-                readbackKeywords: [String(Int(s.initialAltitudeFt)), String(Int(s.cruiseAltitudeFt)), sqkStr],
+                atcResponse: segments.joined(separator: " "),
+                clearanceSegments: segments,
+                numbersSummary: nums,
+                readbackConfirmSpeech: "\(shortCS), readback correct. \(nextFreqHint)",
+                maskClearanceText: true,
+                pilotReadbackScript: "Cleared to \(dstName) via \(s.routeString), \(depHdgText), climb and maintain \(Int(s.initialAltitudeFt)), expect \(Int(s.cruiseAltitudeFt)) in ten, departure \(depFreqStr), squawk \(sqkStr), \(shortCS).",
+                readbackKeywords: keywords,
                 singleTransmission: false
             ))
         }
@@ -867,6 +1345,10 @@ final class ATCEngine: ObservableObject {
                 situationCue: "Call \(s.departure) Ground ready to taxi with Information \(s.weather.atisLetter). Switch GTX 345 to GND.",
                 pilotInitialScript: "\(s.departure) Ground, \(cs), at the FBO with information \(s.weather.atisLetter), ready to taxi.",
                 atcResponse: "\(shortCS), \(s.departure) Ground, Runway \(s.depRunway), taxi via Alpha, hold short Runway \(s.depRunway).",
+                clearanceSegments: ["\(shortCS), \(s.departure) Ground,", "Runway \(s.depRunway), taxi via Alpha,", "hold short Runway \(s.depRunway)."],
+                numbersSummary: "Runway \(s.depRunway) via Alpha | Hold short Runway \(s.depRunway)",
+                readbackConfirmSpeech: "\(shortCS), readback correct.",
+                maskClearanceText: true,
                 pilotReadbackScript: "Runway \(s.depRunway) via Alpha, hold short Runway \(s.depRunway), \(shortCS).",
                 readbackKeywords: [s.depRunway, "hold short"],
                 singleTransmission: false
@@ -890,6 +1372,8 @@ final class ATCEngine: ObservableObject {
         // 4. Tower / CTAF Takeoff
         if depTowered, let twr = depTwr {
             let hdgInstr = s.departureHeadingMag.map { String(format: "fly heading %03d, ", $0) } ?? ""
+            var kws = [s.depRunway, "takeoff"]
+            if let h = s.departureHeadingMag { kws.append(String(format: "%03d", h)) }
             list.append(ATCStep(
                 id: "takeoff",
                 title: "Takeoff Clearance — RWY \(s.depRunway)",
@@ -899,8 +1383,12 @@ final class ATCEngine: ObservableObject {
                 situationCue: "Switch to \(s.departure) Tower, verify GTX 345 ALT, report holding short Runway \(s.depRunway).",
                 pilotInitialScript: "\(s.departure) Tower, \(cs), holding short Runway \(s.depRunway), ready for departure.",
                 atcResponse: "\(shortCS), \(s.departure) Tower, wind \(Int(s.weather.windDirectionMag)) at \(Int(s.weather.windSpeedKt)), \(hdgInstr)Runway \(s.depRunway), cleared for takeoff.",
+                clearanceSegments: ["\(shortCS), \(s.departure) Tower,", "wind \(Int(s.weather.windDirectionMag)) at \(Int(s.weather.windSpeedKt)),", "\(hdgInstr)Runway \(s.depRunway), cleared for takeoff."],
+                numbersSummary: "\(hdgInstr)Runway \(s.depRunway) cleared for takeoff",
+                readbackConfirmSpeech: nil,
+                maskClearanceText: false,
                 pilotReadbackScript: "\(hdgInstr)Runway \(s.depRunway) cleared for takeoff, \(shortCS).",
-                readbackKeywords: [s.depRunway, "takeoff"],
+                readbackKeywords: kws,
                 singleTransmission: false
             ))
         } else {
@@ -911,7 +1399,7 @@ final class ATCEngine: ObservableObject {
                 facilityName: "\(s.departure) CTAF",
                 frequencyKhz: depCtaf,
                 situationCue: "Verify final clear, set GTX 345 ALT, announce departing Runway \(s.depRunway) on CTAF.",
-                pilotInitialScript: "\(depName) traffic, \(cs), departing Runway \(s.depRunway), \(s.departure == s.destination ? "remaining in the pattern" : "departing to the \(s.destination)"), \(depName).",
+                pilotInitialScript: "\(depName) traffic, \(cs), departing Runway \(s.depRunway), \(s.departure == s.destination ? "remaining in the pattern" : "departing toward \(s.destination)"), \(depName).",
                 atcResponse: "",
                 pilotReadbackScript: nil,
                 readbackKeywords: [s.depRunway],
@@ -970,6 +1458,9 @@ final class ATCEngine: ObservableObject {
             situationCue: "Once safely airborne (>500 ft AGL), tune Departure \(Self.fmt(depDep)) and check in.",
             pilotInitialScript: depPilotScript,
             atcResponse: depAtcResp,
+            numbersSummary: s.isIFR ? "Climb and maintain \(Int(s.cruiseAltitudeFt))" : "Squawk \(String(format: "%04d", s.assignedSquawk)) | Altimeter \(String(format: "%.2f", s.weather.altimeterInHg))",
+            readbackConfirmSpeech: "\(shortCS), roger.",
+            maskClearanceText: true,
             pilotReadbackScript: depReadback,
             readbackKeywords: [s.isIFR ? String(Int(s.cruiseAltitudeFt)) : String(format: "%04d", s.assignedSquawk)],
             singleTransmission: false
@@ -979,17 +1470,27 @@ final class ATCEngine: ObservableObject {
         switch s.event {
         case .enrouteHold(let fix, let radial, let rightTurns, let efc):
             let turnStr = rightTurns ? "right" : "left"
+            let holdSegs = [
+                "\(shortCS), hold at \(fix),",
+                "on the \(radial) radial, \(turnStr) turns, 1 minute legs.",
+                "Maintain \(Int(s.cruiseAltitudeFt)),",
+                "expect further clearance in \(efc) minutes."
+            ]
             list.append(ATCStep(
                 id: "enroute-hold",
                 title: "ATC Holding Clearance at \(fix)",
                 facility: .center,
                 facilityName: "Center",
                 frequencyKhz: dstApp,
-                situationCue: "Check in with Center — expect an unpublished holding clearance at \(fix). Program the Hold in GTN!",
+                situationCue: "Copy the unpublished holding clearance onto your EFB scratchpad, read back, and program the Hold in GTN!",
                 pilotInitialScript: "Center, \(cs), level \(Int(s.cruiseAltitudeFt)).",
-                atcResponse: "\(shortCS), hold at \(fix) on the \(radial) radial, \(turnStr) turns, 1 minute legs, maintain \(Int(s.cruiseAltitudeFt)), expect further clearance in \(efc) minutes.",
+                atcResponse: holdSegs.joined(separator: " "),
+                clearanceSegments: holdSegs,
+                numbersSummary: "Hold at \(fix) | \(radial) radial | \(turnStr) turns | Maintain \(Int(s.cruiseAltitudeFt)) | EFC \(efc) minutes",
+                readbackConfirmSpeech: "\(shortCS), readback correct. Report established in the hold.",
+                maskClearanceText: true,
                 pilotReadbackScript: "Hold at \(fix) on the \(radial) radial, \(turnStr) turns, maintain \(Int(s.cruiseAltitudeFt)), EFC in \(efc), \(shortCS).",
-                readbackKeywords: [fix, String(radial), turnStr],
+                readbackKeywords: [fix, String(radial), turnStr, String(Int(s.cruiseAltitudeFt))],
                 singleTransmission: false
             ))
         case .com1Failure:
@@ -1002,6 +1503,9 @@ final class ATCEngine: ObservableObject {
                 situationCue: "COM 1 failed! Squawk 7600, switch PMA1000BT to MIC 2 + COM 2, tune \(Self.fmt(dstApp)), and re-establish comms.",
                 pilotInitialScript: "\(s.destination) Approach, \(cs), level \(Int(s.cruiseAltitudeFt)), lost COM 1, now on COM 2.",
                 atcResponse: "\(shortCS), loud and clear on COM 2. Reset squawk \(String(format: "%04d", s.assignedSquawk)), expect \(s.approachName).",
+                numbersSummary: "Reset squawk \(String(format: "%04d", s.assignedSquawk)) | Expect \(s.approachName)",
+                readbackConfirmSpeech: "\(shortCS), roger.",
+                maskClearanceText: true,
                 pilotReadbackScript: "Squawk \(String(format: "%04d", s.assignedSquawk)), expect \(s.approachName), \(shortCS).",
                 readbackKeywords: [String(format: "%04d", s.assignedSquawk)],
                 singleTransmission: false
@@ -1016,6 +1520,9 @@ final class ATCEngine: ObservableObject {
                 situationCue: "Primary PFD AHRS failed! Cross-check GI 275 Standby and notify Approach you are partial panel.",
                 pilotInitialScript: "\(s.destination) Approach, \(cs), we have a primary AHRS failure, operating on standby GI 275, request vectors for \(s.approachName).",
                 atcResponse: "\(shortCS), roger, advise if you need no-gyro vectors. Maintain \(Int(s.cruiseAltitudeFt)), vectors for \(s.approachName).",
+                numbersSummary: "Maintain \(Int(s.cruiseAltitudeFt)) | Vectors for \(s.approachName)",
+                readbackConfirmSpeech: "\(shortCS), roger.",
+                maskClearanceText: false,
                 pilotReadbackScript: "Maintain \(Int(s.cruiseAltitudeFt)), vectors for \(s.approachName), \(shortCS).",
                 readbackKeywords: [String(Int(s.cruiseAltitudeFt))],
                 singleTransmission: false
@@ -1030,8 +1537,10 @@ final class ATCEngine: ObservableObject {
                 situationCue: "Engine out! Pitch for Vg (\(AircraftProfile.current.vg) kt), activate Smart Glide, squawk 7700, transmit Mayday.",
                 pilotInitialScript: "Mayday, Mayday, Mayday, Charlotte Approach, \(cs), engine failure at \(Int(s.cruiseAltitudeFt)) feet, gliding direct nearest airport via Smart Glide, squawking 7700.",
                 atcResponse: "\(shortCS), roger Mayday, radar contact. All runways clear, advise souls on board and fuel remaining when able.",
+                readbackConfirmSpeech: "\(shortCS), emergency equipment standing by.",
+                maskClearanceText: false,
                 pilotReadbackScript: "Two souls on board, gliding for landing, \(shortCS).",
-                readbackKeywords: ["mayday"],
+                readbackKeywords: ["souls"],
                 singleTransmission: false
             ))
             return list
@@ -1045,7 +1554,10 @@ final class ATCEngine: ObservableObject {
                 situationCue: "Enable Cold Temperature Compensation (\(tempC)°C) in GTN FPL menu and advise Center of corrected altitudes.",
                 pilotInitialScript: "Center, \(cs), level \(Int(s.cruiseAltitudeFt)), applying cold temperature altitude corrections for \(s.destination).",
                 atcResponse: "\(shortCS), roger, altimeter \(String(format: "%.2f", s.weather.altimeterInHg)), descend at pilot's discretion for \(s.approachName).",
-                pilotReadbackScript: "Descend at pilot's discretion for \(s.approachName), \(shortCS).",
+                numbersSummary: "Altimeter \(String(format: "%.2f", s.weather.altimeterInHg))",
+                readbackConfirmSpeech: "\(shortCS), roger.",
+                maskClearanceText: true,
+                pilotReadbackScript: "Altimeter \(String(format: "%.2f", s.weather.altimeterInHg)), descend at pilot's discretion, \(shortCS).",
                 readbackKeywords: [String(format: "%.2f", s.weather.altimeterInHg)],
                 singleTransmission: false
             ))
@@ -1060,6 +1572,9 @@ final class ATCEngine: ObservableObject {
                     situationCue: "Level at \(Int(s.cruiseAltitudeFt)) ft: open MFD Engine → Lean (ROP/LOP) and pull Mixture in Sim Controls to peak all 6 cylinders, then check in.",
                     pilotInitialScript: "Center, \(cs), level \(Int(s.cruiseAltitudeFt)) VFR to Sedona.",
                     atcResponse: "\(shortCS), Albuquerque Center, altimeter \(String(format: "%.2f", s.weather.altimeterInHg)), descend at pilot's discretion, advise when you have Sedona weather.",
+                    numbersSummary: "Altimeter \(String(format: "%.2f", s.weather.altimeterInHg))",
+                    readbackConfirmSpeech: "\(shortCS), roger.",
+                    maskClearanceText: true,
                     pilotReadbackScript: "Altimeter \(String(format: "%.2f", s.weather.altimeterInHg)), will advise with weather, \(shortCS).",
                     readbackKeywords: [String(format: "%.2f", s.weather.altimeterInHg)],
                     singleTransmission: false
@@ -1074,6 +1589,10 @@ final class ATCEngine: ObservableObject {
                     situationCue: "Contact Charlotte Approach before entering Class Bravo. Listen for explicit 'Cleared into Class Bravo'!",
                     pilotInitialScript: "Charlotte Approach, \(cs), 12 miles northeast at \(Int(s.cruiseAltitudeFt)) with information \(s.weather.atisLetter), landing Charlotte.",
                     atcResponse: "\(shortCS), cleared into the Charlotte Class Bravo airspace. Maintain \(Int(s.cruiseAltitudeFt)), fly heading 210, expect visual Runway \(s.destRunway).",
+                    clearanceSegments: ["\(shortCS), cleared into the Charlotte Class Bravo airspace.", "Maintain \(Int(s.cruiseAltitudeFt)), fly heading 210,", "expect visual Runway \(s.destRunway)."],
+                    numbersSummary: "Cleared Class Bravo | Maintain \(Int(s.cruiseAltitudeFt)) | Heading 210 | Runway \(s.destRunway)",
+                    readbackConfirmSpeech: "\(shortCS), readback correct.",
+                    maskClearanceText: true,
                     pilotReadbackScript: "Cleared into Class Bravo, maintain \(Int(s.cruiseAltitudeFt)), heading 210, \(shortCS).",
                     readbackKeywords: ["bravo", String(Int(s.cruiseAltitudeFt)), "210"],
                     singleTransmission: false
@@ -1089,9 +1608,10 @@ final class ATCEngine: ObservableObject {
                 facility: .atis,
                 facilityName: "\(s.destination) ATIS",
                 frequencyKhz: dstAtis,
-                situationCue: "Tune \(s.destination) ATIS (\(Self.fmt(dstAtis))) on COM2 or COM1, verify Baro, set Minimums, and pre-tune NAV1 if ILS.",
+                situationCue: "Tune \(s.destination) ATIS (\(Self.fmt(dstAtis))) on COM2 or COM1, copy onto your EFB, set Baro & Minimums, and pre-tune NAV1 if ILS.",
                 pilotInitialScript: "(Copy \(s.destination) ATIS on \(Self.fmt(dstAtis)), verify Baro & Minimums)",
                 atcResponse: "",
+                maskClearanceText: true,
                 pilotReadbackScript: nil,
                 readbackKeywords: [],
                 singleTransmission: true
@@ -1102,17 +1622,22 @@ final class ATCEngine: ObservableObject {
         let appTitle = s.isIFR ? "Approach Clearance — \(s.approachName)" : "Terminal Arrival — \(s.destination)"
         let appElev = runways.elevations[s.destination] ?? 700
         let interceptAlt = Int(((appElev + 2000) / 100).rounded() * 100)
+        let appSegs = s.isIFR
+            ? ["\(shortCS), \(s.destination) Approach,", "maintain \(interceptAlt) until established,", "cleared \(s.approachName) approach.", "Contact Tower when established."]
+            : ["\(shortCS), \(s.destination) Approach,", "cleared visual approach Runway \(s.destRunway),", "contact Tower."]
         list.append(ATCStep(
             id: "approach",
             title: appTitle,
             facility: .approach,
             facilityName: "\(s.destination) Approach",
             frequencyKhz: dstApp,
-            situationCue: "Check in with \(s.destination) Approach with Information \(s.weather.atisLetter). Arm APR / VNAV once cleared.",
+            situationCue: "Check in with \(s.destination) Approach with Information \(s.weather.atisLetter). Copy clearance, read back, and arm APR / VNAV.",
             pilotInitialScript: "\(s.destination) Approach, \(cs), descending to \(interceptAlt) with information \(s.weather.atisLetter).",
-            atcResponse: s.isIFR
-                ? "\(shortCS), \(s.destination) Approach, maintain \(interceptAlt) until established, cleared \(s.approachName) approach. Contact Tower when established."
-                : "\(shortCS), \(s.destination) Approach, cleared visual approach Runway \(s.destRunway), contact Tower.",
+            atcResponse: appSegs.joined(separator: " "),
+            clearanceSegments: appSegs,
+            numbersSummary: s.isIFR ? "Maintain \(interceptAlt) until established | Cleared \(s.approachName)" : "Cleared visual Runway \(s.destRunway)",
+            readbackConfirmSpeech: "\(shortCS), readback correct.",
+            maskClearanceText: true,
             pilotReadbackScript: s.isIFR
                 ? "Maintain \(interceptAlt) until established, cleared \(s.approachName), \(shortCS)."
                 : "Cleared visual Runway \(s.destRunway), \(shortCS).",
@@ -1122,17 +1647,26 @@ final class ATCEngine: ObservableObject {
 
         // 9. Final Tower / CTAF / Missed Approach
         if case .missedApproach(let divertTo) = s.event {
+            let missedSegs = [
+                "\(shortCS), roger missed approach,",
+                "climb and maintain 3000, fly published missed,",
+                "contact Departure on \(Self.fmt(dstApp)) for diversion to \(divertTo)."
+            ]
             list.append(ATCStep(
                 id: "missed-final",
                 title: "Minimums! TO/GA Missed Approach & Divert",
                 facility: .tower,
                 facilityName: "\(s.destination) Tower",
                 frequencyKhz: dstTwr ?? dstCtaf,
-                situationCue: "Below minimums at DA! Press TO/GA, verify auto-GPS missed approach, report 'Going Missed' & request diversion to \(divertTo).",
+                situationCue: "Still IMC at DA! Press TO/GA, verify auto-GPS missed approach, report 'Going Missed' & request diversion to \(divertTo).",
                 pilotInitialScript: "\(s.destination) Tower, \(cs), going missed approach on the \(s.approachName), climbing published missed, requesting diversion to \(divertTo).",
-                atcResponse: "\(shortCS), roger missed approach, climb and maintain 3000, fly published missed, contact Departure on \(Self.fmt(dstApp)) for diversion to \(divertTo).",
+                atcResponse: missedSegs.joined(separator: " "),
+                clearanceSegments: missedSegs,
+                numbersSummary: "Climb and maintain 3000 | Departure \(Self.fmt(dstApp)) | Divert \(divertTo)",
+                readbackConfirmSpeech: "\(shortCS), readback correct, good day.",
+                maskClearanceText: true,
                 pilotReadbackScript: "Climb and maintain 3000, published missed, over to Departure \(Self.fmt(dstApp)), \(shortCS).",
-                readbackKeywords: ["3000", "missed"],
+                readbackKeywords: ["3000", "missed", Self.fmt(dstApp)],
                 singleTransmission: false
             ))
         } else if dstTowered, let twr = dstTwr {
@@ -1145,6 +1679,9 @@ final class ATCEngine: ObservableObject {
                 situationCue: "Switch to \(s.destination) Tower and report established inbound on \(s.approachName).",
                 pilotInitialScript: "\(s.destination) Tower, \(cs), \(s.isIFR ? "inbound on the \(s.approachName)" : "5 miles out for Runway \(s.destRunway)").",
                 atcResponse: "\(shortCS), \(s.destination) Tower, wind \(Int(s.weather.windDirectionMag)) at \(Int(s.weather.windSpeedKt)), Runway \(s.destRunway), cleared to land.",
+                numbersSummary: "Runway \(s.destRunway), cleared to land",
+                readbackConfirmSpeech: nil,
+                maskClearanceText: false,
                 pilotReadbackScript: "Runway \(s.destRunway), cleared to land, \(shortCS).",
                 readbackKeywords: [s.destRunway, "land"],
                 singleTransmission: false
@@ -1159,6 +1696,9 @@ final class ATCEngine: ObservableObject {
                     situationCue: "After landing rollout, clear Runway \(s.destRunway) and contact \(s.destination) Ground for taxi to FBO.",
                     pilotInitialScript: "\(s.destination) Ground, \(cs), clear of Runway \(s.destRunway), taxi to the FBO.",
                     atcResponse: "\(shortCS), taxi to the FBO via Alpha. Welcome to \(dstName).",
+                    numbersSummary: "Taxi to FBO via Alpha",
+                    readbackConfirmSpeech: nil,
+                    maskClearanceText: false,
                     pilotReadbackScript: "Taxi to FBO via Alpha, \(shortCS).",
                     readbackKeywords: ["alpha"],
                     singleTransmission: false
@@ -1233,6 +1773,11 @@ final class ATCEngine: ObservableObject {
         )
         debriefReports.insert(report, at: 0)
         if debriefReports.count > 15 { debriefReports = Array(debriefReports.prefix(15)) }
+
+        // Persist best scenario completion badge
+        completedScenarioGrades[s.id] = grade
+        UserDefaults.standard.set(completedScenarioGrades, forKey: "completedScenarioGrades")
+
         appendLog(.coach, station: "COMPLETE", text: "Flight complete — \(grade)! View full Radio + ACS Approach scorecard in Instructor (🎓).", badge: "DONE")
     }
 
@@ -1256,8 +1801,8 @@ final class ATCEngine: ObservableObject {
         return radios.first(where: { $0.isVhfCom && $0.khz != excluding })?.khz
     }
 
-    private func appendLog(_ speaker: RadioTranscriptEntry.Speaker, station: String, text: String, badge: String?) {
-        transcript.insert(RadioTranscriptEntry(timestamp: Date(), speaker: speaker, station: station, text: text, badge: badge), at: 0)
+    private func appendLog(_ speaker: RadioTranscriptEntry.Speaker, station: String, text: String, badge: String?, isMasked: Bool = false, stepID: String? = nil) {
+        transcript.insert(RadioTranscriptEntry(timestamp: Date(), speaker: speaker, station: station, text: text, badge: badge, isMasked: isMasked, stepID: stepID), at: 0)
         if transcript.count > 40 { transcript = Array(transcript.prefix(40)) }
     }
 
