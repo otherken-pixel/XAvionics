@@ -25,7 +25,7 @@ Garmin-faithful iPadOS & Apple Silicon Mac IFR avionics suite for X-Plane 12, mo
 - **Cockpit Ergonomics & IFR Training**:
   - Default **2×2 Quad Cockpit** on Mac (PFD top-left, MFD top-right, Controls bottom-left, GTN 650Xi bottom-right) plus standalone & multi-window layouts
   - **Mac ↔ iPad Live Panel Sync** (`_xavionics._tcp` Master/Companion over Wi-Fi, encrypted and paired with a code) so an iPad can run as a synced touchscreen GTN 650Xi alongside a Mac PFD+MFD
-  - **Native RealSimGear GFC 500 USB-Serial Driver** (Apple Silicon / macOS zero-plugin support with bidirectional LED feedback, GTN VNAV button integration, 1-tap Token Learn, and a **Physical GFC 500 Mode** that swaps the on-screen AP for your live GI 275 Standby)
+  - **Native RealSimGear GFC 500 USB-Serial Driver** (Apple Silicon / macOS zero-plugin support with bidirectional LED feedback, GTN VNAV button integration, 1-tap Token Learn, and a **Physical GFC 500 Mode** that swaps the on-screen AP for your live GI 275 Standby). Turn it on and choose the USB port in Instructor
   - **CoreMIDI Physical Rotary Knobs** (1-tap MIDI Learn for Behringer X-Touch Mini / encoder boxes) & Option+key Mac shortcuts
   - **IFR Instructor & Approach Debrief Console** (🎓 icon): 1-tap X-Plane failure injection, Surprise Timed Drills, and automatic approach grading against Instrument ACS tolerances with lateral/vertical deviation profile graphs
 
