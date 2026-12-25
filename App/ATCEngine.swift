@@ -288,6 +288,15 @@ final class ATCEngine: ObservableObject {
     @Published var aiTestStatus: String? = nil
     @Published var aiIsTestingKey: Bool = false
     @Published var aiIsThinking: Bool = false
+    /// Changes when an AI flight starts or ends: a reply that arrives after that is dropped.
+    var aiSession = 0
+    var aiPendingTurns = 0 {
+        didSet { if aiIsThinking != (aiPendingTurns > 0) { aiIsThinking = aiPendingTurns > 0 } }
+    }
+    /// The last turn asked for. Each waits for the one before, so that replies keep their order.
+    var aiLastTurn: Task<Void, Never>?
+    var liveReconnect: Task<Void, Never>?
+    var lastMetarFetch = Date.distantPast
     @Published var aiStatusLine: String = "Idle"
     @Published var aiLastSuggestion: String? = nil
     @Published var aiLastResponse: GeminiATCResponse? = nil

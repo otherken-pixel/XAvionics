@@ -28,6 +28,8 @@ final class IFRControllerDirector {
     var depMetarRaw: String? = nil
     var dstMetarRaw: String? = nil
     var previousInteractionId: String? = nil
+    /// Set in the Offline Trainer, where the scenario decides the weather.
+    var trainerWeather: SimWeather?
 
     // Compliance & Debrief Metrics
     private(set) var altitudeDeviations = 0
@@ -47,6 +49,8 @@ final class IFRControllerDirector {
     private var lastARTCCSectorKey: String = ""
     private var firedMilestones: Set<String> = []
     private var wasAirborne = false
+    /// The go-around in progress has been reported to the controller.
+    private var missedReported = false
 
     private static let atisLetters = [
         "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
@@ -78,6 +82,10 @@ final class IFRControllerDirector {
         lastVectorCalloutAt = .distantPast
         lastARTCCSectorKey = ""
         firedMilestones.removeAll()
+        missedReported = false
+        // Weather of an earlier flight must not be read out for this one.
+        depMetarRaw = nil
+        dstMetarRaw = nil
 
         let hourIdx = Calendar.current.component(.hour, from: Date()) % Self.atisLetters.count
         depAtisLetter = Self.atisLetters[hourIdx]
@@ -138,6 +146,27 @@ final class IFRControllerDirector {
         clearance = c
     }
 
+    // MARK: - Weather
+
+    /// The weather at a station: the scenario's, its METAR, or what X-Plane has at the aircraft.
+    func weather(at ident: String, values v: [DataRef: Double], variation: Double) -> StationWeather {
+        if let trainerWeather { return StationWeather(trainerWeather) }
+        let pascals = v[.seaLevelPressurePa] ?? 0
+        let simAltimeter = pascals > 80_000 ? (pascals * 0.0002953 * 100).rounded() / 100 : nil
+        let here = StationWeather(windDirMag: Self.normalizeHeading(v[.windFrom] ?? 0),
+                                  windSpeedKt: Int((v[.windSpeed] ?? 0).rounded()),
+                                  altimeterInHg: simAltimeter ?? 29.92)
+        let raw = ident == filedFlight?.departure ? depMetarRaw : dstMetarRaw
+        guard let raw, let metar = StationWeather(metar: raw, variation: variation) else { return here }
+        // X-Plane set to weather of its own: the real altimeter setting would put the aircraft at the wrong height.
+        if let simAltimeter, abs(simAltimeter - metar.altimeterInHg) > 0.15 { return here }
+        return metar
+    }
+
+    func runway(at ident: String, weather: StationWeather, book: AirportBook) -> String {
+        Self.bestRunway(for: ident, windMag: weather.windDirMag ?? 220, book: book)
+    }
+
     // MARK: - Build Authoritative World Snapshot
 
     func buildSnapshot(
@@ -169,12 +198,18 @@ final class IFRControllerDirector {
         let depIdent = filedFlight?.departure ?? navigator?.plan.first?.ident ?? "KUZA"
         let dstIdent = filedFlight?.destination ?? navigator?.plan.last?.ident ?? depIdent
 
-        let windDir = Self.normalizeHeading(v[.windFrom] ?? 220)
-        let windSpd = Int((v[.windSpeed] ?? 8).rounded())
-        let baro = (v[.baro] ?? 29.92) > 25 ? (v[.baro] ?? 29.92) : 29.92
-
-        let depRwy = Self.bestRunway(for: depIdent, windMag: windDir, book: book)
-        let dstRwy = Self.bestRunway(for: dstIdent, windMag: windDir, book: book)
+        let variation = navigator?.variation ?? 0
+        let depWeather = weather(at: depIdent, values: v, variation: variation)
+        let dstWeather = weather(at: dstIdent, values: v, variation: variation)
+        let depRwy = runway(at: depIdent, weather: depWeather, book: book)
+        let dstRwy = runway(at: dstIdent, weather: dstWeather, book: book)
+        // The controller gives the weather of the airport the flight is nearest to.
+        let position = GeoPoint(lat: lat, lon: lon)
+        let nearDestination = navigator.map { nav in
+            guard let first = nav.plan.first, let last = nav.plan.last else { return false }
+            return position.distance(to: last.point) < position.distance(to: first.point)
+        } ?? false
+        let current = nearDestination ? dstWeather : depWeather
 
         let artccLookup = ARTCCDatabase.lookup(at: GeoPoint(lat: lat, lon: lon), altitudeFt: Double(altFt))
         let artccInfo = IFRWorldSnapshot.ARTCCInfo(
@@ -262,9 +297,9 @@ final class IFRControllerDirector {
                 dstAtisLetter: dstAtisLetter,
                 activeDepRunway: depRwy,
                 activeDstRunway: dstRwy,
-                windDirMag: windDir,
-                windSpeedKt: windSpd,
-                altimeterInHg: (baro * 100).rounded() / 100
+                windDirMag: current.windDirMag ?? 0,
+                windSpeedKt: current.windSpeedKt,
+                altimeterInHg: current.altimeterInHg
             ),
             activeClearance: clearance,
             tacticalGeometry: tactical,
@@ -339,7 +374,7 @@ final class IFRControllerDirector {
 
         // 2. FAF Handoff (Approach -> Tower within 2 NM of FAF when cleared for approach)
         if let lat = v[.latitude], let lon = v[.longitude],
-           let hint = computeApproachVectorHint(aircraft: GeoPoint(lat: lat, lon: lon), altFt: Int(altFt), navigator: navigator, dstRwy: Self.bestRunway(for: flight.destination, windMag: Self.normalizeHeading(v[.windFrom] ?? 220), book: book)) {
+           let hint = computeApproachVectorHint(aircraft: GeoPoint(lat: lat, lon: lon), altFt: Int(altFt), navigator: navigator, dstRwy: runway(at: flight.destination, weather: weather(at: flight.destination, values: v, variation: navigator?.variation ?? 0), book: book)) {
             if clearance.clearedApproach != nil && hint.distToFafNm <= 2.2 && !firedMilestones.contains("faf_tower_handoff") && clearance.activeFacilityRole == "approach" {
                 firedMilestones.insert("faf_tower_handoff")
                 return "faf_tower_handoff"
@@ -353,14 +388,28 @@ final class IFRControllerDirector {
             }
         }
 
-        // 3. Missed Approach detection (TO/GA or Navigator missedArmed)
-        if (v[.togaStatus] ?? 0) >= 1 || navigator?.missedArmed == true {
-            if !firedMilestones.contains("missed_approach_\(Int(now.timeIntervalSince1970 / 90))") {
-                firedMilestones.insert("missed_approach_\(Int(now.timeIntervalSince1970 / 90))")
+        // Landed: the next takeoff is not a go-around.
+        if onGround && wasAirborne {
+            clearance.clearedApproach = nil
+            clearance.isClearedToLand = false
+        }
+
+        // 3. Missed approach. TO/GA also lights on every takeoff, and `missedArmed` only means that the
+        // pilot plans to go missed, so neither is enough. Reported once per approach.
+        let leg = navigator?.target?.leg
+        let flyingMissed = leg?.missed == true
+        let onApproach = clearance.clearedApproach != nil || clearance.isClearedToLand || leg?.kind == .approach
+        let goingAround = wasAirborne && (v[.togaStatus] ?? 0) >= 1 && !onGround && onApproach
+        if flyingMissed || goingAround {
+            if !missedReported {
+                missedReported = true
                 clearance.clearedApproach = nil
                 clearance.isClearedToLand = false
+                firedMilestones.remove("faf_tower_handoff")
                 return "missed_approach_initiated"
             }
+        } else if clearance.clearedApproach != nil || clearance.isClearedToLand || onGround {
+            missedReported = false
         }
 
         // 3.5. En-route ARTCC Center sector boundary handoff
@@ -740,7 +789,7 @@ final class IFRControllerDirector {
         if role == "tower" && snapshot.position.onGround {
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: "tower",
-                spokenText: "\(cs), wind \(String(format: "%03d", snapshot.weather.windDirMag)) at \(snapshot.weather.windSpeedKt), runway \(snapshot.weather.activeDepRunway), cleared for takeoff.",
+                spokenText: "\(cs), \(snapshot.weather.windText), runway \(snapshot.weather.activeDepRunway), cleared for takeoff.",
                 clearanceSegments: ["\(cs), runway \(snapshot.weather.activeDepRunway), cleared for takeoff."],
                 numbersSummary: "Runway \(snapshot.weather.activeDepRunway), cleared for takeoff.",
                 maskInTranscript: false, updatedClearance: ActiveClearanceDelta(isReleasedForTakeoff: true),
@@ -752,7 +801,7 @@ final class IFRControllerDirector {
         if role == "tower" && !snapshot.position.onGround {
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: "tower",
-                spokenText: "\(cs), wind \(String(format: "%03d", snapshot.weather.windDirMag)) at \(snapshot.weather.windSpeedKt), runway \(snapshot.weather.activeDstRunway), cleared to land.",
+                spokenText: "\(cs), \(snapshot.weather.windText), runway \(snapshot.weather.activeDstRunway), cleared to land.",
                 clearanceSegments: ["\(cs), runway \(snapshot.weather.activeDstRunway), cleared to land."],
                 numbersSummary: "Runway \(snapshot.weather.activeDstRunway), cleared to land.",
                 maskInTranscript: false, updatedClearance: ActiveClearanceDelta(isClearedToLand: true),
@@ -830,7 +879,7 @@ final class IFRControllerDirector {
             if wasAirborne { return "landed" }
             return gsKt > 4 ? "taxi" : "ramp"
         }
-        if navigator?.missedArmed == true { return "missed" }
+        if navigator?.target?.leg?.missed == true { return "missed" }
         if clearance.clearedApproach != nil { return "approach" }
         if let t = tactical, t.distToFafNm < 18 { return "vectors" }
         if aglFt < 1500 && vsFpm > 200 { return "takeoff" }

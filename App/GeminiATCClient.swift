@@ -170,6 +170,12 @@ struct IFRWorldSnapshot: Codable {
         let windDirMag: Int
         let windSpeedKt: Int
         let altimeterInHg: Double
+
+        /// "wind 220 at 8", "wind calm"
+        var windText: String {
+            if windSpeedKt == 0 { return "wind calm" }
+            return "wind \(windDirMag == 0 ? "variable" : String(format: "%03d", windDirMag)) at \(windSpeedKt)"
+        }
     }
 
     struct ApproachVectorHint: Codable {
@@ -733,12 +739,16 @@ final class GeminiLiveATCSession: ObservableObject {
     var onAudioPCM24k: ((Data) -> Void)?
     var onClearanceUpdate: ((ActiveClearanceDelta) -> Void)?
     var onTurnIdle: (() -> Void)?
+    /// The server or the network ended the session; `disconnect()` does not call this.
+    var onConnectionLost: (() -> Void)?
 
     private var webSocket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var interactionId: String?
     private var currentModelTranscript = ""
     private var currentUserTranscript = ""
+    /// Changes whenever a session starts or ends, so that work for an earlier one stops.
+    private var generation = 0
 
     func connect(voice: String, systemInstruction: String, initialSnapshotJSON: String) async throws {
         disconnect()
@@ -746,6 +756,7 @@ final class GeminiLiveATCSession: ObservableObject {
             throw GeminiATCClient.ClientError.missingAPIKey
         }
         statusText = "Creating Live 1 session..."
+        let attempt = generation
 
         // 1. Create live interaction on v1beta (store: false, lowercase thinking_level, array speech_config)
         let createURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
@@ -803,6 +814,8 @@ final class GeminiLiveATCSession: ObservableObject {
             let msg = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
             throw GeminiATCClient.ClientError.httpError(code, String(msg.prefix(240)))
         }
+        // Disconnected, or connected again, while waiting.
+        guard attempt == generation else { throw CancellationError() }
         interactionId = id
 
         // 2. Connect WebSocket to wss://generativelanguage.googleapis.com/v1beta/interactions/live
@@ -815,21 +828,23 @@ final class GeminiLiveATCSession: ObservableObject {
         try await sendEvent([
             "event_type": "interaction.connect",
             "interaction_id": id
-        ])
+        ], over: ws)
+        guard attempt == generation else { throw CancellationError() }
 
         isConnected = true
         statusText = "Live 1 Connected"
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
+            await self?.receiveLoop(ws)
         }
     }
 
     func disconnect() {
+        generation += 1
         receiveTask?.cancel()
         receiveTask = nil
         if let ws = webSocket {
             Task {
-                try? await self.sendEvent(["event_type": "interaction.complete"])
+                try? await self.sendEvent(["event_type": "interaction.complete"], over: ws)
                 ws.cancel(with: .normalClosure, reason: nil)
             }
         }
@@ -873,15 +888,21 @@ final class GeminiLiveATCSession: ObservableObject {
         }
     }
 
-    private func sendEvent(_ dict: [String: Any]) async throws {
-        guard let ws = webSocket else { return }
+    private func connectionLost() {
+        disconnect()
+        statusText = "Live 1 Disconnected"
+        onConnectionLost?()
+    }
+
+    private func sendEvent(_ dict: [String: Any], over socket: URLSessionWebSocketTask? = nil) async throws {
+        guard let ws = socket ?? webSocket else { return }
         let data = try JSONSerialization.data(withJSONObject: dict)
         guard let str = String(data: data, encoding: .utf8) else { return }
         try await ws.send(.string(str))
     }
 
-    private func receiveLoop() async {
-        while !Task.isCancelled, let ws = webSocket {
+    private func receiveLoop(_ ws: URLSessionWebSocketTask) async {
+        while !Task.isCancelled, webSocket === ws {
             do {
                 let message = try await ws.receive()
                 let text: String?
@@ -894,9 +915,9 @@ final class GeminiLiveATCSession: ObservableObject {
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
                 handleServerEvent(obj)
             } catch {
-                isConnected = false
-                statusText = "Live 1 Disconnected"
-                break
+                // An error from a session that was already replaced says nothing about the current one.
+                if !Task.isCancelled, webSocket === ws { connectionLost() }
+                return
             }
         }
     }
@@ -942,8 +963,7 @@ final class GeminiLiveATCSession: ObservableObject {
                 onTurnIdle?()
             }
         case "interaction.requires_reconnection":
-            statusText = "Reconnecting..."
-            isConnected = false
+            connectionLost()
         default:
             break
         }
