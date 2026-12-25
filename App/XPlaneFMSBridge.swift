@@ -18,6 +18,42 @@ struct XPlaneFMSPacket: Codable, Equatable {
     let waypoints: [XPlaneFMSWaypoint]
 }
 
+/// What to do with a plan that arrives from X-Plane. The pilot's own plan is never cleared or
+/// replaced without a review: X-Plane also reports an empty plan when it starts or loads an aircraft.
+enum FMSInboundAction: Equatable {
+    /// Keep our plan, and send it to X-Plane when `push` is set.
+    case keepOurs(push: Bool)
+    /// The same route: only the leg being flown changed.
+    case followLeg(Int?)
+    /// X-Plane edited a route the two sides shared, or we had none.
+    case adopt
+    /// The two plans were never the same: queue X-Plane's for the pilot to review.
+    case queueForReview
+
+    static func decide(_ packet: XPlaneFMSPacket, ours: XPlaneFMSPacket, inSync: Bool) -> FMSInboundAction {
+        if packet.waypoints.isEmpty { return .keepOurs(push: !inSync && !ours.waypoints.isEmpty) }
+        if packet.isSameRoute(as: ours) {
+            return inSync ? .followLeg(packet.active) : .keepOurs(push: packet.active != ours.active)
+        }
+        if ours.waypoints.isEmpty || inSync { return .adopt }
+        return .queueForReview
+    }
+}
+
+extension XPlaneFMSPacket {
+    /// Compares positions, because X-Plane stores them as floats and may rename a lat/lon entry.
+    func isSameRoute(as other: XPlaneFMSPacket) -> Bool {
+        waypoints.count == other.waypoints.count
+            && zip(waypoints, other.waypoints).allSatisfy { $0.isSamePlace(as: $1.lat, $1.lon) }
+    }
+}
+
+extension XPlaneFMSWaypoint {
+    func isSamePlace(as lat: Double, _ lon: Double) -> Bool {
+        GeoPoint(lat: self.lat, lon: self.lon).distance(to: GeoPoint(lat: lat, lon: lon)) < 0.1
+    }
+}
+
 /// Real-time 2-way UDP Flight Plan Bridge between XAvionics and X-Plane 12's G1000/FMS
 /// (via the drop-in `tools/XAvionics_FMS_Bridge.lua` FlyWithLua script).
 /// - Receives live G1000 flight plans on UDP port 49105 and loads them into `Navigator`.
@@ -41,6 +77,11 @@ final class XPlaneFMSBridge: ObservableObject {
     private var bridgeAddress: sockaddr_in?
     private var lastSyncedSignature = ""
     private var suppressOutboundUntil = Date.distantPast
+    /// X-Plane's plan has been seen since the bridge connected, so the two sides have been compared.
+    private var hasComparedPlans = false
+    /// Both sides hold the same route, so a change in X-Plane is an edit of ours.
+    private var inSync = false
+    private var connectedAt = Date.distantPast
 
     func start(navigator: Navigator, link: XPlaneLink) {
         self.navigator = navigator
@@ -95,6 +136,8 @@ final class XPlaneFMSBridge: ObservableObject {
         guard let navigator, !navigator.isCompanionSlave else { return }
         let pkt = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active)
         lastSyncedSignature = Self.signature(of: pkt)
+        hasComparedPlans = true
+        inSync = true
         sendPacket(pkt)
         lastSyncAt = Date()
     }
@@ -137,7 +180,12 @@ final class XPlaneFMSBridge: ObservableObject {
                 alt: wp.target ?? wp.leg?.altitude ?? 0
             )
         }
-        return XPlaneFMSPacket(op: "set_plan", active: active, waypoints: wpts)
+        // Missed approach legs are not sent, so an index past them means "at the last leg we sent".
+        let index = active.flatMap { index -> Int? in
+            guard !wpts.isEmpty else { return nil }
+            return min(plan.prefix(index).filter { $0.leg?.missed != true }.count, wpts.count - 1)
+        }
+        return XPlaneFMSPacket(op: "set_plan", active: index, waypoints: wpts)
     }
 
     nonisolated static func signature(of pkt: XPlaneFMSPacket) -> String {
@@ -169,6 +217,10 @@ final class XPlaneFMSBridge: ObservableObject {
 
             if !isBridgeConnected {
                 isBridgeConnected = true
+                hasComparedPlans = false
+                inSync = false
+                connectedAt = Date()
+                if pkt.op != "xp_plan" { requestPlan() }
                 navigator?.fmsBridgeConnected = true
                 status = "2-Way G1000 FMS Bridge Connected"
             }
@@ -180,44 +232,48 @@ final class XPlaneFMSBridge: ObservableObject {
     }
 
     private func applyIncomingXPlanePlan(_ pkt: XPlaneFMSPacket) {
-        guard let navigator, !navigator.isCompanionSlave else { return }
-        let sig = Self.signature(of: pkt)
-        guard sig != lastSyncedSignature else { return }
-        lastSyncedSignature = sig
+        guard let navigator, !navigator.isCompanionSlave, !(link?.isBench ?? false) else { return }
+        let ours = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active)
+        let action = FMSInboundAction.decide(pkt, ours: ours, inSync: inSync)
+        hasComparedPlans = true
         suppressOutboundUntil = Date().addingTimeInterval(1.5)
 
-        if pkt.waypoints.isEmpty {
-            if !navigator.plan.isEmpty {
-                navigator.clear()
-                lastSyncAt = Date()
+        switch action {
+        case .keepOurs(let push):
+            if push {
+                pushActivePlanNow()
+                status = "Pushed to X-Plane (\(ours.waypoints.count) wpts)"
+            } else {
+                inSync = !pkt.waypoints.isEmpty
+                // Not sent back at once: the pilot may have cleared X-Plane's plan on purpose.
+                lastSyncedSignature = Self.signature(of: ours)
+                if pkt.waypoints.isEmpty && !ours.waypoints.isEmpty {
+                    status = "X-Plane's plan is empty: kept yours"
+                }
             }
-            return
+        case .followLeg(let index):
+            if let index { navigator.followXPlaneLeg(sentIndex: index) }
+            lastSyncedSignature = currentSignature(navigator)
+        case .adopt:
+            navigator.applySyncedXPlanePlan(pkt.waypoints, activeIndex: pkt.active)
+            inSync = true
+            lastSyncedSignature = currentSignature(navigator)
+            lastSyncAt = Date()
+            status = "Synced from X-Plane (\(pkt.waypoints.count) wpts)"
+        case .queueForReview:
+            navigator.queueXPlanePlanForReview(pkt.waypoints)
+            lastSyncedSignature = Self.signature(of: ours)
+            status = "X-Plane has a different plan: review it in Flight Stream imports"
         }
+    }
 
-        let resolved: [Waypoint] = pkt.waypoints.map { item in
-            let coord = GeoPoint(lat: item.lat, lon: item.lon)
-            if !item.ident.isEmpty,
-               let match = navigator.database.find(item.ident, near: coord).first,
-               match.point.distance(to: coord) < 5.0 {
-                var wp = match
-                if item.alt > 0 { wp.target = item.alt }
-                return wp
-            }
-            let typeCode: String = switch item.type {
-            case 1: "A"
-            case 2: "N"
-            case 3: "V"
-            case 11: "F"
-            default: "U"
-            }
-            var wp = Waypoint(ident: item.ident, type: typeCode, lat: item.lat, lon: item.lon, region: "")
-            if item.alt > 0 { wp.target = item.alt }
-            return wp
-        }
+    private func currentSignature(_ navigator: Navigator) -> String {
+        Self.signature(of: Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active))
+    }
 
-        navigator.applySyncedXPlanePlan(resolved, activeIndex: pkt.active)
-        lastSyncAt = Date()
-        status = "Synced from X-Plane (\(resolved.count) wpts)"
+    /// Asks the script for X-Plane's plan, so the two can be compared before either is changed.
+    private func requestPlan() {
+        sendPacket(XPlaneFMSPacket(op: "get_plan", active: nil, waypoints: []))
     }
 
     private func tick() {
@@ -235,9 +291,15 @@ final class XPlaneFMSBridge: ObservableObject {
               !(link?.isBench ?? false), now > suppressOutboundUntil else { return }
 
         let pkt = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active)
+        if !hasComparedPlans {
+            // Scripts from before "get_plan" never answer; after a while, send ours if there is one.
+            guard now.timeIntervalSince(connectedAt) > 6, !pkt.waypoints.isEmpty else { return }
+            hasComparedPlans = true
+        }
         let sig = Self.signature(of: pkt)
         if sig != lastSyncedSignature {
             lastSyncedSignature = sig
+            inSync = true
             sendPacket(pkt)
             lastSyncAt = now
             status = "Pushed to X-Plane (\(pkt.waypoints.count) wpts)"

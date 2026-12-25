@@ -959,27 +959,104 @@ final class Navigator: ObservableObject {
         }
     }
 
-    /// Applies a flight plan received live from X-Plane's G1000 via `XPlaneFMSBridge`.
-    func applySyncedXPlanePlan(_ waypoints: [Waypoint], activeIndex: Int?) {
-        plan = waypoints
-        offPlan = nil
-        origin = nil
-        obsCourse = nil
-        pattern = nil
-        suspended = false
-        isVectored = false
-        if let idx = activeIndex, waypoints.indices.contains(idx) {
-            active = idx
-        } else if waypoints.count > 1 {
-            active = 1
+    /// Applies a flight plan edited in X-Plane's G1000, received via `XPlaneFMSBridge`. X-Plane only
+    /// knows names and positions, so waypoints we already have keep their procedure, airway, hold
+    /// and constraint details.
+    func applySyncedXPlanePlan(_ items: [XPlaneFMSWaypoint], activeIndex: Int?) {
+        let flying = target
+        let merged = mergeXPlanePlan(items)
+        let index = activeIndex.flatMap { items.indices.contains($0) ? $0 : nil }.map { max($0, 1) }
+        let unchangedLeg = flying != nil && offPlan == nil
+            && index.map { merged.indices.contains($0) && merged[$0].point == flying?.point } ?? false
+        plan = merged
+        if unchangedLeg {
+            active = index
         } else {
-            active = waypoints.isEmpty ? nil : 0
+            offPlan = nil
+            origin = nil
+            obsCourse = nil
+            pattern = nil
+            suspended = false
+            isVectored = false
+            active = merged.count > 1 ? index.map { min($0, merged.count - 1) } ?? 1 : (merged.isEmpty ? nil : 0)
         }
-        if let lastAirport = waypoints.last(where: { $0.type == "A" }) {
+        if let lastAirport = merged.last(where: { $0.type == "A" && $0.leg == nil }) {
             UserDefaults.standard.set(lastAirport.ident, forKey: "destination")
         }
         save()
         update()
+    }
+
+    /// X-Plane moved on to another leg of the same route. Ignored while this navigator is flying
+    /// something X-Plane does not know about.
+    func followXPlaneLeg(sentIndex: Int) {
+        let sent = plan.indices.filter { plan[$0].leg?.missed != true }
+        guard sentIndex > 0, sent.indices.contains(sentIndex) else { return }
+        let index = sent[sentIndex]
+        guard index != active, offPlan == nil, obsCourse == nil, pattern == nil, !suspended,
+              target?.leg == nil, plan[index].leg == nil else { return }
+        activateLeg(index)
+    }
+
+    /// Keeps a conflicting X-Plane plan for the pilot to look at, instead of replacing the active one.
+    func queueXPlanePlanForReview(_ items: [XPlaneFMSWaypoint]) {
+        let waypoints = items.map(waypoint(fromXPlane:))
+        let source = "X-Plane FMS Bridge"
+        // X-Plane reports every keystroke of a plan being entered: keep only the latest, quietly.
+        if let index = pendingImports.firstIndex(where: { $0.source == source }) {
+            let old = pendingImports[index]
+            pendingImports[index] = ImportedFlightPlan(id: old.id, name: old.name, source: source,
+                                                       rawRoute: waypoints.map(\.ident).joined(separator: " "),
+                                                       waypoints: waypoints)
+            savePendingImports()
+            return
+        }
+        enqueueImport(ImportedFlightPlan(name: "X-Plane FMS", source: source,
+                                         rawRoute: waypoints.map(\.ident).joined(separator: " "),
+                                         waypoints: waypoints))
+    }
+
+    private func mergeXPlanePlan(_ items: [XPlaneFMSWaypoint]) -> [Waypoint] {
+        var from = 0
+        var merged: [Waypoint] = items.map { item in
+            guard let match = plan.indices.first(where: {
+                $0 >= from && plan[$0].leg?.missed != true && item.isSamePlace(as: plan[$0].lat, plan[$0].lon)
+            }) else { return waypoint(fromXPlane: item) }
+            from = match + 1
+            var known = plan[match]
+            // X-Plane rounds altitudes to whole feet.
+            if item.alt > 0, abs(item.alt - (known.target ?? known.leg?.altitude ?? 0)) > 1 {
+                known.target = item.alt
+                known.targetKind = nil
+                known.floor = nil
+            }
+            return known
+        }
+        // The missed approach is never sent to X-Plane: keep it for as long as its approach is there.
+        if let map = plan.last(where: { $0.leg?.role == .map }), merged.contains(map) {
+            merged += plan.filter { $0.leg?.missed == true }
+        }
+        return merged
+    }
+
+    private func waypoint(fromXPlane item: XPlaneFMSWaypoint) -> Waypoint {
+        let point = GeoPoint(lat: item.lat, lon: item.lon)
+        var waypoint: Waypoint
+        if !item.ident.isEmpty, let match = database.find(item.ident, near: point).first,
+           match.point.distance(to: point) < 5 {
+            waypoint = match
+        } else {
+            let type = switch item.type {
+            case 1: "A"
+            case 2: "N"
+            case 3: "V"
+            case 11: "F"
+            default: "U"
+            }
+            waypoint = Waypoint(ident: item.ident, type: type, lat: item.lat, lon: item.lon, region: "")
+        }
+        if item.alt > 0 { waypoint.target = item.alt }
+        return waypoint
     }
 
     private func drive(_ g: Guidance, speed: Double) {
