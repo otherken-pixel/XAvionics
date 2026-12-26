@@ -131,8 +131,15 @@ struct CockpitLayoutMetrics: Equatable, Sendable {
     }
 
     /// Duo hardware is identified by a hinge or Duo-sized canvas, not by ordinary iPhone compact width.
+    /// iPad Split View panes can match the Duo aspect range, so pad idiom never counts as Duo.
     var isLikelyDuoHardware: Bool {
+        isLikelyDuoHardware(idiom: nil)
+    }
+
+    func isLikelyDuoHardware(idiom: UIUserInterfaceIdiom?) -> Bool {
         if isMac { return false }
+        let resolvedIdiom = idiom ?? UIDevice.current.userInterfaceIdiom
+        if resolvedIdiom == .pad { return false }
         if hasHardwareHinge { return true }
         return DeviceClass.classifyPhoneCanvas(size) != .iPhone
     }

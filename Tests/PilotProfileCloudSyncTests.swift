@@ -1,5 +1,7 @@
 import XCTest
 import CloudKit
+import SwiftUI
+import UIKit
 @testable import XAvionics
 
 @MainActor
@@ -587,6 +589,57 @@ final class PilotProfileCloudSyncTests: XCTestCase {
             returnedNames: []
         )
         XCTAssertTrue(emptied.isEmpty)
+    }
+
+    func testCloudKitCacheKeepsRecordsThatFailedToFetch() {
+        let pruned = CloudKitPrivateTransport.prunedCacheKeys(
+            existing: ["PilotProfile/aaa", "PilotProfile/bbb", "PilotProfile/ccc", "PanelPresetRecord/ddd"],
+            recordType: "PilotProfile",
+            returnedNames: ["aaa"],
+            failedNames: ["bbb"]
+        )
+        XCTAssertEqual(Set(pruned), ["PilotProfile/aaa", "PilotProfile/bbb", "PanelPresetRecord/ddd"])
+        XCTAssertFalse(pruned.contains("PilotProfile/ccc"), "A clean fetch may still drop records the server no longer returns")
+    }
+
+    func testCompactIPadSplitViewIsNotClassifiedAsDuo() {
+        let splitView = CockpitLayoutMetrics(
+            size: CGSize(width: 500, height: 744),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: true,
+            verticalCompact: false,
+            division: nil,
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertEqual(splitView.posture, .compactCover)
+        XCTAssertEqual(DeviceClass.classifyPhoneCanvas(splitView.size), .duoFolded)
+        XCTAssertFalse(splitView.isLikelyDuoHardware(idiom: .pad))
+        XCTAssertEqual(DeviceClass.from(metrics: splitView, idiom: .pad), .iPad)
+
+        let duoCover = CockpitLayoutMetrics(
+            size: CGSize(width: 466, height: 678),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: true,
+            verticalCompact: false,
+            division: nil,
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertTrue(duoCover.isLikelyDuoHardware(idiom: .phone))
+        XCTAssertEqual(DeviceClass.from(metrics: duoCover, idiom: .phone), .duoFolded)
+        XCTAssertEqual(DeviceClass.from(metrics: duoCover, idiom: .pad), .iPad)
+
+        let ordinaryPhone = CockpitLayoutMetrics(
+            size: CGSize(width: 393, height: 852),
+            safeAreaInsets: EdgeInsets(),
+            horizontalCompact: true,
+            verticalCompact: false,
+            division: nil,
+            occlusions: [],
+            isMac: false
+        )
+        XCTAssertEqual(DeviceClass.from(metrics: ordinaryPhone, idiom: .phone), .iPhone)
     }
 
     func testSettingsSaveCapturesHostAfterDefaultsAreWritten() {
