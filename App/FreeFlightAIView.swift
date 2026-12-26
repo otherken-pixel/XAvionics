@@ -13,6 +13,7 @@ struct FreeFlightAIView: View {
     @State private var dstInput = ""
     @State private var routeInput = "Direct"
     @State private var cruiseAlt = 6000
+    @State private var flightRules: FlightRules = .ifr
     @State private var practiceLoop = false
     @State private var manualCallText = ""
     @State private var showGeminiSettings = false
@@ -216,9 +217,16 @@ struct FreeFlightAIView: View {
                 .font(.caption2)
                 .foregroundStyle(.gray)
 
+            Picker("Flight Rules", selection: $flightRules) {
+                ForEach(FlightRules.allCases) { rules in
+                    Text(rules.rawValue).tag(rules)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack(spacing: 8) {
                 Button {
-                    atc.fileActiveGTNFlightPlan(cruiseAltitudeFt: cruiseAlt, practiceLoop: false)
+                    atc.fileActiveGTNFlightPlan(flightRules: flightRules, cruiseAltitudeFt: cruiseAlt, practiceLoop: false)
                     CockpitHaptics.modeEngage()
                 } label: {
                     Label("File Active GTN Plan", systemImage: "paperplane.fill")
@@ -230,7 +238,7 @@ struct FreeFlightAIView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    atc.fileActiveGTNFlightPlan(cruiseAltitudeFt: max(3000, min(cruiseAlt, 5000)), practiceLoop: true)
+                    atc.fileActiveGTNFlightPlan(flightRules: flightRules, cruiseAltitudeFt: max(3000, min(cruiseAlt, 5000)), practiceLoop: true)
                     CockpitHaptics.modeEngage()
                 } label: {
                     Label("Practice Approaches", systemImage: "arrow.triangle.2.circlepath")
@@ -290,12 +298,13 @@ struct FreeFlightAIView: View {
                     route: routeInput.trimmingCharacters(in: .whitespacesAndNewlines),
                     cruiseAltitudeFt: cruiseAlt,
                     equipmentSuffix: "/G",
-                    practiceApproachLoop: dep == dst
+                    practiceApproachLoop: dep == dst,
+                    flightRules: flightRules
                 )
                 atc.startFreeFlightIFR(flight: flight)
                 CockpitHaptics.modeEngage()
             } label: {
-                Text("FILE CUSTOM IFR FLIGHT")
+                Text("FILE CUSTOM \(flightRules.rawValue.uppercased()) FLIGHT")
                     .font(.caption.bold())
                     .frame(maxWidth: .infinity, minHeight: 34)
                     .background(Color.green.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
@@ -311,16 +320,18 @@ struct FreeFlightAIView: View {
 
     private func activeClearanceCard(_ flight: FiledIFRFlight) -> some View {
         let c = atc.activeIFRClearance
-        let freqStr = String(format: "%.3f", Double(c.activeFacilityFreqKhz) / 1000.0)
+        let targetFreqKhz = (c.handoffState == .issued ? c.pendingHandoff?.frequencyKhz : nil) ?? c.activeFacilityFreqKhz
+        let targetName = (c.handoffState == .issued ? c.pendingHandoff?.stationName : nil) ?? c.activeFacilityName
+        let freqStr = targetFreqKhz > 0 ? String(format: "%.3f", Double(targetFreqKhz) / 1000.0) : "---"
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(flight.routeBadge)
                     .font(.caption.bold().monospaced())
                     .foregroundStyle(.cyan)
                 Spacer()
-                if atc.coachMode == .guided {
+                if atc.coachMode == .guided && targetFreqKhz > 0 {
                     Button("Tune \(freqStr)") {
-                        link.set(.com1Active, to: Double(c.activeFacilityFreqKhz))
+                        link.set(.com1Active, to: Double(targetFreqKhz))
                         link.set(.micSelect, to: 6)
                         link.set(.listenCom1, to: 1)
                         CockpitHaptics.softkeyTap()
@@ -346,7 +357,7 @@ struct FreeFlightAIView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    clearancePill(label: c.activeFacilityName, value: freqStr, color: .cyan)
+                    clearancePill(label: targetName.isEmpty ? "ATC" : targetName, value: freqStr, color: c.handoffState == .issued ? .orange : .cyan)
                     if let alt = c.assignedAltFt {
                         clearancePill(label: "ALT", value: "\(alt)", color: .green)
                     }
@@ -562,10 +573,15 @@ struct FreeFlightAIView: View {
     private var readbackDrillsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("RAPID-FIRE IFR READBACK DRILLS")
+                Text("RAPID-FIRE IFR & VFR RADIO DRILLS")
                     .font(.caption.bold())
                     .foregroundStyle(.cyan)
                 Spacer()
+                if !drillEngine.missedQueue.isEmpty {
+                    Text("\(drillEngine.missedQueue.count) to retry")
+                        .font(.caption2.bold().monospaced())
+                        .foregroundStyle(.orange)
+                }
                 if drillEngine.drillsCompleted > 0 {
                     Text("Streak \(drillEngine.currentStreak) · Avg \(drillEngine.averageScorePct)%")
                         .font(.caption2.bold().monospaced())
@@ -597,6 +613,14 @@ struct FreeFlightAIView: View {
                             .font(.caption2.bold().monospaced())
                             .foregroundStyle(.yellow)
                         Spacer()
+                        if drillEngine.isRepeatingMissed {
+                            Text("REPEAT MISSED")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.25), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
                         Text(drill.category.rawValue)
                             .font(.system(size: 10, weight: .bold))
                             .padding(.horizontal, 6)

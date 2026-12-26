@@ -126,6 +126,74 @@ struct RadioTranscriptEntry: Identifiable, Equatable {
     var stepID: String? = nil
 }
 
+/// Five graded debrief categories (Spec 6.2).
+enum DebriefCategory: String, CaseIterable, Codable, Identifiable, Sendable {
+    case readbacks = "Readbacks"
+    case frequencyUse = "Frequency Use"
+    case altitudeHeading = "Altitude & Heading"
+    case airspace = "Airspace"
+    case phraseology = "Phraseology"
+
+    var id: String { rawValue }
+}
+
+/// One graded deduction recording exact time, ATC instruction, pilot action, and correct response (Spec 6.2).
+struct DebriefDeduction: Identifiable, Equatable, Codable, Sendable {
+    let id: UUID
+    let timestamp: Date
+    let category: DebriefCategory
+    let atcSaid: String
+    let pilotDid: String
+    let correctResponse: String
+
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        category: DebriefCategory,
+        atcSaid: String,
+        pilotDid: String,
+        correctResponse: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.category = category
+        self.atcSaid = atcSaid
+        self.pilotDid = pilotDid
+        self.correctResponse = correctResponse
+    }
+}
+
+/// Separate category scores; any category not tested during the flight is `nil` ("Not graded", Spec 6.2).
+struct DebriefCategoryScores: Equatable, Codable, Sendable {
+    let readbacksPct: Int?
+    let frequencyUsePct: Int?
+    let altitudeHeadingPct: Int?
+    let airspacePct: Int?
+    let phraseologyPct: Int?
+
+    static func formatted(_ pct: Int?) -> String {
+        pct.map { "\($0)%" } ?? "Not graded"
+    }
+
+    func score(for category: DebriefCategory) -> Int? {
+        switch category {
+        case .readbacks:       return readbacksPct
+        case .frequencyUse:    return frequencyUsePct
+        case .altitudeHeading: return altitudeHeadingPct
+        case .airspace:        return airspacePct
+        case .phraseology:     return phraseologyPct
+        }
+    }
+
+    static let ungraded = DebriefCategoryScores(
+        readbacksPct: nil,
+        frequencyUsePct: nil,
+        altitudeHeadingPct: nil,
+        airspacePct: nil,
+        phraseologyPct: nil
+    )
+}
+
 /// Post-flight Radio & Procedural Debrief report shown alongside ApproachTracker.
 struct MissionDebriefReport: Identifiable {
     let id = UUID()
@@ -135,11 +203,52 @@ struct MissionDebriefReport: Identifiable {
     let stepsCompleted: Int
     let totalSteps: Int
     let wrongFreqAttempts: Int
-    let readbackScorePct: Int
+    /// `nil` when no readbacks were graded during the flight ("Not graded", Spec 1.6).
+    let readbackScorePct: Int?
     let cockpitChecksPassed: Int
     let cockpitChecksTotal: Int
     let grade: String
     let highlights: [String]
+    /// Separate per-category scores (Spec 6.2); `nil` categories display "Not graded".
+    let categoryScores: DebriefCategoryScores
+    /// Every deduction with time, what ATC said, what pilot did, and correct response (Spec 6.2).
+    let deductions: [DebriefDeduction]
+
+    init(
+        scenarioTitle: String,
+        route: String,
+        completedAt: Date,
+        stepsCompleted: Int,
+        totalSteps: Int,
+        wrongFreqAttempts: Int,
+        readbackScorePct: Int?,
+        cockpitChecksPassed: Int,
+        cockpitChecksTotal: Int,
+        grade: String,
+        highlights: [String],
+        categoryScores: DebriefCategoryScores? = nil,
+        deductions: [DebriefDeduction] = []
+    ) {
+        self.scenarioTitle = scenarioTitle
+        self.route = route
+        self.completedAt = completedAt
+        self.stepsCompleted = stepsCompleted
+        self.totalSteps = totalSteps
+        self.wrongFreqAttempts = wrongFreqAttempts
+        self.readbackScorePct = readbackScorePct
+        self.cockpitChecksPassed = cockpitChecksPassed
+        self.cockpitChecksTotal = cockpitChecksTotal
+        self.grade = grade
+        self.highlights = highlights
+        self.categoryScores = categoryScores ?? DebriefCategoryScores(
+            readbacksPct: readbackScorePct,
+            frequencyUsePct: nil,
+            altitudeHeadingPct: nil,
+            airspacePct: nil,
+            phraseologyPct: nil
+        )
+        self.deductions = deductions
+    }
 }
 
 /// Virtual ATC controller, real-frequency ATIS broadcaster, live cockpit-action step verifier,
@@ -321,6 +430,8 @@ final class ATCEngine: ObservableObject {
     let ifrDirector = IFRControllerDirector()
     var aiLastAudioData: Data? = nil
     var freeFlightPCM16Buffer = Data()
+    var livePendingPCMChunks: [Data] = []
+    var livePendingDelta: ActiveClearanceDelta? = nil
     var lastFreeFlightATISAt: Date = .distantPast
     var freeFlightATISLoopCount: Int = 0
     var freeFlightATISConfirmed: Bool = false
@@ -332,8 +443,10 @@ final class ATCEngine: ObservableObject {
 
     // Telemetry / scoring counters
     var wrongFreqAttempts = 0
+    var scenarioFreqChecksTotal = 0
     var readbackChecksTotal = 0
     var readbackChecksMatched = 0
+    var scenarioDeductions: [DebriefDeduction] = []
     private var eventTriggered = false
     private var missedPromptTriggered = false
     private var firedHandoffs: Set<String> = []
@@ -447,8 +560,10 @@ final class ATCEngine: ObservableObject {
         missionComplete = false
         hasUnreadATC = false
         wrongFreqAttempts = 0
+        scenarioFreqChecksTotal = 0
         readbackChecksTotal = 0
         readbackChecksMatched = 0
+        scenarioDeductions = []
         eventTriggered = false
         missedPromptTriggered = false
         firedHandoffs = []
@@ -480,9 +595,9 @@ final class ATCEngine: ObservableObject {
         steps = buildSteps(for: scenario)
         currentStepIndex = initialStepIndex(for: startPoint, in: steps)
 
-        let firstFreq = currentStep?.frequencyKhz ?? depAtisKhz ?? lookupFreq(airport: scenario.departure, codes: ["UNICOM", "CLNC", "GND"]) ?? 123050
+        let firstFreq = currentStep?.frequencyKhz ?? depAtisKhz ?? lookupFreq(airport: scenario.departure, codes: ["UNICOM", "CLNC", "GND"]) ?? 0
         let nextFreq = steps.indices.contains(currentStepIndex + 1) ? steps[currentStepIndex + 1].frequencyKhz
-            : (lookupFreq(airport: scenario.departure, codes: ["CLNC", "GND", "TWR", "APP", "UNICOM"], excluding: firstFreq) ?? 121900)
+            : (lookupFreq(airport: scenario.departure, codes: ["CLNC", "GND", "TWR", "APP", "UNICOM"], excluding: firstFreq) ?? firstFreq)
 
         simulator?.configureFlight(
             departure: scenario.departure,
@@ -757,9 +872,16 @@ final class ATCEngine: ObservableObject {
 
         // Special case: ATIS step just requires listening / copying ATIS
         if step.facility == .atis {
+            scenarioFreqChecksTotal += 1
             let tuned = isListeningTo(frequencyKhz: step.frequencyKhz, values: link.values)
             if !tuned {
                 wrongFreqAttempts += 1
+                scenarioDeductions.append(DebriefDeduction(
+                    category: .frequencyUse,
+                    atcSaid: step.situationCue,
+                    pilotDid: "Attempted ATIS without tuning \(step.frequencyMHz)",
+                    correctResponse: "Tune \(step.facilityName) \(step.frequencyMHz) on COM1 or COM2"
+                ))
                 frequencyWarning = "Tune \(step.facilityName) \(step.frequencyMHz) on COM1 or COM2 (and turn monitor ON) to copy ATIS."
                 CockpitAudio.shared.playRadioSquelch(keyDown: true)
                 return
@@ -775,10 +897,17 @@ final class ATCEngine: ObservableObject {
         }
 
         // Verify COM1/COM2 active frequency & PMA1000BT MIC selection!
+        scenarioFreqChecksTotal += 1
         let mic = Int(link.values[.micSelect] ?? 6) // 6 = COM1, 7 = COM2
         let com1Failed = (link.values[.failCom1] ?? 0) >= 6
         if mic == 6 && com1Failed {
             wrongFreqAttempts += 1
+            scenarioDeductions.append(DebriefDeduction(
+                category: .frequencyUse,
+                atcSaid: step.situationCue,
+                pilotDid: "Transmitted on failed COM1",
+                correctResponse: "Switch to MIC 2 / COM2 and tune \(step.facilityName) \(step.frequencyMHz)"
+            ))
             frequencyWarning = "COM 1 has failed! Switch PMA1000BT Audio Panel to MIC 2 + COM 2 and tune \(step.frequencyMHz)."
             CockpitAudio.shared.playRadioSquelch(keyDown: true)
             return
@@ -788,6 +917,12 @@ final class ATCEngine: ObservableObject {
         if !tunedMatch {
             wrongFreqAttempts += 1
             let curStr = String(format: "%.3f", Double(activeKhz) / 1000.0)
+            scenarioDeductions.append(DebriefDeduction(
+                category: .frequencyUse,
+                atcSaid: step.situationCue,
+                pilotDid: "Transmitted on \(curStr) (MIC \(mic == 7 ? "2" : "1"))",
+                correctResponse: "Tune \(step.facilityName) on \(step.frequencyMHz)"
+            ))
             frequencyWarning = "Transmitting on \(curStr) (MIC \(mic == 7 ? "2" : "1")). Tune \(step.facilityName) on \(step.frequencyMHz) and swap to Active!"
             CockpitAudio.shared.playRadioSquelch(keyDown: true)
             return
@@ -832,6 +967,12 @@ final class ATCEngine: ObservableObject {
                 if !eval.missed.isEmpty {
                     // Authentic ATC correction loop: ATC catches the missed item and waits for corrected readback!
                     needsReadbackCorrection = true
+                    scenarioDeductions.append(DebriefDeduction(
+                        category: .readbacks,
+                        atcSaid: step.atcResponse,
+                        pilotDid: spoken,
+                        correctResponse: step.pilotReadbackScript ?? "Read back: \(eval.missed.joined(separator: ", "))"
+                    ))
                     appendLog(.pilot, station: "YOU (\(step.frequencyMHz))", text: spoken, badge: "\(eval.matched.count)/\(step.readbackKeywords.count)")
                     let correction = "\(shortCallsign), negative — verify \(eval.missed.joined(separator: ", ")). Read back."
                     appendLog(.atc, station: step.facilityName, text: correction, badge: "VERIFY", isMasked: false, stepID: step.id)
@@ -1061,11 +1202,13 @@ final class ATCEngine: ObservableObject {
         case .enrouteHold(let fix, let radial, let rightTurns, let efc):
             eventTriggered = true
             hasUnreadATC = true
-            let dir = rightTurns ? "right" : "left"
+            let cardinal = Self.cardinalDirection(forRadial: radial)
+            let turnClause = rightTurns ? "" : ", left turns"
+            let efcTime = Self.utcClockTime(minutesFromNow: efc)
             let segs = [
-                "\(spokenCallsign), expect holding at \(fix).",
-                "Hold on the \(radial) radial, \(dir) turns, 1 minute legs.",
-                "Maintain \(Int(scenario.cruiseAltitudeFt)), expect further clearance in \(efc) minutes."
+                "\(spokenCallsign), expect holding \(cardinal) of \(fix),",
+                "on the \(String(format: "%03d", radial)) radial\(turnClause), 1 minute legs.",
+                "Maintain \(Int(scenario.cruiseAltitudeFt)), expect further clearance at \(efcTime) Zulu."
             ]
             appendLog(.atc, station: "CENTER", text: segs.joined(separator: " "), badge: "HOLD", isMasked: copyByEarEnabled, stepID: "enroute-hold")
             CockpitAudio.shared.speakRadioSegments(segs, pitch: 1.05, rate: controllerPace.speechRate, pauseSeconds: controllerPace.segmentPauseSeconds)
@@ -1235,7 +1378,7 @@ final class ATCEngine: ObservableObject {
                 return r.khz
             }
         }
-        return radios.first(where: { $0.isVhfCom && $0.khz != excluding })?.khz
+        return nil
     }
 
     func appendLog(_ speaker: RadioTranscriptEntry.Speaker, station: String, text: String, badge: String?, isMasked: Bool = false, stepID: String? = nil) {
@@ -1245,6 +1388,22 @@ final class ATCEngine: ObservableObject {
 
     static func fmt(_ khz: Int) -> String {
         String(format: "%.3f", Double(khz) / 1000.0)
+    }
+
+    /// Cardinal/intercardinal holding direction matching a radial from a fix (FAA JO 7110.65BB 4-6-4).
+    nonisolated static func cardinalDirection(forRadial radial: Int) -> String {
+        let deg = ((radial % 360) + 360) % 360
+        let dirs = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"]
+        let idx = Int(((Double(deg) + 22.5) / 45.0).rounded(.down)) % 8
+        return dirs[idx]
+    }
+
+    /// UTC clock time formatted as HHmm (e.g. "1830") for FAA 7110.65BB 4-6-1 EFC / 4-3-4 void times.
+    nonisolated static func utcClockTime(minutesFromNow minutes: Int, now: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HHmm"
+        fmt.timeZone = TimeZone(identifier: "UTC")
+        return fmt.string(from: now.addingTimeInterval(Double(minutes) * 60.0))
     }
 
     nonisolated static func phoneticCallsign(_ tail: String, aircraftType: String? = nil) -> String {

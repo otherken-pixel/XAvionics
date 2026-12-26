@@ -279,10 +279,39 @@ struct InstructorView: View {
                     .background(badgeColor.opacity(0.22), in: Capsule())
                     .foregroundStyle(badgeColor)
             }
-            HStack(spacing: 16) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 8)], alignment: .leading, spacing: 8) {
+                metric("Readbacks", DebriefCategoryScores.formatted(m.categoryScores.readbacksPct))
+                metric("Frequency Use", DebriefCategoryScores.formatted(m.categoryScores.frequencyUsePct))
+                metric("Alt & Heading", DebriefCategoryScores.formatted(m.categoryScores.altitudeHeadingPct))
+                metric("Airspace", DebriefCategoryScores.formatted(m.categoryScores.airspacePct))
+                metric("Phraseology", DebriefCategoryScores.formatted(m.categoryScores.phraseologyPct))
                 metric("Steps", "\(m.stepsCompleted)/\(m.totalSteps)")
-                metric("Readback", "\(m.readbackScorePct)%")
-                metric("Freq Errors", "\(m.wrongFreqAttempts)")
+            }
+            if !m.deductions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Deductions (\(m.deductions.count))")
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                    ForEach(m.deductions) { d in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(d.category.rawValue)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.orange)
+                                Spacer()
+                                Text(d.timestamp.formatted(date: .omitted, time: .standard))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("ATC: \(d.atcSaid)").font(.caption2).foregroundStyle(.secondary)
+                            Text("Pilot: \(d.pilotDid)").font(.caption2).foregroundStyle(.red)
+                            Text("Correct: \(d.correctResponse)").font(.caption2).foregroundStyle(.green)
+                        }
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
             }
             ForEach(m.highlights, id: \.self) { note in
                 Text("• \(note)").font(.caption).foregroundStyle(.secondary)

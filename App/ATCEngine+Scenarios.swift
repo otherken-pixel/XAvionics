@@ -14,13 +14,20 @@ extension ATCEngine {
         let depClnc = lookupFreq(airport: s.departure, codes: ["CLNC", "GND", "APP"])
         let depGnd  = lookupFreq(airport: s.departure, codes: ["GND"])
         let depTwr  = lookupFreq(airport: s.departure, codes: ["TWR"])
-        let depCtaf = lookupFreq(airport: s.departure, codes: ["UNICOM", "TWR"]) ?? 122800
-        let depDep  = lookupFreq(airport: s.departure, codes: ["DEP", "APP"]) ?? 120050
+        let depCtaf = lookupFreq(airport: s.departure, codes: ["UNICOM", "TWR"]) ?? 0
+        let depPt = navigator?.database.find(s.departure, near: nil).first(where: { $0.type == "A" })?.point
+        let dstPt = navigator?.database.find(s.destination, near: depPt).first(where: { $0.type == "A" })?.point
+        let depCenter = depPt.map { ARTCCDatabase.lookup(at: $0, altitudeFt: s.cruiseAltitudeFt) }
+        let dstCenter = dstPt.map { ARTCCDatabase.lookup(at: $0, altitudeFt: s.cruiseAltitudeFt) }
+        let depDep  = lookupFreq(airport: s.departure, codes: ["DEP", "APP"]) ?? depCenter?.frequencyKhz ?? 0
         let dstAtis = lookupFreq(airport: s.destination, codes: ["ATIS"])
-        let dstApp  = lookupFreq(airport: s.destination, codes: ["APP", "DEP"]) ?? depDep
+        let dstApp  = lookupFreq(airport: s.destination, codes: ["APP", "DEP"]) ?? dstCenter?.frequencyKhz ?? depDep
+        let dstAppName = lookupFreq(airport: s.destination, codes: ["APP", "DEP"]) != nil
+            ? "\(s.destination) Approach"
+            : (dstCenter?.sector.name ?? "\(s.destination) Center")
         let dstTwr  = lookupFreq(airport: s.destination, codes: ["TWR"])
         let dstGnd  = lookupFreq(airport: s.destination, codes: ["GND"])
-        let dstCtaf = lookupFreq(airport: s.destination, codes: ["UNICOM", "TWR"]) ?? 122800
+        let dstCtaf = lookupFreq(airport: s.destination, codes: ["UNICOM", "TWR"]) ?? 0
 
         let depTowered = depTwr != nil
         let dstTowered = dstTwr != nil
@@ -48,7 +55,9 @@ extension ATCEngine {
             let clncFreq = depTowered ? (depClnc ?? depGnd ?? depDep) : depDep
             let clncName = depTowered ? "\(s.departure) Clearance" : "\(s.departure) Approach (IFR Release)"
             let depHdgText = s.departureHeadingMag.map { String(format: "fly heading %03d", $0) } ?? "fly runway heading"
-            let voidSeg = depTowered ? nil : "Released for departure, clearance void if not off in 10 minutes."
+            let voidClock = Self.utcClockTime(minutesFromNow: 10)
+            let nowClock = Self.utcClockTime(minutesFromNow: 0)
+            let voidSeg = depTowered ? nil : "Released for departure, clearance void if not off by \(voidClock) Zulu, if not off by \(voidClock) Zulu advise \(clncName) not later than \(voidClock) Zulu of intentions, time \(nowClock) Zulu."
             let sqkStr = String(format: "%04d", s.assignedSquawk)
             let depFreqStr = Self.fmt(depDep)
             var segments = [
@@ -94,6 +103,10 @@ extension ATCEngine {
 
         // 3. Ground Taxi / CTAF Taxi
         if depTowered, let gnd = depGnd {
+            let depTaxi = IFRControllerDirector.spokenTaxiRoute(from: book.entries[s.departure]?.taxiways ?? [])
+            let depRwyDisplay = ReadbackItem.displayRunway(s.depRunway)
+            let viaClause = depTaxi.map { ", taxi via \($0)" } ?? ", taxi to runway \(depRwyDisplay)"
+            let rbVia = depTaxi.map { " via \($0)" } ?? ""
             list.append(ATCStep(
                 id: "ground",
                 title: "Taxi to Runway \(s.depRunway)",
@@ -102,12 +115,12 @@ extension ATCEngine {
                 frequencyKhz: gnd,
                 situationCue: "Call \(s.departure) Ground ready to taxi with Information \(s.weather.atisLetter). Switch GTX 345 to GND.",
                 pilotInitialScript: "\(s.departure) Ground, \(cs), at the FBO with information \(s.weather.atisLetter), ready to taxi.",
-                atcResponse: "\(shortCS), \(s.departure) Ground, Runway \(s.depRunway), taxi via Alpha, hold short Runway \(s.depRunway).",
-                clearanceSegments: ["\(shortCS), \(s.departure) Ground,", "Runway \(s.depRunway), taxi via Alpha,", "hold short Runway \(s.depRunway)."],
-                numbersSummary: "Runway \(s.depRunway) via Alpha | Hold short Runway \(s.depRunway)",
+                atcResponse: "\(shortCS), \(s.departure) Ground, Runway \(depRwyDisplay)\(viaClause), hold short of Runway \(depRwyDisplay).",
+                clearanceSegments: ["\(shortCS), \(s.departure) Ground,", "Runway \(depRwyDisplay)\(viaClause),", "hold short of Runway \(depRwyDisplay)."],
+                numbersSummary: "Runway \(depRwyDisplay)\(rbVia) | Hold short Runway \(depRwyDisplay)",
                 readbackConfirmSpeech: "\(shortCS), readback correct.",
                 maskClearanceText: true,
-                pilotReadbackScript: "Runway \(s.depRunway) via Alpha, hold short Runway \(s.depRunway), \(shortCS).",
+                pilotReadbackScript: "Runway \(depRwyDisplay)\(rbVia), hold short of Runway \(depRwyDisplay), \(shortCS).",
                 readbackKeywords: [s.depRunway, "hold short"],
                 singleTransmission: false
             ))
@@ -203,7 +216,7 @@ extension ATCEngine {
             : "Approach, \(cs), off \(s.departure) climbing to \(Int(s.cruiseAltitudeFt)), request VFR flight following to \(dstName)."
         let depAtcResp = s.isIFR
             ? "\(shortCS), radar contact. Climb and maintain \(Int(s.cruiseAltitudeFt)), proceed on course."
-            : "\(shortCS), radar contact, squawk \(String(format: "%04d", s.assignedSquawk)), altimeter \(String(format: "%.2f", s.weather.altimeterInHg))."
+            : "\(shortCS), squawk \(String(format: "%04d", s.assignedSquawk)) and ident, altimeter \(String(format: "%.2f", s.weather.altimeterInHg))."
         let depReadback = s.isIFR
             ? "Climb and maintain \(Int(s.cruiseAltitudeFt)), on course, \(shortCS)."
             : "Squawk \(String(format: "%04d", s.assignedSquawk)), roger, \(shortCS)."
@@ -227,13 +240,18 @@ extension ATCEngine {
         // 6. Enroute / Special Event Step
         switch s.event {
         case .enrouteHold(let fix, let radial, let rightTurns, let efc):
-            let turnStr = rightTurns ? "right" : "left"
+            let cardinal = Self.cardinalDirection(forRadial: radial)
+            let radialStr = String(format: "%03d", radial)
+            let turnClause = rightTurns ? "" : ", left turns"
+            let efcTime = Self.utcClockTime(minutesFromNow: efc)
             let holdSegs = [
-                "\(shortCS), hold at \(fix),",
-                "on the \(radial) radial, \(turnStr) turns, 1 minute legs.",
+                "\(shortCS), hold \(cardinal) of \(fix)",
+                "on the \(radialStr) radial\(turnClause), 1 minute legs.",
                 "Maintain \(Int(s.cruiseAltitudeFt)),",
-                "expect further clearance in \(efc) minutes."
+                "expect further clearance at \(efcTime) Zulu."
             ]
+            var holdKws = [cardinal, fix, radialStr, String(Int(s.cruiseAltitudeFt))]
+            if !rightTurns { holdKws.append("left") }
             list.append(ATCStep(
                 id: "enroute-hold",
                 title: "ATC Holding Clearance at \(fix)",
@@ -244,11 +262,11 @@ extension ATCEngine {
                 pilotInitialScript: "Center, \(cs), level \(Int(s.cruiseAltitudeFt)).",
                 atcResponse: holdSegs.joined(separator: " "),
                 clearanceSegments: holdSegs,
-                numbersSummary: "Hold at \(fix) | \(radial) radial | \(turnStr) turns | Maintain \(Int(s.cruiseAltitudeFt)) | EFC \(efc) minutes",
+                numbersSummary: "Hold \(cardinal) of \(fix) | \(radialStr) radial\(turnClause) | Maintain \(Int(s.cruiseAltitudeFt)) | EFC \(efcTime)Z",
                 readbackConfirmSpeech: "\(shortCS), readback correct. Report established in the hold.",
                 maskClearanceText: true,
-                pilotReadbackScript: "Hold at \(fix) on the \(radial) radial, \(turnStr) turns, maintain \(Int(s.cruiseAltitudeFt)), EFC in \(efc), \(shortCS).",
-                readbackKeywords: [fix, String(radial), turnStr, String(Int(s.cruiseAltitudeFt))],
+                pilotReadbackScript: "Hold \(cardinal) of \(fix) on the \(radialStr) radial\(turnClause), maintain \(Int(s.cruiseAltitudeFt)), EFC \(efcTime) Zulu, \(shortCS).",
+                readbackKeywords: holdKws,
                 singleTransmission: false
             ))
         case .com1Failure:
@@ -294,8 +312,8 @@ extension ATCEngine {
                 frequencyKhz: depDep,
                 situationCue: "Engine out! Pitch for Vg (\(AircraftProfile.current.vg) kt), activate Smart Glide, squawk 7700, transmit Mayday.",
                 pilotInitialScript: "Mayday, Mayday, Mayday, Charlotte Approach, \(cs), engine failure at \(Int(s.cruiseAltitudeFt)) feet, gliding direct nearest airport via Smart Glide, squawking 7700.",
-                atcResponse: "\(shortCS), roger Mayday, radar contact. All runways clear, advise souls on board and fuel remaining when able.",
-                readbackConfirmSpeech: "\(shortCS), emergency equipment standing by.",
+                atcResponse: "\(shortCS), roger Mayday, radar contact. Advise intentions, souls on board, and fuel remaining when able.",
+                readbackConfirmSpeech: "\(shortCS), roger, emergency equipment standing by.",
                 maskClearanceText: false,
                 pilotReadbackScript: "Two souls on board, gliding for landing, \(shortCS).",
                 readbackKeywords: ["souls"],
@@ -376,30 +394,79 @@ extension ATCEngine {
             ))
         }
 
-        // 8. Approach Clearance
+        // 8. Approach Clearance (IFR) or Terminal VFR Arrival (Spec 1.8)
         let appTitle = s.isIFR ? "Approach Clearance — \(s.approachName)" : "Terminal Arrival — \(s.destination)"
         let appElev = runways.elevations[s.destination] ?? 700
         let interceptAlt = Int(((appElev + 2000) / 100).rounded() * 100)
-        let appSegs = s.isIFR
-            ? ["\(shortCS), \(s.destination) Approach,", "maintain \(interceptAlt) until established,", "cleared \(s.approachName) approach.", "Contact Tower when established."]
-            : ["\(shortCS), \(s.destination) Approach,", "cleared visual approach Runway \(s.destRunway),", "contact Tower."]
+        let dstRwyDisplay = ReadbackItem.displayRunway(s.destRunway)
+        let spokenApp = IFRControllerDirector.spokenApproachName(approachTitle: s.approachName, runway: s.destRunway)
+
+        let appSegs: [String]
+        let appNumbers: String
+        let appReadback: String
+        let appKeywords: [String]
+        if s.isIFR {
+            if let twr = dstTwr {
+                let twrFreq = Self.fmt(twr)
+                appSegs = [
+                    "\(shortCS), \(dstAppName),",
+                    "maintain \(interceptAlt) until established,",
+                    "cleared \(spokenApp).",
+                    "Contact \(s.destination) Tower on \(twrFreq) when established."
+                ]
+                appNumbers = "Maintain \(interceptAlt) until established | Cleared \(spokenApp) | Tower \(twrFreq)"
+                appReadback = "Maintain \(interceptAlt) until established, cleared \(spokenApp), Tower \(twrFreq), \(shortCS)."
+                appKeywords = [String(interceptAlt), "cleared", twrFreq]
+            } else {
+                // Untowered IFR destination (FAA JO 7110.65BB 4-2-10 & 4-8-8)
+                appSegs = [
+                    "\(shortCS), \(dstAppName),",
+                    "maintain \(interceptAlt) until established,",
+                    "cleared \(spokenApp).",
+                    "Report cancellation of IFR this frequency or with \(dstAppName), change to advisory frequency approved."
+                ]
+                appNumbers = "Maintain \(interceptAlt) until established | Cleared \(spokenApp) | Advisory frequency approved"
+                appReadback = "Maintain \(interceptAlt) until established, cleared \(spokenApp), advisory frequency approved, \(shortCS)."
+                appKeywords = [String(interceptAlt), "cleared"]
+            }
+        } else {
+            // VFR arrival: NEVER issue "cleared visual approach" (JO 7110.65BB 7-4-1 is IFR-only)
+            if let twr = dstTwr {
+                let twrFreq = Self.fmt(twr)
+                appSegs = [
+                    "\(shortCS), \(dstAppName),",
+                    "proceed direct \(s.destination) for Runway \(dstRwyDisplay),",
+                    "contact \(s.destination) Tower on \(twrFreq)."
+                ]
+                appNumbers = "Runway \(dstRwyDisplay) | Tower \(twrFreq)"
+                appReadback = "Direct \(s.destination) for Runway \(dstRwyDisplay), Tower \(twrFreq), \(shortCS)."
+                appKeywords = [s.destRunway, twrFreq]
+            } else {
+                appSegs = [
+                    "\(shortCS), \(dstAppName),",
+                    "radar service terminated, squawk VFR,",
+                    "change to advisory frequency approved."
+                ]
+                appNumbers = "Squawk 1200 | Advisory frequency approved"
+                appReadback = "Squawk VFR, advisory frequency approved, \(shortCS)."
+                appKeywords = ["vfr"]
+            }
+        }
         list.append(ATCStep(
             id: "approach",
             title: appTitle,
             facility: .approach,
-            facilityName: "\(s.destination) Approach",
+            facilityName: dstAppName,
             frequencyKhz: dstApp,
-            situationCue: "Check in with \(s.destination) Approach with Information \(s.weather.atisLetter). Copy clearance, read back, and arm APR / VNAV.",
-            pilotInitialScript: "\(s.destination) Approach, \(cs), descending to \(interceptAlt) with information \(s.weather.atisLetter).",
+            situationCue: "Check in with \(dstAppName) with Information \(s.weather.atisLetter). Copy instructions and read back.",
+            pilotInitialScript: "\(dstAppName), \(cs), descending to \(interceptAlt) with information \(s.weather.atisLetter).",
             atcResponse: appSegs.joined(separator: " "),
             clearanceSegments: appSegs,
-            numbersSummary: s.isIFR ? "Maintain \(interceptAlt) until established | Cleared \(s.approachName)" : "Cleared visual Runway \(s.destRunway)",
+            numbersSummary: appNumbers,
             readbackConfirmSpeech: "\(shortCS), readback correct.",
             maskClearanceText: true,
-            pilotReadbackScript: s.isIFR
-                ? "Maintain \(interceptAlt) until established, cleared \(s.approachName), \(shortCS)."
-                : "Cleared visual Runway \(s.destRunway), \(shortCS).",
-            readbackKeywords: s.isIFR ? [String(interceptAlt), "cleared"] : [s.destRunway, "cleared"],
+            pilotReadbackScript: appReadback,
+            readbackKeywords: appKeywords,
             singleTransmission: false
         ))
 
@@ -445,6 +512,9 @@ extension ATCEngine {
                 singleTransmission: false
             ))
             if let gnd = dstGnd {
+                let dstTaxi = IFRControllerDirector.spokenTaxiRoute(from: book.entries[s.destination]?.taxiways ?? [])
+                let viaClause = dstTaxi.map { " via \($0)" } ?? ""
+                let rbKw = dstTaxi != nil ? [dstTaxi!.split(separator: ",").first.map(String.init)?.trimmingCharacters(in: .whitespaces).lowercased() ?? "fbo"] : ["fbo"]
                 list.append(ATCStep(
                     id: "dest-ground",
                     title: "Clear of Runway & Taxi to Parking",
@@ -453,29 +523,47 @@ extension ATCEngine {
                     frequencyKhz: gnd,
                     situationCue: "After landing rollout, clear Runway \(s.destRunway) and contact \(s.destination) Ground for taxi to FBO.",
                     pilotInitialScript: "\(s.destination) Ground, \(cs), clear of Runway \(s.destRunway), taxi to the FBO.",
-                    atcResponse: "\(shortCS), taxi to the FBO via Alpha. Welcome to \(dstName).",
-                    numbersSummary: "Taxi to FBO via Alpha",
+                    atcResponse: "\(shortCS), taxi to the FBO\(viaClause). Welcome to \(dstName).",
+                    numbersSummary: "Taxi to FBO\(viaClause)",
                     readbackConfirmSpeech: nil,
                     maskClearanceText: false,
-                    pilotReadbackScript: "Taxi to FBO via Alpha, \(shortCS).",
-                    readbackKeywords: ["alpha"],
+                    pilotReadbackScript: "Taxi to FBO\(viaClause), \(shortCS).",
+                    readbackKeywords: rbKw,
                     singleTransmission: false
                 ))
             }
         } else {
             list.append(ATCStep(
                 id: "dest-ctaf",
-                title: "CTAF Final & Cancel IFR",
+                title: s.isIFR ? "CTAF Final — RWY \(s.destRunway)" : "CTAF Pattern & Final — RWY \(s.destRunway)",
                 facility: .ctaf,
                 facilityName: "\(s.destination) CTAF",
                 frequencyKhz: dstCtaf,
-                situationCue: "Switch to \(s.destination) CTAF (\(Self.fmt(dstCtaf))), announce final Runway \(s.destRunway), land & cancel IFR.",
-                pilotInitialScript: "\(dstName) traffic, \(cs), 3 mile final Runway \(s.destRunway), full stop, \(dstName).",
+                situationCue: "Switch to \(s.destination) CTAF (\(Self.fmt(dstCtaf))), announce final Runway \(s.destRunway), and land.",
+                pilotInitialScript: "\(dstName) traffic, \(cs), 3 mile final Runway \(dstRwyDisplay), full stop, \(dstName).",
                 atcResponse: "",
                 pilotReadbackScript: nil,
                 readbackKeywords: [s.destRunway],
                 singleTransmission: true
             ))
+            if s.isIFR {
+                list.append(ATCStep(
+                    id: "cancel-ifr",
+                    title: "Cancel IFR with \(dstAppName)",
+                    facility: .approach,
+                    facilityName: dstAppName,
+                    frequencyKhz: dstApp,
+                    situationCue: "After landing safely at untowered \(s.destination), contact \(dstAppName) on \(Self.fmt(dstApp)) to cancel your IFR flight plan.",
+                    pilotInitialScript: "\(dstAppName), \(cs), on the ground at \(dstName), cancel IFR.",
+                    atcResponse: "\(shortCS), IFR cancellation received, good day.",
+                    numbersSummary: "IFR cancellation received",
+                    readbackConfirmSpeech: nil,
+                    maskClearanceText: false,
+                    pilotReadbackScript: nil,
+                    readbackKeywords: ["cancel"],
+                    singleTransmission: true
+                ))
+            }
         }
 
         return list
@@ -498,24 +586,40 @@ extension ATCEngine {
     func recordDebriefReport() {
         guard let s = activeScenario else { return }
         let completed = steps.filter(\.completed).count
-        let pct = readbackChecksTotal > 0 ? Int((Double(readbackChecksMatched) / Double(readbackChecksTotal) * 100).rounded()) : 100
+        let pct: Int? = readbackChecksTotal > 0
+            ? Int((Double(readbackChecksMatched) / Double(readbackChecksTotal) * 100).rounded())
+            : nil
         let checksPassed = liveChecks.filter(\.satisfied).count
         let grade: String
-        if wrongFreqAttempts == 0 && pct >= 90 {
-            grade = "CHECKRIDE PASS · SHARP"
-        } else if wrongFreqAttempts <= 2 && pct >= 70 {
-            grade = "PASS · GOOD COMMS"
+        if let pct {
+            if wrongFreqAttempts == 0 && pct >= 90 {
+                grade = "CHECKRIDE PASS · SHARP"
+            } else if wrongFreqAttempts <= 2 && pct >= 70 {
+                grade = "PASS · GOOD COMMS"
+            } else {
+                grade = "PRACTICE AGAIN"
+            }
         } else {
-            grade = "PRACTICE AGAIN"
+            grade = wrongFreqAttempts == 0 ? "COMPLETED · NOT GRADED" : "PRACTICE AGAIN"
         }
         var notes: [String] = []
         notes.append("Completed \(completed)/\(steps.count) real-world ATC & flight steps")
-        notes.append("Radio readback accuracy: \(pct)%")
+        notes.append(pct.map { "Radio readback accuracy: \($0)%" } ?? "Radio readback accuracy: Not graded")
         if wrongFreqAttempts > 0 {
             notes.append("Frequency/MIC tuning corrections needed: \(wrongFreqAttempts)")
         } else {
             notes.append("Zero wrong-frequency or wrong-MIC transmissions!")
         }
+        let freqPct: Int? = scenarioFreqChecksTotal > 0
+            ? max(0, Int((Double(max(0, scenarioFreqChecksTotal - wrongFreqAttempts)) / Double(scenarioFreqChecksTotal) * 100).rounded()))
+            : nil
+        let scores = DebriefCategoryScores(
+            readbacksPct: pct,
+            frequencyUsePct: freqPct,
+            altitudeHeadingPct: nil,
+            airspacePct: nil,
+            phraseologyPct: nil
+        )
         let report = MissionDebriefReport(
             scenarioTitle: s.title,
             route: s.routeBadge,
@@ -527,7 +631,9 @@ extension ATCEngine {
             cockpitChecksPassed: checksPassed,
             cockpitChecksTotal: max(1, liveChecks.count),
             grade: grade,
-            highlights: notes
+            highlights: notes,
+            categoryScores: scores,
+            deductions: scenarioDeductions
         )
         debriefReports.insert(report, at: 0)
         if debriefReports.count > 15 { debriefReports = Array(debriefReports.prefix(15)) }
