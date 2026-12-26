@@ -52,3 +52,7 @@ python3 tools/build_obstacles.py path/to/DOF.CSV 300
 4. In X-Plane 12 → **Settings → Network**, leave UDP receive port at **`49000`** with incoming connections enabled. Leave Host blank in XAVIONICS for automatic `BECN` discovery (or enter `127.0.0.1` on the same Mac).
 5. Allow macOS/iPadOS **Local Network** access when prompted.
 6. On an iPad, automatic discovery needs Apple's multicast entitlement (`com.apple.developer.networking.multicast`), which Apple grants on request to a paid developer team. Without it, enter the X-Plane computer's IP address as the host.
+
+## Panel packs (StoreKit 2)
+
+The current SR22 suite stays free. Future panel packs are non-consumable in-app purchases (`com.xavionics.app.panel.*`) with Family Sharing. The Xcode scheme uses `XAvionics.storekit` for local purchase testing. **Settings → Avionics Store / Upgrades** opens the store sheet; paid packs stay in a Coming Soon preview until those panel views ship.

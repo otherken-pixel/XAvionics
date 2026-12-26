@@ -47,8 +47,11 @@ struct RootView: View {
     /// Plain reference to the shared cockpit so RootView never re-evaluates on 20–30 Hz telemetry ticks.
     let cockpit: Cockpit
     @ObservedObject private var session: CockpitSessionState
+    @EnvironmentObject private var entitlements: EntitlementManager
+    @EnvironmentObject private var demoMode: DemoModeManager
 
     @State private var showSettings = false
+    @State private var showStore = false
     @State private var showInstructor = false
     @State private var showScenarios = false
     @State private var showATC = false
@@ -272,7 +275,13 @@ struct RootView: View {
                     }
 
                     Group {
-                        if metrics.posture == .flexTabletop && autoFlexPose {
+                        if !screen.isAvailable(
+                            on: DeviceClass.from(metrics: metrics),
+                            entitlements: entitlements,
+                            demo: demoMode
+                        ) {
+                            lockedScreenPlaceholder(device: DeviceClass.from(metrics: metrics))
+                        } else if metrics.posture == .flexTabletop && autoFlexPose {
                             FlexTabletopView(
                                 division: metrics.horizontalSplitDivision,
                                 pfd: { pfd },
@@ -295,6 +304,9 @@ struct RootView: View {
                         } else {
                             instruments(metrics: metrics, dockedTopBar: dockedTrainerBar)
                         }
+                    }
+                    .overlay {
+                        demoWatermarkIfNeeded
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -353,6 +365,7 @@ struct RootView: View {
                         ScreenSwitcherButton(
                             screen: $screen,
                             isDuoUnfolded: metrics.isDuoUnfolded,
+                            deviceClass: DeviceClass.from(metrics: metrics),
                             supportsWindows: supportsWindows,
                             onOpenWindow: { openWindow(value: $0) }
                         )
@@ -436,6 +449,13 @@ struct RootView: View {
                 navigator.release()
                 link.start(host: newHost)
             }
+            .environmentObject(entitlements)
+            .environmentObject(demoMode)
+        }
+        .sheet(isPresented: $showStore) {
+            AvionicsStoreView()
+                .environmentObject(entitlements)
+                .environmentObject(demoMode)
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -455,6 +475,30 @@ struct RootView: View {
         didApplyDefaultDuoScreen = true
         if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
             screen = .duoStack
+        }
+    }
+
+    @ViewBuilder
+    private func lockedScreenPlaceholder(device: DeviceClass) -> some View {
+        let locked = screen.panelIDs.first { !entitlements.isUnlocked($0) && !demoMode.isDemoActive(for: $0) }
+        if let locked, let module = PanelRegistry.module(for: locked) {
+            module.makeView(context: PanelContext(device: device, isDemo: false))
+        } else {
+            Text("This panel is not available on this device.")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+        }
+    }
+
+    @ViewBuilder
+    private var demoWatermarkIfNeeded: some View {
+        if let panel = screen.panelIDs.first(where: { demoMode.isDemoActive(for: $0) && !entitlements.isUnlocked($0) }) {
+            DemoWatermarkOverlay(
+                panelName: PanelRegistry.displayName(for: panel),
+                remaining: demoMode.remaining(for: panel),
+                onUpgrade: { showStore = true }
+            )
         }
     }
 }
@@ -534,6 +578,7 @@ private struct QuickLayoutToggleButton: View {
 private struct ScreenSwitcherButton: View {
     @Binding var screen: Screen
     let isDuoUnfolded: Bool
+    let deviceClass: DeviceClass
     let supportsWindows: Bool
     let onOpenWindow: (Screen) -> Void
     @State private var isPresented = false
@@ -554,6 +599,7 @@ private struct ScreenSwitcherButton: View {
             ScreenSwitcherPopover(
                 screen: $screen,
                 isDuoUnfolded: isDuoUnfolded,
+                deviceClass: deviceClass,
                 supportsWindows: supportsWindows,
                 onSelect: { chosen in
                     screen = chosen
@@ -574,11 +620,26 @@ private struct ScreenSwitcherButton: View {
 private struct ScreenSwitcherPopover: View {
     @Binding var screen: Screen
     let isDuoUnfolded: Bool
+    let deviceClass: DeviceClass
     let supportsWindows: Bool
     let onSelect: (Screen) -> Void
     let onOpenWindow: (Screen) -> Void
+    @EnvironmentObject private var entitlements: EntitlementManager
+    @EnvironmentObject private var demoMode: DemoModeManager
 
     private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+
+    private var instrumentChoices: [Screen] {
+        Screen.availableInstruments(on: deviceClass, entitlements: entitlements, demo: demoMode)
+    }
+
+    private var layoutChoices: [Screen] {
+        let layouts = Screen.availableLayouts(on: deviceClass, entitlements: entitlements, demo: demoMode)
+        if isDuoUnfolded {
+            return layouts.filter { $0 != .duoStack && $0 != .duoSplit }
+        }
+        return layouts
+    }
 
     private func icon(for s: Screen) -> String {
         switch s {
@@ -611,17 +672,14 @@ private struct ScreenSwitcherPopover: View {
 
                 sectionHeader("INSTRUMENTS")
                 LazyVGrid(columns: columns, spacing: 8) {
-                    ForEach(Screen.instruments, id: \.self) { choice in
+                    ForEach(instrumentChoices, id: \.self) { choice in
                         screenTile(choice)
                     }
                 }
 
                 sectionHeader(isDuoUnfolded ? "OTHER PANEL LAYOUTS" : "MULTI-PANEL LAYOUTS")
                 LazyVGrid(columns: columns, spacing: 8) {
-                    let others: [Screen] = isDuoUnfolded
-                        ? [.pfdMfd, .pfdGtn, .quad, .panel]
-                        : Screen.layouts
-                    ForEach(others, id: \.self) { choice in
+                    ForEach(layoutChoices, id: \.self) { choice in
                         screenTile(choice)
                     }
                 }
@@ -631,11 +689,11 @@ private struct ScreenSwitcherPopover: View {
                     sectionHeader("OPEN IN NEW WINDOW")
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(Screen.instruments, id: \.self) { choice in
+                            ForEach(instrumentChoices, id: \.self) { choice in
                                 Button {
                                     onOpenWindow(choice)
                                 } label: {
-                                    Text(choice.rawValue)
+                                    Text(choice.pickerTitle)
                                         .font(.caption.bold())
                                         .padding(.horizontal, 10).padding(.vertical, 6)
                                         .background(Color(white: 0.2), in: Capsule())
@@ -672,7 +730,7 @@ private struct ScreenSwitcherPopover: View {
                     .font(.subheadline)
                     .foregroundStyle(active ? .black : .cyan)
                     .frame(width: 20)
-                Text(choice.rawValue)
+                Text(choice.pickerTitle)
                     .font(.caption.bold())
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
@@ -831,6 +889,7 @@ private struct DockedTrainerTopBar: View {
             ScreenSwitcherButton(
                 screen: $screen,
                 isDuoUnfolded: isDuoUnfolded,
+                deviceClass: isDuoUnfolded ? .duoUnfolded : DeviceClass.current(),
                 supportsWindows: supportsWindows,
                 onOpenWindow: onOpenWindow
             )
@@ -886,6 +945,8 @@ struct SettingsView: View {
     @EnvironmentObject private var fmsBridge: XPlaneFMSBridge
     @EnvironmentObject private var link: XPlaneLink
     @EnvironmentObject private var keyboard: KeyboardShortcutManager
+    @EnvironmentObject private var entitlements: EntitlementManager
+    @EnvironmentObject private var demoMode: DemoModeManager
     @AppStorage(SettingKey.aircraftProfile) private var profileID = AircraftProfile.sr22G1.id
     @AppStorage(SettingKey.oilTempSourceUnit) private var oilTempSourceUnit = EngineComputer.OilTempSourceUnit.auto.rawValue
     @AppStorage(SettingKey.vr) private var vr = 70
@@ -899,9 +960,17 @@ struct SettingsView: View {
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     @State private var geminiKeyDraft = ""
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
+    @State private var showStore = false
     @Environment(\.dismiss) private var dismiss
 
     private var activeProfile: AircraftProfile { AircraftProfile.forID(profileID) }
+
+    private var settingsDeviceClass: DeviceClass { DeviceClass.current() }
+
+    private var availableScreens: [Screen] {
+        Screen.availableInstruments(on: settingsDeviceClass, entitlements: entitlements, demo: demoMode)
+            + Screen.availableLayouts(on: settingsDeviceClass, entitlements: entitlements, demo: demoMode)
+    }
 
     var body: some View {
         NavigationStack {
@@ -1171,7 +1240,26 @@ struct SettingsView: View {
                 }
                 Section("This window shows") {
                     Picker("Screen", selection: $screen) {
-                        ForEach(Screen.instruments + Screen.layouts, id: \.self) { Text($0.rawValue) }
+                        ForEach(availableScreens, id: \.self) { Text($0.pickerTitle) }
+                    }
+                }
+                Section("Avionics Store") {
+                    Button {
+                        showStore = true
+                        CockpitHaptics.softkeyTap()
+                    } label: {
+                        Label("Avionics Store / Upgrades", systemImage: "cart")
+                    }
+                    Text(AvionicsFeatureFlag.isStoreEnabled
+                         ? "Buy extra panel packs, restore purchases, or try a demo."
+                         : "Coming Soon — extra panel packs are not on sale yet. The current SR22 suite stays free.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Restore Purchases") {
+                        Task {
+                            try? await entitlements.restore()
+                            CockpitHaptics.softkeyTap()
+                        }
                     }
                 }
                 Section("iPhone Duo & Display Ergonomics") {
@@ -1191,6 +1279,11 @@ struct SettingsView: View {
                     save(host, screen, bench)
                     dismiss()
                 }
+            }
+            .sheet(isPresented: $showStore) {
+                AvionicsStoreView()
+                    .environmentObject(entitlements)
+                    .environmentObject(demoMode)
             }
         }
     }

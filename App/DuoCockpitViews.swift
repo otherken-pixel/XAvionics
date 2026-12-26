@@ -699,6 +699,14 @@ struct CoverQuickSwitcherView<GI275: View, GFC: View, PFD: View, MFD: View>: Vie
     @ViewBuilder let gfc: () -> GFC
     @ViewBuilder let pfd: () -> PFD
     @ViewBuilder let mfd: () -> MFD
+    @EnvironmentObject private var entitlements: EntitlementManager
+    @EnvironmentObject private var demoMode: DemoModeManager
+
+    private var availableTabs: [CoverTab] {
+        CoverTab.allCases.filter {
+            $0.isAvailable(on: .duoFolded, entitlements: entitlements, demo: demoMode)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -715,14 +723,14 @@ struct CoverQuickSwitcherView<GI275: View, GFC: View, PFD: View, MFD: View>: Vie
 
             // Bottom one-thumb tab bar (safe-area friendly, >= 46 pt tall)
             HStack(spacing: 4) {
-                ForEach(CoverTab.allCases, id: \.self) { tab in
+                ForEach(availableTabs, id: \.self) { tab in
                     Button {
                         selectedTab = tab
                         CockpitHaptics.softkeyTap()
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: tab.icon).font(.system(size: 14, weight: .semibold))
-                            Text(tab.rawValue).font(.system(size: 10, weight: .bold))
+                            Text(tab.pickerTitle).font(.system(size: 10, weight: .bold))
                                 .lineLimit(1).minimumScaleFactor(0.75)
                         }
                         .foregroundStyle(selectedTab == tab ? .cyan : .gray)

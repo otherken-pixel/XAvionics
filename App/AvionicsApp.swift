@@ -75,6 +75,8 @@ final class Cockpit: ObservableObject {
 @main
 struct AvionicsApp: App {
     @StateObject private var cockpit = Cockpit()
+    @StateObject private var entitlements = EntitlementManager()
+    @StateObject private var demoMode = DemoModeManager()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -94,6 +96,8 @@ struct AvionicsApp: App {
                 .environmentObject(cockpit.simulator)
                 .environmentObject(cockpit.atc)
                 .environmentObject(cockpit.keyboard)
+                .environmentObject(entitlements)
+                .environmentObject(demoMode)
                 .onOpenURL { url in
                     cockpit.connext.handleIncomingFile(url)
                 }

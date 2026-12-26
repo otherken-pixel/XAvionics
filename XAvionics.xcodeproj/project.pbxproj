@@ -20,6 +20,7 @@
 		A10000000000000000000001 /* XAvionics.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = XAvionics.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1000000000000000000000F /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
 		A10000000000000000000011 /* XAvionicsTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = XAvionicsTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000000000000000000001B /* XAvionics.storekit */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = XAvionics.storekit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -40,6 +41,7 @@
 			isa = PBXGroup;
 			children = (
 				A1000000000000000000000F /* Config.xcconfig */,
+				A1000000000000000000001B /* XAvionics.storekit */,
 				A10000000000000000000002 /* App */,
 				A10000000000000000000012 /* Tests */,
 				A10000000000000000000004 /* Products */,

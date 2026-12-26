@@ -1,0 +1,100 @@
+{
+  "identifier" : "A7C3E91B",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "14.99",
+      "familyShareable" : true,
+      "internalID" : "XA1000NXI",
+      "localizations" : [
+        {
+          "description" : "G1000 NXi PFD/MFD and integrated autopilot.",
+          "displayName" : "G1000 NXi Pack",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.xavionics.app.panel.g1000nxi",
+      "referenceName" : "G1000 NXi Pack",
+      "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "12.99",
+      "familyShareable" : true,
+      "internalID" : "XA3XTOUCH",
+      "localizations" : [
+        {
+          "description" : "G3X Touch PFD/MFD for experimental aircraft.",
+          "displayName" : "G3X Touch Pack",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.xavionics.app.panel.g3xtouch",
+      "referenceName" : "G3X Touch Pack",
+      "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "7.99",
+      "familyShareable" : true,
+      "internalID" : "XASIXPACK",
+      "localizations" : [
+        {
+          "description" : "Classic steam gauges and analog radios.",
+          "displayName" : "Classic Six-Pack",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.xavionics.app.panel.sixpack",
+      "referenceName" : "Classic Six-Pack",
+      "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "12.99",
+      "familyShareable" : true,
+      "internalID" : "XAAVIDYNE",
+      "localizations" : [
+        {
+          "description" : "Avidyne IFD navigator and Aspen Evolution displays.",
+          "displayName" : "Avidyne / Aspen Pack",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.xavionics.app.panel.avidyneaspen",
+      "referenceName" : "Avidyne / Aspen Pack",
+      "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "29.99",
+      "familyShareable" : true,
+      "internalID" : "XAALLPANL",
+      "localizations" : [
+        {
+          "description" : "Every current and future XAVIONICS panel pack.",
+          "displayName" : "All-Panels Bundle",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.xavionics.app.panel.allpanels",
+      "referenceName" : "All-Panels Bundle",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_applicationInternalID" : "XAvionics",
+    "_developerTeamID" : "TEAMID",
+    "_failTransactionsEnabled" : false,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : [
+
+    ]
+  },
+  "subscriptionGroups" : [
+
+  ],
+  "version" : {
+    "major" : 3,
+    "minor" : 0
+  }
+}
