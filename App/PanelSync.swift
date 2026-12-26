@@ -639,6 +639,7 @@ final class PanelSync: ObservableObject {
 
         case .syncProviderAPIKeys(let provider, let key, let elevenLabsKey):
             if let id = AIProviderID(rawValue: provider) {
+                atc?.aiProvider = id
                 atc?.saveProviderAPIKey(key, provider: id)
             } else {
                 atc?.saveGeminiAPIKey(key)

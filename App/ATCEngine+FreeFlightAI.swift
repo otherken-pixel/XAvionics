@@ -27,6 +27,7 @@ extension ATCEngine {
         ProviderKeychain.save(key, slot: provider.keySlot)
         refreshOnlineAIKeyState()
         aiTestStatus = nil
+        guard provider == aiProvider else { return }
         if hasActiveProviderKey {
             aiUsingOfflineFallback = false
             atcMode = .freeFlightAI
@@ -78,22 +79,34 @@ extension ATCEngine {
             AIThirdPartyConsent.grant(provider)
         }
         pendingAIConsentProvider = nil
-        aiConsentContinuation?.resume(returning: granted)
-        aiConsentContinuation = nil
+        let waiters = aiConsentWaiters
+        aiConsentWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: granted)
+        }
     }
 
     func resolveElevenLabsConsent(granted: Bool) {
         if granted { AIThirdPartyConsent.grantElevenLabs() }
         pendingElevenLabsConsent = false
-        elevenLabsConsentContinuation?.resume(returning: granted)
-        elevenLabsConsentContinuation = nil
+        let waiters = elevenLabsConsentWaiters
+        elevenLabsConsentWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: granted)
+        }
     }
 
     func ensureProviderConsent(_ provider: AIProviderID) async -> Bool {
         if AIThirdPartyConsent.hasConsented(provider) { return true }
+        if let pending = pendingAIConsentProvider, pending != provider {
+            _ = await withCheckedContinuation { continuation in
+                aiConsentWaiters.append(continuation)
+            }
+            return await ensureProviderConsent(provider)
+        }
         pendingAIConsentProvider = provider
         return await withCheckedContinuation { continuation in
-            aiConsentContinuation = continuation
+            aiConsentWaiters.append(continuation)
         }
     }
 
@@ -101,7 +114,23 @@ extension ATCEngine {
         if AIThirdPartyConsent.hasElevenLabsConsent() { return true }
         pendingElevenLabsConsent = true
         return await withCheckedContinuation { continuation in
-            elevenLabsConsentContinuation = continuation
+            elevenLabsConsentWaiters.append(continuation)
+        }
+    }
+
+    /// Prompts for consent before hybrid TTS sends controller text to a third party.
+    func prepareHybridTTSConsent() async {
+        switch aiVoiceEngine {
+        case .appleOnDevice:
+            return
+        case .gemini:
+            _ = await ensureProviderConsent(.gemini)
+        case .openai:
+            _ = await ensureProviderConsent(.openai)
+        case .grok:
+            _ = await ensureProviderConsent(.grok)
+        case .elevenLabs:
+            _ = await ensureElevenLabsConsent()
         }
     }
 
@@ -111,25 +140,31 @@ extension ATCEngine {
     }
 
     func testSelectedProviderKey() {
+        testProviderKey(aiProvider)
+    }
+
+    func testProviderKey(_ provider: AIProviderID) {
         guard !aiIsTestingKey else { return }
         aiIsTestingKey = true
-        aiTestStatus = "Testing \(aiProvider.displayName) API key..."
+        aiTestStatus = "Testing \(provider.displayName) API key..."
         Task { @MainActor in
             defer { aiIsTestingKey = false }
-            guard await ensureProviderConsent(aiProvider) else {
-                aiTestStatus = "✗ Consent required before contacting \(aiProvider.displayName)"
+            guard await ensureProviderConsent(provider) else {
+                aiTestStatus = "✗ Consent required before contacting \(provider.displayName)"
                 return
             }
-            guard let key = ProviderKeychain.load(aiProvider.keySlot), !key.isEmpty else {
-                aiTestStatus = "✗ \(aiProvider.displayName) API key not configured"
+            guard let key = ProviderKeychain.load(provider.keySlot), !key.isEmpty else {
+                aiTestStatus = "✗ \(provider.displayName) API key not configured"
                 return
             }
             do {
                 let started = Date()
-                try await atcProviderRouter.validateKey(key, provider: aiProvider)
+                try await atcProviderRouter.validateKey(key, provider: provider)
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
-                aiUsingOfflineFallback = false
-                if aiProvider == .gemini {
+                if provider == aiProvider {
+                    aiUsingOfflineFallback = false
+                }
+                if provider == .gemini {
                     let res = try await geminiClient.testConnectionAndVoice(callsign: spokenCallsign, quality: aiTTSQuality)
                     if let wav = res.audioData {
                         CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
@@ -139,7 +174,7 @@ extension ATCEngine {
                         aiTestStatus = "✓ Key valid (\(res.latencyMs) ms · System voice fallback): \"\(res.replyText)\""
                     }
                 } else {
-                    aiTestStatus = "✓ \(aiProvider.displayName) key valid (\(ms) ms)"
+                    aiTestStatus = "✓ \(provider.displayName) key valid (\(ms) ms)"
                 }
             } catch {
                 aiTestStatus = "✗ \(error.localizedDescription)"
@@ -798,9 +833,7 @@ extension ATCEngine {
         }()
 
         if aiVoiceEngine != .appleOnDevice {
-            if aiVoiceEngine == .elevenLabs {
-                _ = await ensureElevenLabsConsent()
-            }
+            await prepareHybridTTSConsent()
             if let wav = await atcTTSRouter.synthesize(
                 engine: aiVoiceEngine,
                 text: response.spokenText,
@@ -835,9 +868,7 @@ extension ATCEngine {
         let session = aiSession
         Task { @MainActor in
             if aiVoiceEngine != .appleOnDevice {
-                if aiVoiceEngine == .elevenLabs {
-                    _ = await ensureElevenLabsConsent()
-                }
+                await prepareHybridTTSConsent()
                 if let wav = await atcTTSRouter.synthesize(
                     engine: aiVoiceEngine,
                     text: text,
@@ -1068,6 +1099,7 @@ extension ATCEngine {
 
         var wav: Data?
         if aiVoiceEngine != .appleOnDevice {
+            await prepareHybridTTSConsent()
             wav = await atcTTSRouter.synthesize(
                 engine: aiVoiceEngine,
                 text: spoken,
@@ -1261,7 +1293,7 @@ extension ATCEngine {
             }
         }
 
-        let isLiveMode = (aiPipelineMode == .liveRealtime && liveSession.isConnected)
+        let isLiveMode = (aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             localReq.append(buffer)
 

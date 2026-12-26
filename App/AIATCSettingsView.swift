@@ -92,8 +92,7 @@ struct AIATCSettingsFormSections: View {
                 }
                 .disabled((keyDrafts[provider] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Test Key") {
-                    atc.aiProvider = provider
-                    atc.testSelectedProviderKey()
+                    atc.testProviderKey(provider)
                     CockpitHaptics.softkeyTap()
                 }
                 .disabled(!hasKey || atc.aiIsTestingKey)
@@ -106,7 +105,7 @@ struct AIATCSettingsFormSections: View {
             }
             .buttonStyle(.bordered)
         }
-        if atc.aiProvider == provider, let status = atc.aiTestStatus {
+        if let status = atc.aiTestStatus {
             Text(status)
                 .font(.caption.monospaced())
                 .foregroundStyle(status.hasPrefix("✓") ? .green : (status.hasPrefix("✗") ? .red : .orange))
@@ -208,7 +207,15 @@ struct AIATCConsentAlerts: ViewModifier {
                 "Third-Party AI Consent",
                 isPresented: Binding(
                     get: { atc.pendingAIConsentProvider != nil },
-                    set: { if !$0 { atc.resolveAIConsent(granted: false) } }
+                    set: { presented in
+                        guard !presented else { return }
+                        // SwiftUI can clear isPresented before the Allow action runs.
+                        DispatchQueue.main.async {
+                            if atc.pendingAIConsentProvider != nil {
+                                atc.resolveAIConsent(granted: false)
+                            }
+                        }
+                    }
                 )
             ) {
                 Button("Don't Allow", role: .cancel) {
@@ -224,7 +231,14 @@ struct AIATCConsentAlerts: ViewModifier {
                 "ElevenLabs Consent",
                 isPresented: Binding(
                     get: { atc.pendingElevenLabsConsent },
-                    set: { if !$0 { atc.resolveElevenLabsConsent(granted: false) } }
+                    set: { presented in
+                        guard !presented else { return }
+                        DispatchQueue.main.async {
+                            if atc.pendingElevenLabsConsent {
+                                atc.resolveElevenLabsConsent(granted: false)
+                            }
+                        }
+                    }
                 )
             ) {
                 Button("Don't Allow", role: .cancel) {

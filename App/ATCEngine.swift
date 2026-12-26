@@ -409,6 +409,10 @@ final class ATCEngine: ObservableObject {
         didSet {
             UserDefaults.standard.set(aiProvider.rawValue, forKey: "atcAIProvider")
             refreshOnlineAIKeyState()
+            aiUsingOfflineFallback = !hasActiveProviderKey
+            if aiProvider != .gemini {
+                liveSession.disconnect()
+            }
         }
     }
     @Published var aiVoiceEngine: ATCVoiceEngine = {
@@ -427,8 +431,8 @@ final class ATCEngine: ObservableObject {
     }
     @Published var pendingAIConsentProvider: AIProviderID? = nil
     @Published var pendingElevenLabsConsent: Bool = false
-    var aiConsentContinuation: CheckedContinuation<Bool, Never>?
-    var elevenLabsConsentContinuation: CheckedContinuation<Bool, Never>?
+    var aiConsentWaiters: [CheckedContinuation<Bool, Never>] = []
+    var elevenLabsConsentWaiters: [CheckedContinuation<Bool, Never>] = []
     @Published var aiPartyLineEnabled: Bool = {
         UserDefaults.standard.object(forKey: "atcPartyLineEnabled") == nil
             ? true : UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")

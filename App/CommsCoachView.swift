@@ -50,7 +50,6 @@ struct CommsCoachView: View {
         }
         .background(Color(white: 0.08))
         .foregroundStyle(.white)
-        .aiATCConsentAlerts()
         .onAppear { atc.markATCRead() }
         .onChange(of: atc.hasUnreadATC) { _, _ in atc.markATCRead() }
     }

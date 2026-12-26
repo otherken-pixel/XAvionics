@@ -167,9 +167,16 @@ final class Phase2BYOKTests: XCTestCase {
             coachMode: .checkride
         )
         XCTAssertEqual(body["model"] as? String, ClaudeATCClient.modelName)
+        XCTAssertNil(body["temperature"], "Claude Sonnet 5.5 rejects sampling parameters")
+        XCTAssertEqual(body["max_tokens"] as? Int, 8192)
         let output = try XCTUnwrap(body["output_config"] as? [String: Any])
         let format = try XCTUnwrap(output["format"] as? [String: Any])
         XCTAssertEqual(format["type"] as? String, "json_schema")
+        let schema = try XCTUnwrap(format["schema"] as? [String: Any])
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+        let props = try XCTUnwrap(schema["properties"] as? [String: Any])
+        let handoff = try XCTUnwrap(props["handoff"] as? [String: Any])
+        XCTAssertEqual(handoff["additionalProperties"] as? Bool, false)
 
         let payload: [String: Any] = [
             "content": [
@@ -324,6 +331,41 @@ final class Phase2BYOKTests: XCTestCase {
         AIThirdPartyConsent.revoke(.openai)
         XCTAssertFalse(AIThirdPartyConsent.hasConsented(.openai))
         XCTAssertFalse(AIThirdPartyConsent.hasConsented(.gemini), "Consent is stored per provider")
+    }
+
+    func testConcurrentConsentWaitersShareOnePrompt() async throws {
+        let atc = ATCEngine()
+        let first = Task { await atc.ensureProviderConsent(.grok) }
+        let second = Task { await atc.ensureProviderConsent(.grok) }
+        try await waitForPendingConsent(atc, provider: .grok)
+        atc.resolveAIConsent(granted: true)
+        let firstGranted = await first.value
+        let secondGranted = await second.value
+        XCTAssertTrue(firstGranted)
+        XCTAssertTrue(secondGranted)
+        XCTAssertTrue(AIThirdPartyConsent.hasConsented(.grok))
+    }
+
+    func testSavingAndTestingAKeyDoesNotSwitchTheActiveProvider() {
+        let atc = ATCEngine()
+        atc.aiProvider = .gemini
+        atc.saveProviderAPIKey("grok-test-key", provider: .grok)
+        XCTAssertEqual(atc.aiProvider, .gemini)
+        XCTAssertEqual(ProviderKeychain.load(.grok), "grok-test-key")
+        atc.testProviderKey(.grok)
+        XCTAssertEqual(atc.aiProvider, .gemini)
+        atc.resolveAIConsent(granted: false)
+    }
+
+    func testSwitchingProviderUpdatesOfflineFallbackAndDropsLiveSession() {
+        let atc = ATCEngine()
+        ProviderKeychain.save("gem-key", slot: .gemini)
+        atc.aiProvider = .gemini
+        atc.refreshOnlineAIKeyState()
+        atc.aiUsingOfflineFallback = false
+        atc.aiProvider = .openai
+        XCTAssertTrue(atc.aiUsingOfflineFallback)
+        XCTAssertFalse(atc.liveSession.isConnected)
     }
 
     func testFreeFlightTurnUsesOfflineFallbackWhenConsentDenied() async throws {

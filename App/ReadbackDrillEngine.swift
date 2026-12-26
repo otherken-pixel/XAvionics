@@ -226,6 +226,7 @@ final class ReadbackDrillEngine: ObservableObject {
 
         if speakReply {
             Task { @MainActor in
+                await atc.prepareHybridTTSConsent()
                 if atc.aiVoiceEngine != .appleOnDevice,
                    let wav = await atc.atcTTSRouter.synthesize(
                     engine: atc.aiVoiceEngine,
@@ -249,6 +250,7 @@ final class ReadbackDrillEngine: ObservableObject {
         isBusy = true
         Task { @MainActor in
             defer { isBusy = false }
+            await atc.prepareHybridTTSConsent()
             if atc.aiVoiceEngine != .appleOnDevice {
                 if let wav = await atc.atcTTSRouter.synthesize(
                     engine: atc.aiVoiceEngine,

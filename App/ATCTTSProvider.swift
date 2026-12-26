@@ -162,7 +162,7 @@ actor ElevenLabsTTSClient: ATCTTSProvider {
 
     func synthesizeSpeech(text: String, facilityRole: String, pace: ControllerPace) async throws -> Data {
         guard let key = ProviderKeychain.load(.elevenlabs), !key.isEmpty else {
-            throw ATCProviderError.missingAPIKey(.gemini)
+            throw ATCProviderError.missingElevenLabsKey
         }
         return try await synthesizeSpeech(
             text: text,
@@ -191,7 +191,7 @@ actor ElevenLabsTTSClient: ATCTTSProvider {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code), !data.isEmpty else {
             let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw ATCProviderError.httpError(.gemini, code, String(msg.prefix(240)))
+            throw ATCProviderError.elevenLabsHTTPError(code, String(msg.prefix(240)))
         }
         return data
     }
@@ -238,7 +238,7 @@ actor ElevenLabsTTSClient: ATCTTSProvider {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             let msg = String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw ATCProviderError.httpError(.gemini, code, String(msg.prefix(240)))
+            throw ATCProviderError.elevenLabsHTTPError(code, String(msg.prefix(240)))
         }
     }
 }

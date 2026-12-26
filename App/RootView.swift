@@ -469,6 +469,7 @@ struct RootView: View {
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
             if new == .atcCoach { showATC = false }
         }
+        .aiATCConsentAlerts()
     }
 
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {

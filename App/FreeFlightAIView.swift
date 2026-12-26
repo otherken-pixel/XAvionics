@@ -231,7 +231,6 @@ struct FreeFlightAIView: View {
         .padding(10)
         .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
-        .aiATCConsentAlerts()
     }
 
     // MARK: - 1-Tap IFR Flight Filing Card

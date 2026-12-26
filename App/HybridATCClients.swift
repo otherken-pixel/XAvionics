@@ -231,8 +231,8 @@ actor ClaudeATCClient: ATCTextProvider {
         )
         return [
             "model": modelName,
-            "max_tokens": 1200,
-            "temperature": 0.25,
+            "max_tokens": 8192,
+            "thinking": ["type": "adaptive"],
             "system": GeminiATCClient.ifrSystemInstruction(coachMode: coachMode),
             "messages": [
                 ["role": "user", "content": user],
@@ -240,7 +240,7 @@ actor ClaudeATCClient: ATCTextProvider {
             "output_config": [
                 "format": [
                     "type": "json_schema",
-                    "schema": GeminiATCClient.atcResponseJSONSchema,
+                    "schema": ATCJSONSchema.claudeCompatible(GeminiATCClient.atcResponseJSONSchema),
                 ],
             ],
         ]

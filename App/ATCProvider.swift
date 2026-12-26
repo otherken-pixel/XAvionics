@@ -60,6 +60,8 @@ enum ATCProviderError: LocalizedError {
     case emptyResponse(AIProviderID)
     case decodeFailure(AIProviderID, String)
     case consentRequired(AIProviderID)
+    case missingElevenLabsKey
+    case elevenLabsHTTPError(Int, String)
 
     var errorDescription: String? {
         switch self {
@@ -73,7 +75,33 @@ enum ATCProviderError: LocalizedError {
             return "Failed to parse \(provider.displayName) ATC response: \(msg)"
         case .consentRequired(let provider):
             return "Third-party AI consent is required before sending flight data to \(provider.displayName)."
+        case .missingElevenLabsKey:
+            return "ElevenLabs API key not configured. Add it in AI ATC Settings."
+        case .elevenLabsHTTPError(let code, let msg):
+            return "ElevenLabs API HTTP \(code): \(msg)"
         }
+    }
+}
+
+enum ATCJSONSchema {
+    /// Claude structured outputs require `additionalProperties: false` on every object.
+    static func claudeCompatible(_ schema: [String: Any]) -> [String: Any] {
+        var out = schema
+        if (out["type"] as? String) == "object" {
+            out["additionalProperties"] = false
+            if var props = out["properties"] as? [String: Any] {
+                for (key, value) in props {
+                    if let nested = value as? [String: Any] {
+                        props[key] = claudeCompatible(nested)
+                    }
+                }
+                out["properties"] = props
+            }
+        }
+        if let items = out["items"] as? [String: Any] {
+            out["items"] = claudeCompatible(items)
+        }
+        return out
     }
 }
 
