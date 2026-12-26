@@ -1,99 +1,4 @@
 import Foundation
-import Security
-
-// MARK: - Keychain Storage for Gemini API Key
-
-enum GeminiKeychain {
-    private static let service = "com.xavionics.gemini-atc"
-    private static let account = "GEMINI_API_KEY"
-    /// Earlier versions kept the key here in plain text when the Keychain refused it.
-    private static let plaintextDefaultsKey = "com.xavionics.gemini.key.fallback"
-    /// Used until the app quits, when the Keychain refuses the key (an unsigned development build).
-    private static var storedSessionKey: String?
-    private static let lock = NSLock()
-    private static var sessionKey: String? {
-        get { lock.withLock { storedSessionKey } }
-        set { lock.withLock { storedSessionKey = newValue } }
-    }
-
-    static var isSessionOnly: Bool { sessionKey != nil }
-
-    static func loadAPIKey() -> String? {
-        // Query both iCloud-synced and local Keychain items
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let data = item as? Data,
-           let key = String(data: data, encoding: .utf8), !key.isEmpty {
-            // An old plain text copy can be left when the key arrived through iCloud.
-            UserDefaults.standard.removeObject(forKey: plaintextDefaultsKey)
-            return key
-        }
-        if let sessionKey { return sessionKey }
-        if let old = UserDefaults.standard.string(forKey: plaintextDefaultsKey), !old.isEmpty {
-            saveAPIKey(old)   // Also removes the plain text copy.
-            return old
-        }
-        return ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
-    }
-
-    @discardableResult
-    static func saveAPIKey(_ key: String) -> Bool {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        deleteAPIKey()
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
-
-        // 1. Prefer iCloud Keychain sync (end-to-end encrypted across Mac, iPad, and Duo on same Apple ID)
-        let syncedQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        if SecItemAdd(syncedQuery as CFDictionary, nil) == errSecSuccess {
-            return true
-        }
-
-        // 2. Fallback to device-local Keychain
-        let localQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        if SecItemAdd(localQuery as CFDictionary, nil) == errSecSuccess {
-            return true
-        }
-
-        // 3. Never written to disk in plain text: kept in memory only (errSecMissingEntitlement -34018).
-        sessionKey = trimmed
-        return false
-    }
-
-    @discardableResult
-    static func deleteAPIKey() -> Bool {
-        UserDefaults.standard.removeObject(forKey: plaintextDefaultsKey)
-        sessionKey = nil
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-}
 
 // MARK: - Pipeline Configuration
 
@@ -370,20 +275,6 @@ struct ReadbackAudit: Codable, Equatable {
     let coachingNote: String?
 }
 
-struct GeminiATCResponse: Codable, Equatable {
-    let shouldRespond: Bool
-    let stationName: String
-    let facilityRole: String
-    let spokenText: String
-    let clearanceSegments: [String]
-    let numbersSummary: String?
-    let maskInTranscript: Bool
-    let updatedClearance: ActiveClearanceDelta?
-    let handoff: FacilityHandoff?
-    let readbackAudit: ReadbackAudit?
-    let pilotSuggestion: String?
-}
-
 // MARK: - Gemini REST Client (Native URLSession, Interactions API v1 / v1beta)
 
 actor GeminiATCClient {
@@ -411,11 +302,15 @@ actor GeminiATCClient {
     private static let baseV1 = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
     private static let baseV1Beta = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
 
-    init() {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 25
-        cfg.timeoutIntervalForResource = 45
-        self.session = URLSession(configuration: cfg)
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 25
+            cfg.timeoutIntervalForResource = 45
+            self.session = URLSession(configuration: cfg)
+        }
     }
 
     /// Maps each ATC facility role to a distinct, realistic prebuilt Gemini voice so
@@ -499,50 +394,21 @@ actor GeminiATCClient {
         pilotTransmission: String?,
         previousInteractionId: String?,
         coachMode: RadioCoachMode,
-        rejectionReason: String? = nil
+        rejectionReason: String? = nil,
+        apiKey: String? = nil,
+        history: [String] = []
     ) async throws -> (response: GeminiATCResponse, interactionId: String?) {
-        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+        let resolvedKey = apiKey ?? GeminiKeychain.loadAPIKey()
+        guard let apiKey = resolvedKey, !apiKey.isEmpty else {
             throw ClientError.missingAPIKey
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let snapData = try encoder.encode(snapshot)
-        let snapJSON = String(data: snapData, encoding: .utf8) ?? "{}"
-
-        let retryClause: String
-        if let reason = rejectionReason, !reason.isEmpty {
-            retryClause = """
-
-            PREVIOUS_REPLY_REJECTED_REASON:
-            \(reason)
-            Fix ALL issues above. Pick strictly from WORLD_SNAPSHOT_JSON.allowedActions using the exact values provided.
-            """
-        } else {
-            retryClause = ""
-        }
-
-        let userPrompt: String
-        if let pilotText = pilotTransmission, !pilotText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            userPrompt = """
-            WORLD_SNAPSHOT_JSON:
-            \(snapJSON)
-
-            PILOT_TRANSMISSION (on \(String(format: "%.3f", Double(snapshot.radios.activeTxKhz) / 1000.0)) MHz, tuned to \(snapshot.radios.tunedStationName)):
-            "\(pilotText)"\(retryClause)
-
-            Select one legal action from WORLD_SNAPSHOT_JSON.allowedActions and phrase it crisply under FAA JO 7110.65BB. Do NOT compute headings, altitudes, or frequencies yourself—use ONLY the exact values from allowedActions and WORLD_SNAPSHOT_JSON.
-            """
-        } else {
-            userPrompt = """
-            WORLD_SNAPSHOT_JSON:
-            \(snapJSON)
-
-            PROACTIVE_TRIGGER: \(snapshot.triggerReason)\(retryClause)
-
-            Select the matching action from WORLD_SNAPSHOT_JSON.allowedActions and issue the FAA 7110.65BB controller callout using ONLY exact values from allowedActions and WORLD_SNAPSHOT_JSON.
-            """
-        }
+        let userPrompt = try ATCSharedPrompt.userPrompt(
+            snapshot: snapshot,
+            pilotText: pilotTransmission,
+            history: history,
+            rejectionReason: rejectionReason
+        )
 
         var body: [String: Any] = [
             "model": "gemini-helium",
@@ -597,9 +463,11 @@ actor GeminiATCClient {
         text: String,
         facilityRole: String,
         pace: ControllerPace,
-        quality: GeminiTTSQuality
+        quality: GeminiTTSQuality,
+        apiKey: String? = nil
     ) async throws -> Data {
-        guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+        let resolvedKey = apiKey ?? GeminiKeychain.loadAPIKey()
+        guard let apiKey = resolvedKey, !apiKey.isEmpty else {
             throw ClientError.missingAPIKey
         }
         let voice = Self.voiceName(for: facilityRole)
@@ -777,6 +645,49 @@ actor GeminiATCClient {
         """
     }
 
+    static func buildControllerTurnBody(
+        snapshot: IFRWorldSnapshot,
+        pilotTransmission: String?,
+        previousInteractionId: String?,
+        coachMode: RadioCoachMode,
+        rejectionReason: String? = nil,
+        history: [String] = []
+    ) throws -> [String: Any] {
+        let userPrompt = try ATCSharedPrompt.userPrompt(
+            snapshot: snapshot,
+            pilotText: pilotTransmission,
+            history: history,
+            rejectionReason: rejectionReason
+        )
+        var body: [String: Any] = [
+            "model": "gemini-helium",
+            "system_instruction": ifrSystemInstruction(coachMode: coachMode),
+            "input": userPrompt,
+            "response_format": [
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": atcResponseJSONSchema,
+            ],
+            "generation_config": [
+                "temperature": 0.25,
+                "thinking_level": "low",
+            ]
+        ]
+        if let prev = previousInteractionId, !prev.isEmpty {
+            body["previous_interaction_id"] = prev
+        }
+        return body
+    }
+
+    static func decodeInteractionsResponse(_ root: [String: Any]) throws -> (GeminiATCResponse, String?) {
+        let interactionId = root["id"] as? String
+        guard let rawText = extractOutputText(from: root) else {
+            throw ClientError.emptyResponse
+        }
+        let decoded = try ATCSharedPrompt.decodeControllerJSON(rawText, provider: .gemini)
+        return (decoded, interactionId)
+    }
+
     static let atcResponseJSONSchema: [String: Any] = [
         "type": "object",
         "properties": [
@@ -845,6 +756,43 @@ actor GeminiATCClient {
             "spokenText", "clearanceSegments", "maskInTranscript"
         ]
     ]
+}
+
+extension GeminiATCClient: ATCTextProvider {
+    nonisolated var providerID: AIProviderID { .gemini }
+
+    func controllerTurn(
+        snapshot: IFRWorldSnapshot,
+        pilotText: String?,
+        history: [String],
+        rejectionReason: String?,
+        apiKey: String
+    ) async throws -> ATCControllerResponse {
+        let (response, _) = try await requestControllerTurn(
+            snapshot: snapshot,
+            pilotTransmission: pilotText,
+            previousInteractionId: nil,
+            coachMode: .guided,
+            rejectionReason: rejectionReason,
+            apiKey: apiKey,
+            history: history
+        )
+        return response
+    }
+
+    func validateKey(_ apiKey: String) async throws {
+        let body: [String: Any] = [
+            "model": "gemini-helium",
+            "store": false,
+            "input": "Reply with the single word READY.",
+            "generation_config": [
+                "temperature": 0.0,
+                "thinking_level": "minimal",
+                "max_output_tokens": 8,
+            ],
+        ]
+        _ = try await postJSON(url: Self.baseV1, apiKey: apiKey, body: body)
+    }
 }
 
 // MARK: - Optional Ultra-Low-Latency Transport (`gemini-live-1` over WSS /v1beta/interactions/live)

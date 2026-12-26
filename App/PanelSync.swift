@@ -102,6 +102,8 @@ enum PanelSyncMessage: Codable, Equatable {
     case pttBegin
     case pttEnd
     case syncGeminiAPIKey(String)
+    /// Active BYOK provider key, plus optional ElevenLabs TTS key. Never logged.
+    case syncProviderAPIKeys(provider: String, key: String, elevenLabsKey: String?)
     case command(XCommand)
     case setDataRef(DataRef, Double)
     case levelFlight
@@ -634,6 +636,17 @@ final class PanelSync: ObservableObject {
 
         case .syncGeminiAPIKey(let key):
             atc?.saveGeminiAPIKey(key)
+
+        case .syncProviderAPIKeys(let provider, let key, let elevenLabsKey):
+            if let id = AIProviderID(rawValue: provider) {
+                atc?.aiProvider = id
+                atc?.saveProviderAPIKey(key, provider: id)
+            } else {
+                atc?.saveGeminiAPIKey(key)
+            }
+            if let elevenLabsKey, !elevenLabsKey.isEmpty {
+                atc?.saveElevenLabsAPIKey(elevenLabsKey)
+            }
         }
     }
 
@@ -709,8 +722,19 @@ final class PanelSync: ObservableObject {
 
     /// Sends the saved Gemini API key to the paired devices, over the encrypted connection.
     func shareGeminiAPIKeyWithPeers() -> Bool {
-        guard !paired.isEmpty, let key = GeminiKeychain.loadAPIKey(), !key.isEmpty else { return false }
-        send(.syncGeminiAPIKey(key), to: connections)
+        shareActiveProviderKeysWithPeers()
+    }
+
+    /// Sends the active provider key, and the ElevenLabs key when present, over the encrypted pairing session.
+    func shareActiveProviderKeysWithPeers() -> Bool {
+        guard !paired.isEmpty else { return false }
+        let provider = atc?.aiProvider ?? .gemini
+        guard let key = ProviderKeychain.load(provider.keySlot), !key.isEmpty else { return false }
+        let eleven = ProviderKeychain.load(.elevenlabs)
+        send(.syncProviderAPIKeys(provider: provider.rawValue, key: key, elevenLabsKey: eleven), to: connections)
+        if provider == .gemini {
+            send(.syncGeminiAPIKey(key), to: connections)
+        }
         return true
     }
 

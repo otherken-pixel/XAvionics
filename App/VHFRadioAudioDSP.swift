@@ -201,6 +201,9 @@ final class VHFRadioAudioDSP {
     // MARK: - WAV / PCM16 Decoding + Resampling to 24 kHz Mono Float32
 
     private func decodeToBusBuffer(data: Data, fallbackSampleRate: Double) -> AVAudioPCMBuffer? {
+        if let compressed = Self.decodeCompressedAudio(data) {
+            return convertBufferToBus(compressed)
+        }
         let parsed = Self.parseWAVOrRawPCM16(data: data, fallbackSampleRate: fallbackSampleRate)
         guard !parsed.samples.isEmpty else { return nil }
 
@@ -235,6 +238,51 @@ final class VHFRadioAudioDSP {
             return srcBuf
         }
         return convError == nil && outBuf.frameLength > 0 ? outBuf : srcBuf
+    }
+
+    private func convertBufferToBus(_ srcBuf: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        if abs(srcBuf.format.sampleRate - busFormat.sampleRate) < 1.0,
+           srcBuf.format.channelCount == 1,
+           srcBuf.format.commonFormat == .pcmFormatFloat32 {
+            return srcBuf
+        }
+        guard let converter = AVAudioConverter(from: srcBuf.format, to: busFormat) else { return srcBuf }
+        let ratio = busFormat.sampleRate / srcBuf.format.sampleRate
+        let outFrames = AVAudioFrameCount(ceil(Double(srcBuf.frameLength) * ratio)) + 64
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: busFormat, frameCapacity: outFrames) else { return srcBuf }
+        var consumed = false
+        var convError: NSError?
+        converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return srcBuf
+        }
+        return convError == nil && outBuf.frameLength > 0 ? outBuf : srcBuf
+    }
+
+    /// Decodes MP3/AAC/WAV containers that are not raw PCM16, so OpenAI/Grok/ElevenLabs audio can use the VHF filter.
+    private static func decodeCompressedAudio(_ data: Data) -> AVAudioPCMBuffer? {
+        let bytes = [UInt8](data.prefix(4))
+        let looksCompressed = (bytes.count >= 3 && bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33)
+            || (bytes.count >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        guard looksCompressed else { return nil }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("xavionics-tts-\(UUID().uuidString).mp3")
+        do {
+            try data.write(to: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let file = try AVAudioFile(forReading: tmp)
+            let format = file.processingFormat
+            let frames = AVAudioFrameCount(file.length)
+            guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+            try file.read(into: buf)
+            return buf
+        } catch {
+            return nil
+        }
     }
 
     private static func parseWAVOrRawPCM16(data: Data, fallbackSampleRate: Double) -> (samples: [Float], sampleRate: Double) {

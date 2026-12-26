@@ -17,46 +17,188 @@ extension ATCEngine {
 
     // MARK: - API Key & Settings
 
-    func saveGeminiAPIKey(_ key: String) {
-        GeminiKeychain.saveAPIKey(key)
-        hasGeminiAPIKey = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
+    func refreshOnlineAIKeyState() {
+        hasActiveProviderKey = ProviderKeychain.hasKey(aiProvider.keySlot)
+        hasGeminiAPIKey = hasActiveProviderKey
+        hasElevenLabsKey = ProviderKeychain.hasKey(.elevenlabs)
+    }
+
+    func saveProviderAPIKey(_ key: String, provider: AIProviderID) {
+        ProviderKeychain.save(key, slot: provider.keySlot)
+        refreshOnlineAIKeyState()
         aiTestStatus = nil
-        if hasGeminiAPIKey {
+        guard provider == aiProvider else { return }
+        if hasActiveProviderKey {
             aiUsingOfflineFallback = false
-            // Automatically activate AI IFR/VFR mode when user saves a Gemini key
             atcMode = .freeFlightAI
-            aiStatusLine = "Gemini Ready (\(aiPipelineMode.shortLabel))"
+            aiStatusLine = "\(aiProvider.displayName) Ready (\(aiPipelineMode.shortLabel))"
         } else {
             aiStatusLine = "No API Key · Offline IFR Fallback"
         }
     }
 
-    func clearGeminiAPIKey() {
-        GeminiKeychain.deleteAPIKey()
-        hasGeminiAPIKey = false
-        aiTestStatus = nil
-        liveSession.disconnect()
-        aiUsingOfflineFallback = true
-        aiStatusLine = "Offline IFR Fallback"
+    func saveGeminiAPIKey(_ key: String) {
+        saveProviderAPIKey(key, provider: .gemini)
+        if aiProvider != .gemini {
+            aiProvider = .gemini
+            refreshOnlineAIKeyState()
+        }
     }
 
-    /// Live diagnostic ping verifying `GEMINI_API_KEY`, `gemini-helium`, `gemini-3.8-flash-lite-tts`, and VHF DSP audio.
+    func clearProviderAPIKey(_ provider: AIProviderID) {
+        ProviderKeychain.delete(provider.keySlot)
+        refreshOnlineAIKeyState()
+        aiTestStatus = nil
+        if provider == .gemini || aiProvider == provider {
+            liveSession.disconnect()
+        }
+        if !hasActiveProviderKey {
+            aiUsingOfflineFallback = true
+            aiStatusLine = "Offline IFR Fallback"
+        }
+    }
+
+    func clearGeminiAPIKey() {
+        clearProviderAPIKey(.gemini)
+    }
+
+    func saveElevenLabsAPIKey(_ key: String) {
+        ProviderKeychain.save(key, slot: .elevenlabs)
+        refreshOnlineAIKeyState()
+        aiTestStatus = nil
+    }
+
+    func clearElevenLabsAPIKey() {
+        ProviderKeychain.delete(.elevenlabs)
+        refreshOnlineAIKeyState()
+        aiTestStatus = nil
+    }
+
+    func resolveAIConsent(granted: Bool) {
+        if granted, let provider = pendingAIConsentProvider {
+            AIThirdPartyConsent.grant(provider)
+        }
+        pendingAIConsentProvider = nil
+        let waiters = aiConsentWaiters
+        aiConsentWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: granted)
+        }
+    }
+
+    func resolveElevenLabsConsent(granted: Bool) {
+        if granted { AIThirdPartyConsent.grantElevenLabs() }
+        pendingElevenLabsConsent = false
+        let waiters = elevenLabsConsentWaiters
+        elevenLabsConsentWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: granted)
+        }
+    }
+
+    func ensureProviderConsent(_ provider: AIProviderID) async -> Bool {
+        if AIThirdPartyConsent.hasConsented(provider) { return true }
+        if let pending = pendingAIConsentProvider, pending != provider {
+            _ = await withCheckedContinuation { continuation in
+                aiConsentWaiters.append(continuation)
+            }
+            return await ensureProviderConsent(provider)
+        }
+        pendingAIConsentProvider = provider
+        return await withCheckedContinuation { continuation in
+            aiConsentWaiters.append(continuation)
+        }
+    }
+
+    func ensureElevenLabsConsent() async -> Bool {
+        if AIThirdPartyConsent.hasElevenLabsConsent() { return true }
+        pendingElevenLabsConsent = true
+        return await withCheckedContinuation { continuation in
+            elevenLabsConsentWaiters.append(continuation)
+        }
+    }
+
+    /// Prompts for consent before hybrid TTS sends controller text to a third party.
+    func prepareHybridTTSConsent() async {
+        switch aiVoiceEngine {
+        case .appleOnDevice:
+            return
+        case .gemini:
+            _ = await ensureProviderConsent(.gemini)
+        case .openai:
+            _ = await ensureProviderConsent(.openai)
+        case .grok:
+            _ = await ensureProviderConsent(.grok)
+        case .elevenLabs:
+            _ = await ensureElevenLabsConsent()
+        }
+    }
+
+    /// Live diagnostic ping for the selected provider key. Gemini still checks TTS when that voice is selected.
     func testGeminiKeyAndVoice() {
+        testSelectedProviderKey()
+    }
+
+    func testSelectedProviderKey() {
+        testProviderKey(aiProvider)
+    }
+
+    func testProviderKey(_ provider: AIProviderID) {
         guard !aiIsTestingKey else { return }
         aiIsTestingKey = true
-        aiTestStatus = "Testing Gemini API & VHF audio..."
+        aiTestStatus = "Testing \(provider.displayName) API key..."
         Task { @MainActor in
             defer { aiIsTestingKey = false }
+            guard await ensureProviderConsent(provider) else {
+                aiTestStatus = "✗ Consent required before contacting \(provider.displayName)"
+                return
+            }
+            guard let key = ProviderKeychain.load(provider.keySlot), !key.isEmpty else {
+                aiTestStatus = "✗ \(provider.displayName) API key not configured"
+                return
+            }
             do {
-                let res = try await geminiClient.testConnectionAndVoice(callsign: spokenCallsign, quality: aiTTSQuality)
-                aiUsingOfflineFallback = false
-                if let wav = res.audioData {
-                    CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
-                    aiTestStatus = "✓ Connected (\(res.latencyMs) ms · Gemini TTS OK): \"\(res.replyText)\""
-                } else {
-                    CockpitAudio.shared.speakRadio(res.replyText)
-                    aiTestStatus = "✓ Key valid (\(res.latencyMs) ms · System voice fallback): \"\(res.replyText)\""
+                let started = Date()
+                try await atcProviderRouter.validateKey(key, provider: provider)
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                if provider == aiProvider {
+                    aiUsingOfflineFallback = false
                 }
+                if provider == .gemini {
+                    let res = try await geminiClient.testConnectionAndVoice(callsign: spokenCallsign, quality: aiTTSQuality)
+                    if let wav = res.audioData {
+                        CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
+                        aiTestStatus = "✓ Connected (\(res.latencyMs) ms · Gemini TTS OK): \"\(res.replyText)\""
+                    } else {
+                        CockpitAudio.shared.speakRadio(res.replyText)
+                        aiTestStatus = "✓ Key valid (\(res.latencyMs) ms · System voice fallback): \"\(res.replyText)\""
+                    }
+                } else {
+                    aiTestStatus = "✓ \(provider.displayName) key valid (\(ms) ms)"
+                }
+            } catch {
+                aiTestStatus = "✗ \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func testElevenLabsKey() {
+        guard !aiIsTestingKey else { return }
+        aiIsTestingKey = true
+        aiTestStatus = "Testing ElevenLabs API key..."
+        Task { @MainActor in
+            defer { aiIsTestingKey = false }
+            guard await ensureElevenLabsConsent() else {
+                aiTestStatus = "✗ Consent required before contacting ElevenLabs"
+                return
+            }
+            guard let key = ProviderKeychain.load(.elevenlabs), !key.isEmpty else {
+                aiTestStatus = "✗ ElevenLabs API key not configured"
+                return
+            }
+            do {
+                try await ElevenLabsTTSClient.validateKey(key, session: ATCURLSession.make())
+                aiTestStatus = "✓ ElevenLabs key valid"
             } catch {
                 aiTestStatus = "✗ \(error.localizedDescription)"
             }
@@ -86,27 +228,27 @@ extension ATCEngine {
             ifrDirector.startSession(flight: flight, book: book, link: link, navigator: navigator)
             ifrDirector.trainerWeather = link?.isBench == true ? simulator?.weather : nil
             activeIFRClearance = ifrDirector.clearance
-            hasGeminiAPIKey = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
-            aiUsingOfflineFallback = !hasGeminiAPIKey
+            refreshOnlineAIKeyState()
+            aiUsingOfflineFallback = !hasActiveProviderKey
 
             let freqStr = activeIFRClearance.activeFacilityFreqKhz > 0
                 ? String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
                 : "Unavailable"
-            let modeLabel = hasGeminiAPIKey ? "Gemini \(aiPipelineMode.shortLabel)" : "Offline IFR Fallback"
+            let modeLabel = hasActiveProviderKey ? "\(aiProvider.displayName) \(aiPipelineMode.shortLabel)" : "Offline IFR Fallback"
             aiStatusLine = "\(modeLabel) · \(activeIFRClearance.activeFacilityName) (\(freqStr))"
 
             appendLog(
                 .coach,
                 station: "AI IFR FILED",
                 text: "Filed \(flight.departure) → \(flight.destination) via \(flight.route.isEmpty ? "Direct" : flight.route) at \(flight.cruiseAltitudeFt) ft (\(flight.equipmentSuffix)). Tune \(activeIFRClearance.activeFacilityName) \(freqStr) MHz (or ATIS) and press PTT.",
-                badge: hasGeminiAPIKey ? "GEMINI" : "OFFLINE"
+                badge: hasActiveProviderKey ? aiProvider.displayName.uppercased() : "OFFLINE"
             )
 
             // Real weather for ATIS and the runway in use; the monitor fetches it.
             lastMetarFetch = .distantPast
 
-            // If Live 1 mode is selected and API key is present, connect WebSocket session
-            if aiPipelineMode == .liveRealtime && hasGeminiAPIKey {
+            // Live 1 is Gemini-only. Other providers use the hybrid PTT path.
+            if aiPipelineMode == .liveRealtime && aiProvider == .gemini && ProviderKeychain.hasKey(.gemini) {
                 await connectGeminiLiveSession()
             } else {
                 liveSession.disconnect()
@@ -257,7 +399,7 @@ extension ATCEngine {
         frequencyWarning = nil
         hasUnreadATC = false
 
-        if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+        if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected {
             let snap = ifrDirector.buildSnapshot(
                 callsign: tailNumber, link: link, navigator: navigator,
                 book: book, triggerReason: "pilot_transmission"
@@ -284,13 +426,13 @@ extension ATCEngine {
         if isStartingMic {
             // Let go before the microphone opened: nothing was said.
             cancelMicStart()
-            if aiPipelineMode == .liveRealtime && liveSession.isConnected { liveSession.endPTT() }
+            if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected { liveSession.endPTT() }
             return
         }
         guard isListeningMic else { return }
         let (wavData, localTranscript) = stopFreeFlightMicCapture()
 
-        if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+        if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected {
             liveSession.endPTT()
             return
         }
@@ -317,7 +459,7 @@ extension ATCEngine {
         frequencyWarning = nil
         hasUnreadATC = false
 
-        if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+        if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected {
             let snap = ifrDirector.buildSnapshot(
                 callsign: tailNumber, link: link, navigator: navigator,
                 book: book, triggerReason: "pilot_transmission"
@@ -369,8 +511,17 @@ extension ATCEngine {
 
         var pilotText = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Prefer `gemini-transcribe-1` with dynamic aviation custom_vocabulary when online
-        if hasGeminiAPIKey, let wav = wavData, wav.count > 1600 {
+        // Prefer `gemini-transcribe-1` with dynamic aviation custom_vocabulary when Gemini is the selected provider
+        if aiProvider == .gemini, ProviderKeychain.hasKey(.gemini), let wav = wavData, wav.count > 1600 {
+            guard await ensureProviderConsent(.gemini) else {
+                if pilotText.isEmpty {
+                    aiStatusLine = "Consent required before sending audio to Gemini"
+                    return
+                }
+                // Keep the on-device transcript and continue without sending audio.
+                await sendFreeFlightTurn(pilotText: pilotText, triggerReason: "pilot_transmission")
+                return
+            }
             aiStatusLine = "Transcribing (Aviation STT)..."
             let vocab = ifrDirector.buildCustomVocabulary(callsign: tailNumber, navigator: navigator, book: book, link: link)
             do {
@@ -435,26 +586,50 @@ extension ATCEngine {
 
         let response: GeminiATCResponse
         if hasGeminiAPIKey {
+            guard await ensureProviderConsent(aiProvider) else {
+                aiUsingOfflineFallback = true
+                frequencyWarning = "AI ATC needs consent before sending flight data to \(aiProvider.displayName). Offline fallback is active."
+                response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+                // Continue through apply/speak using the offline reply.
+                await finishFreeFlightTurn(response: response, pilotText: pilotText, session: session)
+                return
+            }
+            guard let apiKey = ProviderKeychain.load(aiProvider.keySlot), !apiKey.isEmpty else {
+                aiUsingOfflineFallback = true
+                response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+                await finishFreeFlightTurn(response: response, pilotText: pilotText, session: session)
+                return
+            }
             aiStatusLine = "\(activeIFRClearance.activeFacilityName) thinking..."
+            let history = transcript.suffix(12).map { "\($0.speaker == .pilot ? "PILOT" : "ATC"): \($0.text)" }
+            let provider = aiProvider
+            let previousId = ifrDirector.previousInteractionId
             response = await resolveValidatedControllerTurn(
                 snapshot: snapshot,
                 pilotText: pilotText,
                 session: session
-            ) { [geminiClient, ifrDirector, coachMode] snap, text, rejectionReason in
-                let (res, newId) = try await geminiClient.requestControllerTurn(
+            ) { [atcProviderRouter, coachMode] snap, text, rejectionReason in
+                return try await atcProviderRouter.controllerTurn(
+                    provider: provider,
                     snapshot: snap,
-                    pilotTransmission: text,
-                    previousInteractionId: ifrDirector.previousInteractionId,
+                    pilotText: text,
+                    history: history,
+                    rejectionReason: rejectionReason,
+                    apiKey: apiKey,
                     coachMode: coachMode,
-                    rejectionReason: rejectionReason
+                    previousInteractionId: previousId
                 )
-                return (res, newId)
             }
             guard session == aiSession else { return }
         } else {
             aiUsingOfflineFallback = true
             response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
         }
+
+        await finishFreeFlightTurn(response: response, pilotText: pilotText, session: session)
+    }
+
+    private func finishFreeFlightTurn(response: GeminiATCResponse, pilotText: String?, session: Int) async {
 
         guard response.shouldRespond, !response.spokenText.isEmpty else {
             aiStatusLine = "Standby (\(activeIFRClearance.activeFacilityName))"
@@ -657,22 +832,22 @@ extension ATCEngine {
             return Float(min(0.85, max(0.08, dist / 90.0)))
         }()
 
-        if hasGeminiAPIKey && !aiUsingOfflineFallback {
-            do {
-                let wav = try await geminiClient.synthesizeSpeech(
-                    text: response.spokenText,
-                    facilityRole: response.facilityRole,
-                    pace: controllerPace,
-                    quality: aiTTSQuality
-                )
+        if aiVoiceEngine != .appleOnDevice {
+            await prepareHybridTTSConsent()
+            if let wav = await atcTTSRouter.synthesize(
+                engine: aiVoiceEngine,
+                text: response.spokenText,
+                facilityRole: response.facilityRole,
+                pace: controllerPace,
+                geminiQuality: aiTTSQuality,
+                elevenLabsQuality: elevenLabsQuality
+            ) {
                 guard session == aiSession else { return }
                 aiLastAudioData = wav
                 // The pilot started to talk: the reply stays readable, and Say Again plays it.
                 guard !isListeningMic, !isStartingMic else { return }
                 CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: distanceFactor)
                 return
-            } catch {
-                // Fall back smoothly to on-device AVSpeechSynthesizer
             }
         }
 
@@ -692,12 +867,15 @@ extension ATCEngine {
     private func speakFreeFlightText(_ text: String, facilityRole: String, slower: Bool) {
         let session = aiSession
         Task { @MainActor in
-            if hasGeminiAPIKey && !aiUsingOfflineFallback {
-                if let wav = try? await geminiClient.synthesizeSpeech(
+            if aiVoiceEngine != .appleOnDevice {
+                await prepareHybridTTSConsent()
+                if let wav = await atcTTSRouter.synthesize(
+                    engine: aiVoiceEngine,
                     text: text,
                     facilityRole: facilityRole,
                     pace: slower ? .slow : controllerPace,
-                    quality: aiTTSQuality
+                    geminiQuality: aiTTSQuality,
+                    elevenLabsQuality: elevenLabsQuality
                 ) {
                     guard session == aiSession, !isListeningMic, !isStartingMic else { return }
                     CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
@@ -713,7 +891,11 @@ extension ATCEngine {
     // MARK: - Gemini Live 1 Connection
 
     func connectGeminiLiveSession() async {
-        guard hasGeminiAPIKey, filedIFRFlight != nil else { return }
+        guard aiProvider == .gemini, ProviderKeychain.hasKey(.gemini), filedIFRFlight != nil else { return }
+        guard await ensureProviderConsent(.gemini) else {
+            aiStatusLine = "Consent required before Gemini Live 1"
+            return
+        }
         let snap = ifrDirector.buildSnapshot(
             callsign: tailNumber,
             link: link,
@@ -889,7 +1071,8 @@ extension ATCEngine {
             ?? ""
 
         var line: String? = nil
-        if hasGeminiAPIKey && !aiUsingOfflineFallback {
+        if aiProvider == .gemini, ProviderKeychain.hasKey(.gemini), !aiUsingOfflineFallback,
+           AIThirdPartyConsent.hasConsented(.gemini) {
             line = try? await geminiClient.generateAmbientChatterLine(
                 stationName: station,
                 airportIdent: flight.destination,
@@ -915,12 +1098,15 @@ extension ATCEngine {
         appendLog(.coach, station: "TRAFFIC · \(station)", text: spoken, badge: "PARTY-LINE")
 
         var wav: Data?
-        if hasGeminiAPIKey && !aiUsingOfflineFallback {
-            wav = try? await geminiClient.synthesizeSpeech(
+        if aiVoiceEngine != .appleOnDevice {
+            await prepareHybridTTSConsent()
+            wav = await atcTTSRouter.synthesize(
+                engine: aiVoiceEngine,
                 text: spoken,
                 facilityRole: activeIFRClearance.activeFacilityRole,
                 pace: .brisk,
-                quality: .fast
+                geminiQuality: .fast,
+                elevenLabsQuality: elevenLabsQuality
             )
             guard session == aiSession, !isListeningMic, !isStartingMic, !aiIsThinking else { return }
         }
@@ -1107,7 +1293,7 @@ extension ATCEngine {
             }
         }
 
-        let isLiveMode = (aiPipelineMode == .liveRealtime && liveSession.isConnected)
+        let isLiveMode = (aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             localReq.append(buffer)
 

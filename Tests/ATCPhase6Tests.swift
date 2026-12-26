@@ -1128,6 +1128,7 @@ final class ATCPhase6Tests: XCTestCase {
         }
 
         GeminiKeychain.saveAPIKey(key)
+        AIThirdPartyConsent.grant(.gemini)
         let subset = build40ScriptedFlights().filter { ["IFR-01", "VFR-02", "EMG-01"].contains($0.id) }
         var latenciesMs: [Int] = []
         var safetyErrors = 0
