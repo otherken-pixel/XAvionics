@@ -9,7 +9,7 @@ endobj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
 endobj
 4 0 obj
-<< /Length 2704 >>
+<< /Length 2710 >>
 stream
 BT
 /F1 10 Tf
@@ -109,7 +109,7 @@ BT
 (AI ATC is optional BYOK.  Apple speech works with no key.) Tj
 /F1 10 Tf
 1 0 0 1 40 249 Tm
-(Hybrid PTT = transcript + text reply + TTS.  Gemini Live 1 = realtime voice.) Tj
+(Hybrid PTT = transcript + text reply + TTS.  Realtime Voice: Gemini, Grok, OpenAI.) Tj
 /F1 10 Tf
 1 0 0 1 40 233 Tm
 () Tj
@@ -129,9 +129,9 @@ xref
 0000000058 00000 n 
 0000000115 00000 n 
 0000000241 00000 n 
-0000002997 00000 n 
+0000003003 00000 n 
 trailer
 << /Size 6 /Root 1 0 R >>
 startxref
-3067
+3073
 %%EOF

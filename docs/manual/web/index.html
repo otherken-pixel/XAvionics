@@ -311,12 +311,12 @@
 <li>The selected provider returns a structured controller reply.</li>
 <li>The reply is validated, then spoken with the selected controller voice.</li>
 </ul>
-<p>Gemini also offers <strong>Voice Mode</strong>:</p>
+<p>Settings → <strong>Voice Mode</strong> offers:</p>
 <ul>
-<li><strong>Precision IFR</strong> — Hybrid PTT (transcribe + structured reply + TTS)</li>
-<li><strong>Live 1 (Experimental)</strong> — Realtime Voice with Gemini Live audio</li>
+<li><strong>Hybrid PTT</strong> — transcript, structured reply, then the selected controller voice</li>
+<li><strong>Realtime Voice</strong> — available for Gemini, Grok, and OpenAI</li>
 </ul>
-<p>Realtime Voice streams microphone audio only while PTT is held. If a live session fails, XAVIONICS falls back to Hybrid PTT. Grok, OpenAI, and Claude currently use Hybrid PTT. Claude has no provider realtime audio path.</p>
+<p>Realtime Voice streams microphone audio only while PTT is held. If a live session fails, XAVIONICS falls back to Hybrid PTT. Claude is <strong>Hybrid PTT only (no API audio)</strong>.</p>
 <h2 id="controller-voice-tts">Controller voice (TTS)</h2>
 <p>When the controller reply is text, pick <strong>Controller Voice</strong>:</p>
 <ul>
@@ -482,7 +482,7 @@
 <li>Consent required — grant consent</li>
 <li>Network error — check internet; panels still work offline</li>
 <li>For ElevenLabs voice, save the ElevenLabs key and grant ElevenLabs consent separately.</li>
-<li>Realtime / Live 1 needs the Gemini key, consent, and a working network. Failure falls back to Hybrid PTT.</li>
+<li>Realtime Voice needs the selected Gemini, Grok, or OpenAI key, consent, and a working network. Failure falls back to Hybrid PTT. Claude stays on Hybrid PTT.</li>
 <li>Remove Key and Save again if a truncated paste is suspected.</li>
 </ul>
 <p>XAVIONICS never displays a full saved key and never includes billing links.</p>

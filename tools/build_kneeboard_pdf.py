@@ -38,7 +38,7 @@ LINES = [
     ("Yoke PTT or floating PTT: tap to talk, tap to send.  Mac: hold Spacebar.", 10),
     ("Read back: callsign, clearance, altitude, heading, squawk, frequency.", 10),
     ("AI ATC is optional BYOK.  Apple speech works with no key.", 10),
-    ("Hybrid PTT = transcript + text reply + TTS.  Gemini Live 1 = realtime voice.", 10),
+    ("Hybrid PTT = transcript + text reply + TTS.  Realtime Voice: Gemini, Grok, OpenAI.", 10),
     ("", 10),
     ("Help: cockpit ? button or Settings > Pilot's Guide.  Search BECN, squawk, GFC 500.", 9),
 ]

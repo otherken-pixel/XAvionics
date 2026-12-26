@@ -62,7 +62,7 @@ Use the decision tree in the Pilot's Guide reader, or follow the branches below.
    - Consent required — grant consent
    - Network error — check internet; panels still work offline
 4. For ElevenLabs voice, save the ElevenLabs key and grant ElevenLabs consent separately.
-5. Realtime / Live 1 needs the Gemini key, consent, and a working network. Failure falls back to Hybrid PTT.
+5. Realtime Voice needs the selected Gemini, Grok, or OpenAI key, consent, and a working network. Failure falls back to Hybrid PTT. Claude stays on Hybrid PTT.
 6. Remove Key and Save again if a truncated paste is suspected.
 
 XAVIONICS never displays a full saved key and never includes billing links.

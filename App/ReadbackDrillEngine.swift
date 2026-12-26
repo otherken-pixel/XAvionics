@@ -124,6 +124,22 @@ final class ReadbackDrillEngine: ObservableObject {
 
     private var cachedAudio: Data? = nil
 
+    init() {
+        restorePersistedStats()
+    }
+
+    func restorePersistedStats() {
+        guard let profileID = PilotProfileStore.shared.activeProfileID else { return }
+        CoachingSessionStore.shared.bootstrap(profileID: profileID)
+        let stats = CoachingSessionStore.shared.stats(for: profileID)
+        drillsCompleted = stats.drillCount
+        currentStreak = stats.currentDrillStreak
+        totalScoreSum = CoachingSessionStore.shared.sessions(for: profileID)
+            .filter { $0.kind == .readbackDrill }
+            .compactMap(\.overallScore)
+            .reduce(0, +)
+    }
+
     func nextDrill(atc: ATCEngine, speak: Bool = true) {
         lastResult = nil
         cachedAudio = nil
@@ -196,6 +212,26 @@ final class ReadbackDrillEngine: ObservableObject {
         totalScoreSum += pct
         currentStreak = passed ? (currentStreak + 1) : 0
         isClearanceRevealed = true
+        if let profileID = PilotProfileStore.shared.activeProfileID {
+            CoachingSessionStore.shared.bootstrap(profileID: profileID)
+            CoachingSessionStore.shared.append(
+                CoachingSessionRecord(
+                    sessionID: UUID(),
+                    profileID: profileID,
+                    timestamp: Date(),
+                    scenarioID: drill.category.rawValue,
+                    kind: .readbackDrill,
+                    overallScore: pct,
+                    grade: passed ? "PASS" : "PRACTICE AGAIN",
+                    categoryScores: ["readbacks": pct],
+                    readbackAccuracy: pct,
+                    mistakes: missed,
+                    deviceClass: DeviceClass.current(),
+                    title: drill.station,
+                    route: drill.clearanceText
+                )
+            )
+        }
 
         // Enqueue missed drill for repetition on a subsequent `nextDrill` call (Spec 6.1).
         if !passed {

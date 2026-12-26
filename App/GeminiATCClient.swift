@@ -14,6 +14,14 @@ enum GeminiATCPipelineMode: String, CaseIterable, Identifiable, Codable {
         case .liveRealtime: return "Live 1 (Experimental)"
         }
     }
+
+    /// Settings and Free Flight labels for Hybrid PTT vs Realtime Voice.
+    var transportLabel: String {
+        switch self {
+        case .structured: return "Hybrid PTT"
+        case .liveRealtime: return "Realtime Voice"
+        }
+    }
 }
 
 enum GeminiTTSQuality: String, CaseIterable, Identifiable, Codable {
@@ -807,8 +815,14 @@ final class GeminiLiveATCSession: ObservableObject {
     var onAudioPCM24k: ((Data) -> Void)?
     var onClearanceUpdate: ((ActiveClearanceDelta) -> Void)?
     var onTurnIdle: (() -> Void)?
+    var onError: ((Error) -> Void)?
     /// The server or the network ended the session; `disconnect()` does not call this.
     var onConnectionLost: (() -> Void)?
+
+    var onAudioPCM: ((Data) -> Void)? {
+        get { onAudioPCM24k }
+        set { onAudioPCM24k = newValue }
+    }
 
     private var webSocket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
@@ -817,10 +831,33 @@ final class GeminiLiveATCSession: ObservableObject {
     private var currentUserTranscript = ""
     /// Changes whenever a session starts or ends, so that work for an earlier one stops.
     private var generation = 0
+    private var pendingVoice = "Kore"
+
+    func connect(apiKey: String, systemInstruction: String, snapshotJSON: String) async throws {
+        try await connect(
+            voice: pendingVoice,
+            systemInstruction: systemInstruction,
+            initialSnapshotJSON: snapshotJSON,
+            apiKey: apiKey
+        )
+    }
 
     func connect(voice: String, systemInstruction: String, initialSnapshotJSON: String) async throws {
-        disconnect()
         guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
+            throw GeminiATCClient.ClientError.missingAPIKey
+        }
+        try await connect(
+            voice: voice,
+            systemInstruction: systemInstruction,
+            initialSnapshotJSON: initialSnapshotJSON,
+            apiKey: apiKey
+        )
+    }
+
+    func connect(voice: String, systemInstruction: String, initialSnapshotJSON: String, apiKey: String) async throws {
+        disconnect()
+        pendingVoice = voice
+        guard !apiKey.isEmpty else {
             throw GeminiATCClient.ClientError.missingAPIKey
         }
         statusText = "Creating Live 1 session..."
@@ -974,6 +1011,7 @@ final class GeminiLiveATCSession: ObservableObject {
     private func connectionLost() {
         disconnect()
         statusText = "Live 1 Disconnected"
+        onError?(ATCRealtimeError.socketClosed(.gemini))
         onConnectionLost?()
     }
 
@@ -1051,4 +1089,8 @@ final class GeminiLiveATCSession: ObservableObject {
             break
         }
     }
+}
+
+extension GeminiLiveATCSession: ATCRealtimeProvider {
+    var id: AIProviderID { .gemini }
 }

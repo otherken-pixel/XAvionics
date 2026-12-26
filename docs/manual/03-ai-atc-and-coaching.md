@@ -26,12 +26,12 @@ If no key is set, Free Flight falls back to the offline IFR controller.
 3. The selected provider returns a structured controller reply.
 4. The reply is validated, then spoken with the selected controller voice.
 
-Gemini also offers **Voice Mode**:
+Settings → **Voice Mode** offers:
 
-- **Precision IFR** — Hybrid PTT (transcribe + structured reply + TTS)
-- **Live 1 (Experimental)** — Realtime Voice with Gemini Live audio
+- **Hybrid PTT** — transcript, structured reply, then the selected controller voice
+- **Realtime Voice** — available for Gemini, Grok, and OpenAI
 
-Realtime Voice streams microphone audio only while PTT is held. If a live session fails, XAVIONICS falls back to Hybrid PTT. Grok, OpenAI, and Claude currently use Hybrid PTT. Claude has no provider realtime audio path.
+Realtime Voice streams microphone audio only while PTT is held. If a live session fails, XAVIONICS falls back to Hybrid PTT. Claude is **Hybrid PTT only (no API audio)**.
 
 ## Controller voice (TTS)
 
