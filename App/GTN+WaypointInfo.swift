@@ -347,8 +347,8 @@ extension GTNView {
                 if radios.isEmpty {
                     Text("No frequencies in database").foregroundStyle(.gray)
                 } else {
-                    let currentComStby = values[.com1Standby].map { Int($0.rounded()) }
-                    let currentNavStby = values[.nav1Standby].map { Int($0.rounded()) }
+                    let currentComStby = values[comStandbyRef].map { Int($0.rounded()) }
+                    let currentNavStby = values[navStandbyRef].map { Int($0.rounded()) }
                     VStack(spacing: 4) {
                         ForEach(radios, id: \.self) { radio in
                             let tunable = radio.isVhfCom || radio.isVhfNav
@@ -441,10 +441,10 @@ extension GTNView {
         guard isLive else { return }
         if radio.isVhfCom {
             knobOnNav = false
-            set(.com1Standby, Double(radio.khz))
+            set(comStandbyRef, Double(radio.khz))
         } else if radio.isVhfNav {
             knobOnNav = true
-            set(.nav1Standby, Double(radio.khz / 10))
+            set(navStandbyRef, Double(radio.khz / 10))
         } else {
             return
         }

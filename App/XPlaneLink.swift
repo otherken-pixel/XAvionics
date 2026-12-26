@@ -11,6 +11,7 @@ struct GFC500Status: Equatable, Codable {
     var ydDisconnected: Date? = nil
     var ydAbnormalDisconnect = false
     var pftActive = false
+    var pftFailed = false
     var espEnabled = true
     var espActiveRoll = 0      // -1 left active (30°), +1 right active (30°), 0 nominal (±45°)
     var espActiveReason: String? = nil
@@ -73,6 +74,13 @@ final class XPlaneLink: ObservableObject {
     @Published var trackMode = false
     /// GFC 500 Preflight Test (PFT) countdown on startup (AFMS §4 p. 4-2, §7 p. 7-7).
     @Published var pftUntil: Date?
+    @Published var pftFailed = false
+    private var pftStarted = false
+    /// Previous GTX 345 ground state for automatic SBY → ALT switching.
+    private var xpdrWasOnGround = true
+    /// Saved squawk for the GTX 345 two-code VFR toggle.
+    @Published var xpdrPreviousSquawk = 1200.0
+    @Published var xpdrShowingVFR = false
     /// GFC 500 Electronic Stability & Protection (ESP) — defaults Enabled on power cycle (AFMS §4 p. 4-12).
     @Published var espEnabled = true
     @Published var espInterrupted = false
@@ -101,6 +109,7 @@ final class XPlaneLink: ObservableObject {
             ydDisconnected: ydDisconnected,
             ydAbnormalDisconnect: ydAbnormalDisconnect,
             pftActive: pftUntil.map { Date() < $0 } ?? false,
+            pftFailed: pftFailed,
             espEnabled: espEnabled,
             espActiveRoll: espActiveRoll,
             espActiveReason: espActiveReason,
@@ -304,7 +313,7 @@ final class XPlaneLink: ObservableObject {
     private func startBench() {
         isBench = true
         isLive = true
-        pftUntil = Date().addingTimeInterval(3.0)
+        beginPowerUpPFT()
         espEnabled = true
         if let onBenchStateChange {
             onBenchStateChange(true)
@@ -368,6 +377,8 @@ final class XPlaneLink: ObservableObject {
         let now = Date()
         if let until = identUntil, now > until { identUntil = nil }
         evaluateGFC500Protections(now: now)
+        evaluateTransponderAutomation()
+        evaluatePFT(now: now)
     }
 
     func syncOfflineThrottled() {
@@ -387,6 +398,10 @@ final class XPlaneLink: ObservableObject {
             isLive = false
             values = [:]
             traffic = [:]
+            pftStarted = false
+            pftUntil = nil
+            pftFailed = false
+            CockpitAudio.shared.silenceAbnormalDisconnectTone()
             syncPanelTelemetry(force: true)
         }
         beaconReader?.cancel()
@@ -404,6 +419,10 @@ final class XPlaneLink: ObservableObject {
         traffic = [:]
         heard = [:]
         lastPacket = .distantPast
+        pftStarted = false
+        pftUntil = nil
+        pftFailed = false
+        CockpitAudio.shared.silenceAbnormalDisconnectTone()
         syncPanelTelemetry(force: true)
     }
 
@@ -414,7 +433,12 @@ final class XPlaneLink: ObservableObject {
         let present = heard.filter { $0.value.isThere }
         if present != traffic { traffic = present }
         if let until = identUntil, now > until { identUntil = nil }
-        if isLive { evaluateGFC500Protections(now: now) }
+        if isLive {
+            if !pftStarted { beginPowerUpPFT() }
+            evaluateGFC500Protections(now: now)
+            evaluateTransponderAutomation()
+            evaluatePFT(now: now)
+        }
         syncPanelTelemetry(force: false)
         if !isLive && now.timeIntervalSince(lastSubscribe) > 2 {
             subscribe(active: true)
@@ -436,6 +460,8 @@ final class XPlaneLink: ObservableObject {
         apAbnormalDisconnect = gfc.apAbnormalDisconnect
         ydDisconnected = gfc.ydDisconnected
         ydAbnormalDisconnect = gfc.ydAbnormalDisconnect
+        pftFailed = gfc.pftFailed
+        if gfc.pftActive { pftUntil = Date().addingTimeInterval(1) } else if !(pftUntil.map { Date() < $0 } ?? false) { pftUntil = nil }
         espEnabled = gfc.espEnabled
         espActiveRoll = gfc.espActiveRoll
         espActiveReason = gfc.espActiveReason
@@ -523,6 +549,7 @@ final class XPlaneLink: ObservableObject {
                 apAbnormalDisconnect = false
                 ydDisconnected = nil
                 ydAbnormalDisconnect = false
+                CockpitAudio.shared.silenceAbnormalDisconnectTone()
             } else {
                 // AFMS §4 (p. 4-2): Yoke AP DISC disconnects BOTH AP and Yaw Damper!
                 if (values[.yawDamper] ?? 0) >= 1 {
@@ -630,6 +657,46 @@ final class XPlaneLink: ObservableObject {
         syncPanelTelemetry(force: true)
     }
 
+    /// GTX 345 Rev. F two-code VFR toggle.
+    func toggleVFRSquawk() {
+        guard isLive else { return }
+        let current = values[.squawk] ?? 1200
+        let next = GTX345Logic.toggleVFR(current: current, previous: xpdrPreviousSquawk, showingVFR: xpdrShowingVFR)
+        xpdrPreviousSquawk = next.previous
+        xpdrShowingVFR = next.showingVFR
+        set(.squawk, to: next.code)
+    }
+
+    private func beginPowerUpPFT() {
+        pftStarted = true
+        pftFailed = false
+        pftUntil = Date().addingTimeInterval(5.0)
+        syncPanelTelemetry(force: true)
+    }
+
+    private func evaluatePFT(now: Date) {
+        guard pftStarted else { return }
+        let servoFail = (values[.failServo] ?? 0) >= 6
+        let ahrsFail = (values[.failAhars] ?? 0) >= 6
+        if servoFail || ahrsFail {
+            pftFailed = true
+        }
+        if let until = pftUntil, now >= until {
+            pftUntil = nil
+        }
+    }
+
+    /// GTX 3X5 §2.2: automatic SBY → ALT on ground-to-air transition.
+    private func evaluateTransponderAutomation() {
+        let onGround = GTX345Logic.isOnGround(radioAltitudeFt: values[.radioAltitude],
+                                              groundSpeedKt: values[.groundSpeed])
+        let mode = Int(values[.transponderMode] ?? 0)
+        if GTX345Logic.shouldAutoSwitchStandbyToAlt(previousOnGround: xpdrWasOnGround, nowOnGround: onGround, mode: mode) {
+            set(.transponderMode, to: 3)
+        }
+        xpdrWasOnGround = onGround
+    }
+
     // MARK: - GFC 500 AFMS Protections (ESP, USP/OSP, Engagement Envelope)
 
     /// Pure SR22 GFC 500 ESP envelope evaluator (AFMS §7 p. 7-2–7-3).
@@ -710,7 +777,7 @@ final class XPlaneLink: ObservableObject {
             trackMode = false
             apDisconnected = now
             apAbnormalDisconnect = true
-            CockpitAudio.shared.playAutopilotDisconnect()
+            CockpitAudio.shared.startAbnormalDisconnectTone()
             if isBench {
                 values[.autopilot] = 0
                 values[.yawDamper] = 0
@@ -887,16 +954,10 @@ final class XPlaneLink: ObservableObject {
                 values[.pitchMode] = 2
             } else {
                 let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
+                values[.selectedVerticalSpeed] = Self.clampVS(curVS)
+                values[.vsMode] = 2
                 let alt = values[.altitude] ?? 0
                 let altSel = values[.selectedAltitude] ?? alt
-                let smartVS: Double
-                if abs(curVS) < 120 && abs(altSel - alt) > 150 {
-                    smartVS = altSel > alt ? 500 : -500
-                } else {
-                    smartVS = curVS
-                }
-                values[.selectedVerticalSpeed] = smartVS
-                values[.vsMode] = 2
                 if abs(altSel - alt) > 100 {
                     values[.altitudeMode] = 1 // Arm ALTS immediately
                 }
@@ -908,7 +969,7 @@ final class XPlaneLink: ObservableObject {
             if was {
                 values[.pitchMode] = 2
             } else {
-                values[.selectedAirspeed] = max((values[.airspeed] ?? 101).rounded(), 75)
+                values[.selectedAirspeed] = Self.clampIAS((values[.airspeed] ?? 101).rounded(), vne: values[.vne] ?? 204)
                 values[.speedMode] = 2
             }
             values[.director] = max(values[.director] ?? 0, 1)
@@ -1012,7 +1073,10 @@ final class XPlaneLink: ObservableObject {
         }
         guard gotPacket else { return }
         lastPacket = Date()
-        if !isLive { isLive = true }
+        if !isLive {
+            isLive = true
+            beginPowerUpPFT()
+        }
         if !batch.isEmpty {
             if let autopilot = batch[.autopilot] { noteAutopilot(autopilot) }
             values.merge(batch) { _, new in new }

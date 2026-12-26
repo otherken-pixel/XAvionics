@@ -93,8 +93,9 @@ final class AuralAlerts: ObservableObject {
             }
         }
 
-        // GTX 345 Traffic Advisory voice callout (< 2.5 NM and ±1000 ft)
-        if audible, speed > 40, let ship = navigator.position {
+        // GTX 345 §4.1: fixed-wing aural traffic alerts are inhibited below 500 ft AGL.
+        if audible, speed > 40, GTX345Logic.trafficAuralAllowed(radioAltitudeFt: values[.radioAltitude]),
+           let ship = navigator.position {
             let ownFt = values[.elevation].map { $0 * 3.28084 } ?? altitude
             for (slot, target) in link.traffic where target.isThere {
                 let distance = ship.distance(to: target.point)

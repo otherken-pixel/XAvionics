@@ -12,12 +12,12 @@ struct CompactGFC500Bar: View {
     let values: [DataRef: Double]
     let isLive: Bool
     var identUntil: Date? = nil
+    var toggleVFR: () -> Void = {}
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
 
     @State private var wheelClicks = 0
     @State private var showRadioDrawer = false
-    @State private var squawkEntry = ""
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
     private func on(_ ref: DataRef, _ level: Double = 1) -> Bool {
@@ -152,11 +152,7 @@ struct CompactGFC500Bar: View {
                             press(.verticalSpeed)
                             if !wasVS {
                                 let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
-                                let alt = values[.altitude] ?? 0
-                                let altSel = values[.selectedAltitude] ?? alt
-                                let targetVS = (abs(curVS) < 120 && abs(altSel - alt) > 150)
-                                    ? (altSel > alt ? 500.0 : -500.0)
-                                    : XPlaneLink.clampVS(curVS)
+                                let targetVS = XPlaneLink.clampVS(curVS)
                                 set(.selectedVerticalSpeed, targetVS)
                                 Task { @MainActor in
                                     try? await Task.sleep(nanoseconds: 75_000_000)
@@ -170,7 +166,7 @@ struct CompactGFC500Bar: View {
                         }
                         apKey("IAS", lit: on(.speedMode, 2)) {
                             if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
-                                set(.selectedAirspeed, ias.rounded())
+                                set(.selectedAirspeed, XPlaneLink.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
                             }
                             press(.indicatedAirspeed)
                         }
@@ -192,8 +188,7 @@ struct CompactGFC500Bar: View {
                 }
                 .buttonStyle(.plain)
 
-                smallPill("TO/GA", lit: on(.togaStatus)) { press(.goAround) }
-                smallPill("CWS", lit: false) { press(.cws) }
+                smallPill("GA", lit: on(.togaStatus)) { press(.goAround) }
                 smallPill(atc.isListeningMic ? "TX" : "PTT", lit: atc.isListeningMic, accent: .red) {
                     atc.handlePTTPress()
                 }
@@ -224,7 +219,7 @@ struct CompactGFC500Bar: View {
                 }
                 .buttonStyle(.plain)
 
-                smallPill("IDENT", lit: identLit, accent: .yellow) { press(.ident) }
+                smallPill("IDNT", lit: identLit, accent: .yellow) { press(.ident) }
             }
         }
     }
@@ -263,10 +258,11 @@ struct CompactGFC500Bar: View {
                 HStack(spacing: 6) {
                     apKey("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
                     apKey("VS", lit: on(.vsMode, 2)) {
-                        if !on(.vsMode, 2), let vs = values[.verticalSpeed] {
-                            set(.selectedVerticalSpeed, (vs / 100).rounded() * 100)
-                        }
+                        let wasVS = on(.vsMode, 2)
                         press(.verticalSpeed)
+                        if !wasVS, let vs = values[.verticalSpeed] {
+                            set(.selectedVerticalSpeed, XPlaneLink.clampVS((vs / 100).rounded() * 100))
+                        }
                     }
                     apKey("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
                           armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
@@ -274,7 +270,7 @@ struct CompactGFC500Bar: View {
                     }
                     apKey("IAS", lit: on(.speedMode, 2)) {
                         if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
-                            set(.selectedAirspeed, ias.rounded())
+                            set(.selectedAirspeed, XPlaneLink.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
                         }
                         press(.indicatedAirspeed)
                     }
@@ -308,8 +304,8 @@ struct CompactGFC500Bar: View {
                             .background(Color(red: 0.72, green: 0.12, blue: 0.12), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
-                    smallPill("TO/GA", lit: on(.togaStatus)) { press(.goAround) }
-                    smallPill("IDENT", lit: identLit, accent: .yellow) { press(.ident) }
+                    smallPill("GA", lit: on(.togaStatus)) { press(.goAround) }
+                    smallPill("IDNT", lit: identLit, accent: .yellow) { press(.ident) }
                     smallPill("XPDR/AUD", lit: false, accent: .cyan) { showRadioDrawer = true }
                 }
             }
@@ -424,49 +420,10 @@ struct CompactGFC500Bar: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    // GTX 345 Quick Squawk
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("GARMIN GTX 345").font(.caption.bold()).foregroundStyle(.gray)
-                            Spacer()
-                            Text(squawkEntry.isEmpty
-                                 ? (values[.squawk].map { String(format: "%04.0f", $0) } ?? "----")
-                                 : squawkEntry + String(repeating: "_", count: 4 - squawkEntry.count))
-                                .font(.title.bold().monospacedDigit())
-                                .foregroundStyle(squawkEntry.isEmpty ? .green : .cyan)
-                        }
-                        ForEach([[0, 1, 2, 3], [4, 5, 6, 7]], id: \.self) { row in
-                            HStack(spacing: 8) {
-                                ForEach(row, id: \.self) { d in
-                                    Button {
-                                        CockpitHaptics.softkeyTap()
-                                        squawkEntry += "\(d)"
-                                        if squawkEntry.count == 4 {
-                                            set(.squawk, Double(squawkEntry) ?? 1200)
-                                            squawkEntry = ""
-                                            CockpitHaptics.modeEngage()
-                                        }
-                                    } label: {
-                                        Text("\(d)").font(.title3.bold())
-                                            .frame(maxWidth: .infinity, minHeight: 46)
-                                            .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        HStack(spacing: 6) {
-                            ForEach([(0, "OFF"), (1, "STBY"), (5, "GND"), (2, "ON"), (3, "ALT")], id: \.0) { mode, name in
-                                apKey(name, lit: isLive && values[.transponderMode].map { Int($0) } == mode) {
-                                    set(.transponderMode, Double(mode))
-                                }
-                            }
-                            apKey("VFR", lit: false) { squawkEntry = ""; set(.squawk, 1200) }
-                            apKey("IDENT", lit: identLit) { press(.ident) }
-                        }
-                    }
-                    .padding(12)
-                    .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 12))
+                    GTX345Panel(values: values, isLive: isLive, identUntil: identUntil,
+                                compact: true, set: set, press: press, toggleVFR: toggleVFR)
+                        .frame(minHeight: 340)
+                        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 12))
 
                     // PMA1000BT Audio Panel Quick Keys
                     VStack(alignment: .leading, spacing: 10) {
@@ -531,6 +488,7 @@ struct DuoStackView<GTN: View>: View {
                     values: telemetry.values,
                     isLive: telemetry.isLive,
                     identUntil: telemetry.identUntil,
+                    toggleVFR: { link.toggleVFRSquawk() },
                     set: { link.set($0, to: $1) },
                     press: { link.press($0) }
                 )

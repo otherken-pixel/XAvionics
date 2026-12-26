@@ -12,6 +12,7 @@ struct ControlsView: View {
     var toggleTrack: () -> Void = {}
     var toggleESP: () -> Void = {}
     var setESPInterrupted: (Bool) -> Void = { _ in }
+    var toggleVFR: () -> Void = {}
     let values: [DataRef: Double]
     let isLive: Bool
     var identUntil: Date? = nil
@@ -19,7 +20,6 @@ struct ControlsView: View {
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
 
-    @State private var entry = ""
     @State private var radioBank = 1  // 1: COM1/NAV1, 2: COM2/NAV2
     @State private var wheelClicks = 0
     @State private var apDiscHoldStart: Date?
@@ -71,8 +71,9 @@ struct ControlsView: View {
     /// Compact GI 275 Standby + RealSimGear GFC 500 status & Yoke strip when using physical GFC 500 hardware.
     private var hardwareAPStandbyStrip: some View {
         HStack(spacing: 12) {
-            GI275View(navigator: navigator, values: values, isLive: isLive, set: set)
-                .frame(width: 240, height: 220)
+            GI275View(navigator: navigator, values: values, isLive: isLive, set: set,
+                      gfc: gfc, toggleESP: toggleESP)
+                .frame(width: 250, height: 250)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(white: 0.3), lineWidth: 1))
 
@@ -96,11 +97,7 @@ struct ControlsView: View {
                                 .background(Color.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
                         }.buttonStyle(.plain)
                         Button { press(.goAround) } label: {
-                            Text("TO/GA").font(.headline).frame(maxWidth: .infinity, minHeight: 46)
-                                .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 8))
-                        }.buttonStyle(.plain)
-                        Button { press(.cws) } label: {
-                            Text("CWS").font(.headline).frame(maxWidth: .infinity, minHeight: 46)
+                            Text("GA").font(.headline).frame(maxWidth: .infinity, minHeight: 46)
                                 .background(Color(white: 0.24), in: RoundedRectangle(cornerRadius: 8))
                         }.buttonStyle(.plain)
                     }
@@ -194,11 +191,7 @@ struct ControlsView: View {
                     press(.verticalSpeed)
                     if !wasVS {
                         let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
-                        let alt = values[.altitude] ?? 0
-                        let altSel = values[.selectedAltitude] ?? alt
-                        let targetVS = (abs(curVS) < 120 && abs(altSel - alt) > 150)
-                            ? (altSel > alt ? 500.0 : -500.0)
-                            : XPlaneLink.clampVS(curVS)
+                        let targetVS = XPlaneLink.clampVS(curVS)
                         set(.selectedVerticalSpeed, targetVS)
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 75_000_000)
@@ -255,11 +248,8 @@ struct ControlsView: View {
                     }
                 })
 
-            key((values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA", lit: on(.togaStatus)) { press(.goAround) }
+            key("GA", lit: on(.togaStatus)) { press(.goAround) }
                 .frame(width: 78, height: 38)
-
-            key("CWS", lit: false) { press(.cws) }
-                .frame(width: 72, height: 38)
 
             // Yoke Push-to-Talk (Tap to Talk / Tap to Send — never conflicts with ScrollView)
             Button {
@@ -498,59 +488,10 @@ struct ControlsView: View {
     // MARK: - GTX 345 Transponder
 
     private var transponder: some View {
-        let pAlt: String = {
-            guard let alt = values[.altitude], let baro = values[.baro] else { return "----" }
-            let pa = ((alt + (29.92 - baro) * 1000) / 100).rounded() * 100
-            return pa >= 18000 ? String(format: "FL%03.0f", pa / 100) : String(format: "ALT %.0f", pa)
-        }()
-        let identLit = on(.transponderIdent) || (identUntil.map { Date() < $0 } ?? false)
-        return panel("GARMIN GTX 345") {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.isEmpty ? values[.squawk].map { String(format: "%04.0f", $0) } ?? "----"
-                                       : entry + String(repeating: "_", count: 4 - entry.count))
-                        .font(.largeTitle.monospacedDigit())
-                        .foregroundStyle(entry.isEmpty ? .green : .cyan)
-                    HStack(spacing: 10) {
-                        Text(pAlt).font(.caption.monospacedDigit()).foregroundStyle(.cyan)
-                        if on(.transponderLight, 0.5) {
-                            Text("R").font(.caption.bold()).foregroundStyle(.green)
-                        }
-                        if identLit {
-                            Text("IDENT").font(.caption.bold()).foregroundStyle(.yellow)
-                        }
-                    }
-                }
-                Spacer()
-                key("IDENT", lit: identLit) { press(.ident) }.frame(width: 96)
-            }
-            ForEach([[0, 1, 2, 3], [4, 5, 6, 7]], id: \.self) { row in
-                HStack(spacing: 8) {
-                    ForEach(row, id: \.self) { digit in
-                        key("\(digit)", lit: false) { enter(digit) }
-                    }
-                }
-            }
-            HStack(spacing: 6) {
-                ForEach([(0, "OFF"), (1, "STBY"), (5, "GND"), (2, "ON"), (3, "ALT")], id: \.0) { mode, name in
-                    key(name, lit: isLive && values[.transponderMode].map { Int($0) } == mode) {
-                        set(.transponderMode, Double(mode))
-                    }
-                }
-                key("VFR", lit: false) {
-                    entry = ""
-                    set(.squawk, 1200)
-                }
-                key("CLR", lit: false) { entry = "" }
-            }
-        }
-    }
-
-    private func enter(_ digit: Int) {
-        entry += "\(digit)"
-        if entry.count == 4 {
-            set(.squawk, Double(entry) ?? 1200)
-            entry = ""
+        panel("GARMIN GTX 345") {
+            GTX345Panel(values: values, isLive: isLive, identUntil: identUntil,
+                        compact: true, set: set, press: press, toggleVFR: toggleVFR)
+                .frame(minHeight: 300)
         }
     }
 

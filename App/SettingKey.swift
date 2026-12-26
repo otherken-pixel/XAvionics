@@ -28,6 +28,7 @@ enum SettingKey {
     static let pfdSvtTaws = "pfdSvtTaws"
     static let pfdTwoCueFD = "pfdTwoCueFD"
     static let screen = "screen"
+    static let gduFullPFD = "gduFullPFD"
     static let vg = "vg"
     static let vr = "vr"
     static let vref = "vref"

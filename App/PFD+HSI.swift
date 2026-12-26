@@ -373,44 +373,28 @@ extension PFDView {
 
     func drawKnobs(_ context: GraphicsContext) {
         fill(context, CGRect(x: 0, y: 708, width: 1180, height: 112), Color(white: 0.09))
-        let knobs = [(Self.leftKnob, ["HDG", "CRS"], leftSetsCourse ? 1 : 0),
-                     (Self.rightKnob, ["BARO", "ALT", "MIN"], rightMode.rawValue)]
-        for (center, names, active) in knobs {
+        for center in [Self.leftKnob, Self.rightKnob] {
             for (radius, color) in [(42.0, Color(white: 0.18)), (22, Color(white: 0.07))] {
                 let shape = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
                                                    width: radius * 2, height: radius * 2))
                 context.fill(shape, with: .color(color))
                 context.stroke(shape, with: .color(.gray), lineWidth: 2)
             }
-            for (index, name) in names.enumerated() {
-                text(context, name, at: CGPoint(x: center.x + (Double(index) - Double(names.count - 1) / 2) * 46, y: 810),
-                     size: 13, color: index == active ? cyan : .gray)
-            }
         }
 
-        // Clickable Outer/Inner & Sync step buttons beside knobs (makes Mac mouse & iPad tap effortless)
-        func bezelBtn(_ rect: CGRect, _ label: String, color: Color = .white) {
-            fill(context, rect, Color(white: 0.17))
-            context.stroke(Path(rect), with: .color(Color(white: 0.35)), lineWidth: 1)
-            text(context, label, at: CGPoint(x: rect.midX, y: rect.midY), size: 13, color: color)
+        // G500 TXi §1.7.1 Knob Function Indicator / locator bar
+        let names = KnobFunction.allCases.map(\.label)
+        let bar = CGRect(x: 250, y: 792, width: 680, height: 24)
+        fill(context, bar, Color(white: 0.12))
+        for (index, name) in names.enumerated() {
+            let x = bar.minX + (Double(index) + 0.5) * (bar.width / Double(names.count))
+            let active = index == knobFunction.rawValue
+            text(context, name, at: CGPoint(x: x, y: bar.midY), size: 13, color: active ? cyan : .gray)
         }
-        bezelBtn(Self.leftOuterMinus, "−10")
-        bezelBtn(Self.leftOuterPlus, "+10")
-        bezelBtn(Self.leftInnerMinus, "−1")
-        bezelBtn(Self.leftInnerPlus, "+1")
-        bezelBtn(Self.leftSyncBtn, leftSetsCourse ? "CTR CRS" : "SYNC", color: cyan)
 
-        let rCoarse = rightMode == .altitude ? "1K" : rightMode == .baro ? ".10" : "100"
-        let rFine = rightMode == .altitude ? "100" : rightMode == .baro ? ".01" : "10"
-        bezelBtn(Self.rightOuterMinus, "−\(rCoarse)")
-        bezelBtn(Self.rightOuterPlus, "+\(rCoarse)")
-        bezelBtn(Self.rightInnerMinus, "−\(rFine)")
-        bezelBtn(Self.rightInnerPlus, "+\(rFine)")
-        let rSyncLabel = rightMode == .baro ? "STD" : rightMode == .altitude ? "SYNC" : "CLR"
-        bezelBtn(Self.rightSyncBtn, rSyncLabel, color: cyan)
-
-        // Center G500 TXi logo on bezel
-        text(context, "GARMIN  G500 TXi", at: CGPoint(x: 590, y: 760), size: 16, color: Color(white: 0.55))
+        text(context, "GARMIN  G500 TXi", at: CGPoint(x: 590, y: 748), size: 16, color: Color(white: 0.55))
+        text(context, "OUTER: FUNCTION   INNER: ADJUST   PUSH: SYNC/STD",
+             at: CGPoint(x: 590, y: 770), size: 11, color: Color(white: 0.45))
     }
 
     func drawSideButtons(_ context: GraphicsContext, now: Date) {
@@ -451,6 +435,12 @@ extension PFDView {
                navigator.suspended ? "UNSUSP" : (navigator.obsCourse != nil ? "ON" : "OFF"),
                highlight: navigator.obsCourse != nil || navigator.suspended ? green : .white)
         button(Self.menuArea, "PFD", "MENU", highlight: showMenu ? cyan : .white)
+        let blink = navigator.unread && Int(now.timeIntervalSinceReferenceDate * 2) % 2 == 0
+        button(Self.advisoriesArea, "ADVISORY", navigator.advisories.isEmpty ? "NONE" : "MSG",
+               highlight: blink ? .black : (navigator.unread ? .yellow : .white),
+               bg: blink ? .yellow : .black.opacity(0.85),
+               border: navigator.unread ? .yellow : .gray)
+        button(Self.splitFullArea, "GDU 1060", gduFullPFD ? "FULL" : "SPLIT", highlight: cyan)
     }
 
     /// Barometric or Radio minimums: cyan (magenta when Temp Comped), white within 100 ft, yellow at/below.

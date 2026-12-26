@@ -41,6 +41,7 @@ struct RootView: View {
     @AppStorage("autoFlexPose") private var autoFlexPose = true
     @AppStorage(SettingKey.duoSplitRightPane) private var duoSplitRightPane = "MFD"
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
+    @AppStorage(SettingKey.gduFullPFD) private var gduFullPFD = false
     /// What this window shows when unfolded / full-screen.
     @Binding var screen: Screen
     /// Plain reference to the shared cockpit so RootView never re-evaluates on 20–30 Hz telemetry ticks.
@@ -89,13 +90,15 @@ struct RootView: View {
         PortraitPFDPanelSlot(link: link, navigator: navigator)
     }
 
-    private func mfd(fitted: Bool = true, compact: Bool = false, topTrailingReserve: CGFloat = 160) -> some View {
+    private func mfd(fitted: Bool = true, compact: Bool = false, topTrailingReserve: CGFloat = 160,
+                     splitFull: Bool = false) -> some View {
         MFDPanelSlot(link: link, telemetry: link.panelTelemetry, navigator: navigator,
                      computer: computer,
                      showGTNKey: screen != .quad && screen != .panel && screen != .duoSplit,
                      fitted: fitted,
                      forceCompact: compact,
                      topTrailingReserve: topTrailingReserve,
+                     showSplitFullToggle: splitFull,
                      showFlightPlan: { if screen == .mfd { screen = .gtn } })
     }
 
@@ -165,9 +168,14 @@ struct RootView: View {
                     rightATC: { CommsCoachView(onOpenScenarios: { showScenarios = true }) }
                 )
             } else {
-                HStack(spacing: 4) {
-                    pfd
-                    mfd()
+                GeometryReader { space in
+                    let wide = space.size.width >= 900
+                    HStack(spacing: 4) {
+                        pfd.frame(width: gduFullPFD && wide ? space.size.width : nil)
+                        if !(gduFullPFD && wide) {
+                            mfd(splitFull: wide)
+                        }
+                    }
                 }
             }
         case .pfdGtn:
@@ -188,9 +196,11 @@ struct RootView: View {
                         pfd
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
-                        mfd()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
+                        if !gduFullPFD {
+                            mfd(splitFull: true)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
+                        }
                     }
                     .frame(height: topHeight)
 
@@ -1218,7 +1228,7 @@ private struct GI275PanelSlot: View {
 
     var body: some View {
         GI275View(navigator: navigator, values: link.values, isLive: link.isLive,
-                  set: { link.set($0, to: $1) })
+                  set: { link.set($0, to: $1) }, gfc: link.gfcStatus, toggleESP: { link.toggleESP() })
     }
 }
 
@@ -1231,6 +1241,7 @@ private struct MFDPanelSlot: View {
     var fitted: Bool = true
     var forceCompact: Bool = false
     var topTrailingReserve: CGFloat = 160
+    var showSplitFullToggle: Bool = false
     let showFlightPlan: () -> Void
 
     @ViewBuilder
@@ -1238,7 +1249,8 @@ private struct MFDPanelSlot: View {
         let view = MFDView(navigator: navigator, computer: computer, values: telemetry.values,
                            isLive: telemetry.isLive, showFlightPlan: showFlightPlan,
                            showGTNKey: showGTNKey, topTrailingReserve: topTrailingReserve,
-                           forceCompact: forceCompact, traffic: telemetry.traffic,
+                           forceCompact: forceCompact, showSplitFullToggle: showSplitFullToggle,
+                           traffic: telemetry.traffic,
                            set: { link.set($0, to: $1) })
         if fitted {
             Fitted { view }
@@ -1260,6 +1272,7 @@ private struct ControlsPanelSlot: View {
         let view = ControlsView(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
                                 gfc: telemetry.gfcStatus, toggleTrack: { link.toggleTrackMode() },
                                 toggleESP: { link.toggleESP() }, setESPInterrupted: { link.espInterrupted = $0 },
+                                toggleVFR: { link.toggleVFRSquawk() },
                                 values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
                                 topPadding: topPadding,
                                 set: { link.set($0, to: $1) }, press: { link.press($0) })
@@ -1280,6 +1293,7 @@ private struct CompactGFCPanelSlot: View {
         CompactGFC500Bar(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
                          values: telemetry.values, isLive: telemetry.isLive,
                          identUntil: telemetry.identUntil,
+                         toggleVFR: { link.toggleVFRSquawk() },
                          set: { link.set($0, to: $1) }, press: { link.press($0) })
     }
 }
@@ -1293,26 +1307,11 @@ private struct GTNPanelSlot: View {
     let topPadding: CGFloat
 
     var body: some View {
-        let first: [DataRef] = [.com1Active, .com1Standby, .nav1Active, .nav1Standby]
-        let second: [DataRef] = [.com2Active, .com2Standby, .nav2Active, .nav2Standby]
-        func radio(_ ref: DataRef) -> DataRef {
-            guard unit == 2, let index = first.firstIndex(of: ref) else { return ref }
-            return second[index]
-        }
-        var values = telemetry.values
-        if unit == 2 {
-            for (one, two) in zip(first, second) { values[one] = telemetry.values[two] }
-        }
         return GTNView(navigator: navigator, computer: computer, unit: unit, traffic: telemetry.traffic,
-                       values: values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
+                       values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
                        topPadding: topPadding,
-                       set: { link.set(radio($0), to: $1) },
-                       press: { command in
-                           switch command {
-                           case .swapCom1 where unit == 2: link.press(.swapCom2)
-                           case .swapNav1 where unit == 2: link.press(.swapNav2)
-                           default: link.press(command)
-                           }
-                       })
+                       set: { link.set($0, to: $1) },
+                       press: { link.press($0) },
+                       toggleVFR: { link.toggleVFRSquawk() })
     }
 }

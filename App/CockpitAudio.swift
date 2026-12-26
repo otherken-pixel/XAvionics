@@ -24,15 +24,19 @@ final class CockpitAudio: ObservableObject {
     private var engineReady = false
 
     private var lastCallout: [String: Date] = [:]
+    private var abnormalDisconnectTimer: Timer?
 
     private init() {
         let d = UserDefaults.standard
         enabled = d.object(forKey: "cockpitAudioEnabled") == nil ? true : d.bool(forKey: "cockpitAudioEnabled")
         voiceEnabled = d.object(forKey: "cockpitVoiceEnabled") == nil ? true : d.bool(forKey: "cockpitVoiceEnabled")
-        setupEngine()
     }
 
+    private var engineConfigured = false
+
     private func setupEngine() {
+        guard !engineConfigured else { return }
+        engineConfigured = true
         #if os(iOS)
         Task.detached(priority: .utility) {
             try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
@@ -47,8 +51,13 @@ final class CockpitAudio: ObservableObject {
         }
     }
 
+    private var isUnitTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     private func ensureRunning() -> Bool {
-        guard enabled else { return false }
+        guard enabled, !isUnitTest else { return false }
+        setupEngine()
         if !engine.isRunning {
             engineReady = (try? engine.start()) != nil
         }
@@ -65,6 +74,20 @@ final class CockpitAudio: ObservableObject {
             (1046.5, 0.085), (880.0, 0.085), (1046.5, 0.085), (659.25, 0.16),
         ]
         playSequence(notes, harmonic: 0.25, gain: 0.42)
+    }
+
+    /// AFMS §3: abnormal AP disconnect loops the tone until AP DISC is pressed.
+    func startAbnormalDisconnectTone() {
+        playAutopilotDisconnect()
+        abnormalDisconnectTimer?.invalidate()
+        abnormalDisconnectTimer = Timer.scheduledTimer(withTimeInterval: 1.15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.playAutopilotDisconnect() }
+        }
+    }
+
+    func silenceAbnormalDisconnectTone() {
+        abnormalDisconnectTimer?.invalidate()
+        abnormalDisconnectTimer = nil
     }
 
     /// G500 TXi Altitude Alerter C-chord chime (1000 ft / 200 ft / deviation).
@@ -114,7 +137,7 @@ final class CockpitAudio: ObservableObject {
     func speakRadioSegments(_ segments: [String], pitch: Float = 1.0, rate: Float = 0.50,
                             pauseSeconds: TimeInterval = 0.55, interrupt: Bool = true) {
         let nonEmpty = segments.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard enabled, voiceEnabled, !nonEmpty.isEmpty else { return }
+        guard enabled, voiceEnabled, !nonEmpty.isEmpty, !isUnitTest else { return }
         if interrupt && radioSpeech.isSpeaking {
             radioSpeech.stopSpeaking(at: .immediate)
         }
@@ -240,7 +263,7 @@ final class CockpitAudio: ObservableObject {
     }
 
     private func speak(_ phrase: String, key: String, cooldown: TimeInterval) {
-        guard enabled, voiceEnabled else { return }
+        guard enabled, voiceEnabled, !isUnitTest else { return }
         let now = Date()
         if let prev = lastCallout[key], now.timeIntervalSince(prev) < cooldown { return }
         lastCallout[key] = now

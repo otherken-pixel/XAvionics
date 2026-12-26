@@ -11,6 +11,7 @@ struct MFDView: View {
     var showGTNKey: Bool = true
     var topTrailingReserve: CGFloat = 160
     var forceCompact: Bool = false
+    var showSplitFullToggle: Bool = false
     var traffic: [Int: Target] = [:]
     var set: ((DataRef, Double) -> Void)? = nil
 
@@ -50,6 +51,7 @@ struct MFDView: View {
     @AppStorage("fplCollapse") private var collapse = false
     @AppStorage("nearestRunway") private var minimumRunway = 2500
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
+    @AppStorage(SettingKey.gduFullPFD) private var gduFullPFD = false
     @ObservedObject private var glide = SmartGlide.shared
     @State private var mapData = MapData()
     @State private var book = AirportBook()
@@ -231,11 +233,31 @@ struct MFDView: View {
             barSlot($bar3, compact: compact)
             barSlot($bar4, compact: compact)
             barSlot($bar5, compact: compact)
-            if !navigator.advisories.isEmpty {
-                Button { page = .system; CockpitHaptics.softkeyTap() } label: {
-                    Text("MSG").font(.caption.bold()).foregroundStyle(.black)
+            TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
+                let blink = navigator.unread && Int(timeline.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
+                Button {
+                    page = .system
+                    navigator.unread = false
+                    CockpitHaptics.softkeyTap()
+                } label: {
+                    Text("ADVISORY")
+                        .font(.caption.bold())
+                        .foregroundStyle(blink ? .black : (navigator.unread ? .yellow : .white))
+                        .lineLimit(1).minimumScaleFactor(0.6)
                         .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(navigator.unread ? Color.yellow : Color.gray, in: RoundedRectangle(cornerRadius: 4))
+                        .background(blink ? Color.yellow : Color(white: 0.22), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+            }
+            if showSplitFullToggle {
+                Button {
+                    gduFullPFD.toggle()
+                    CockpitHaptics.softkeyTap()
+                } label: {
+                    Text(gduFullPFD ? "FULL" : "SPLIT")
+                        .font(.caption.bold()).foregroundStyle(.cyan)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 4))
                 }
                 .buttonStyle(.plain)
             }
