@@ -270,21 +270,48 @@ final class FirstTimeSetupTests: XCTestCase {
         link.start(host: "")
         XCTAssertFalse(link.isCompanionRelayed, "Suspended Companion must not block a later local start")
         link.stop()
-        sync.persistSoloAfterSuspendedCompanion()
+        sync.persistSoloLeavingCompanion()
         XCTAssertEqual(sync.role, .solo)
         XCTAssertEqual(UserDefaults.standard.string(forKey: "panelSyncRole"), PanelSync.Role.solo.rawValue)
     }
 
-    func testInterruptedLiveRestoreRequiresAStoppedSession() {
+    func testBenchOrConnectLeavesCompanionEvenWithoutSuspensionFlag() {
+        UserDefaults.standard.set(PanelSync.Role.companion.rawValue, forKey: "panelSyncRole")
+        let sync = PanelSync()
+        XCTAssertEqual(sync.role, .companion)
+        XCTAssertFalse(sync.isCompanionSuspendedForSetup)
+        sync.persistSoloLeavingCompanion()
+        XCTAssertEqual(sync.role, .solo)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "panelSyncRole"), PanelSync.Role.solo.rawValue)
+    }
+
+    func testSuspendedCompanionRestartDoesNotStartCompanionNetworking() {
+        UserDefaults.standard.set(PanelSync.Role.companion.rawValue, forKey: "panelSyncRole")
+        let link = XPlaneLink()
+        let navigator = Navigator()
+        let sync = PanelSync()
+        sync.start(navigator: navigator, link: link)
+        sync.suspendCompanionForLocalSetup()
+        sync.restart()
+        XCTAssertTrue(sync.isCompanionSuspendedForSetup)
+        XCTAssertEqual(sync.role, .companion)
+        XCTAssertFalse(link.isCompanionRelayed)
+        XCTAssertEqual(sync.status, "Off (Solo)")
+        UserDefaults.standard.set(PanelSync.Role.solo.rawValue, forKey: "panelSyncRole")
+    }
+
+    func testConnectionOnlyScanIsRememberedUntilDismiss() {
         let setup = FirstTimeSetupController()
         setup.presentConnectionStep()
         setup.restoreLiveAfterConnectionOnly = true
-        XCTAssertTrue(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
+        setup.liveHostBeforeConnectionOnly = "192.168.1.20"
+        XCTAssertFalse(setup.connectionOnlyScanStarted)
         setup.noteScanStarted()
-        XCTAssertFalse(setup.choseBench)
-        setup.presentConnectionStep()
-        setup.restoreLiveAfterConnectionOnly = true
+        XCTAssertTrue(setup.connectionOnlyScanStarted)
         XCTAssertTrue(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
+        setup.presentConnectionStep()
+        XCTAssertFalse(setup.connectionOnlyScanStarted)
+        XCTAssertEqual(setup.liveHostBeforeConnectionOnly, "")
     }
 
     func testSceneActivationPreservesScanAndLiveSession() {

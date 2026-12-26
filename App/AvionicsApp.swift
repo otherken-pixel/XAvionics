@@ -73,6 +73,10 @@ final class Cockpit: ObservableObject {
         FirstTimeSetupStore.onRerun = { [weak self] in
             self?.stopLocalNetworkServicesForSetupRerun()
         }
+        // A relaunch mid-assistant must not bring Companion relay back before Bench, Connect, or Pair.
+        if FirstTimeSetupStore.shouldPresentSetup() {
+            panelSync.suspendCompanionForLocalSetup()
+        }
         startLocalNetworkServicesIfAllowed()
         midi.start(link: link, navigator: navigator, atc: atc)
         keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
@@ -125,7 +129,7 @@ final class Cockpit: ObservableObject {
     func restorePanelSyncRoleAfterSetupIfNeeded() {
         defer { panelSyncRoleSuspendedForSetup = nil }
         if setup.choseBench || setup.choseLiveConnection {
-            panelSync.persistSoloAfterSuspendedCompanion()
+            panelSync.persistSoloLeavingCompanion()
             return
         }
         if setup.choseCompanionPairing {

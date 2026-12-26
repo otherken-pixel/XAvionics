@@ -225,6 +225,8 @@ protocol AvionicsPanelModule: Sendable {
     /// `nil` means the panel is part of the free SR22 suite.
     var product: PanelProduct? { get }
     var supportedDevices: Set<DeviceClass> { get }
+    /// Pilot's Guide chapter that documents this panel. Drift-tested against `manifest.json`.
+    var manualChapterID: String { get }
     @MainActor func makeView(context: PanelContext) -> AnyView
 }
 
@@ -234,6 +236,7 @@ struct RegisteredPanelModule: AvionicsPanelModule {
     let shortDescription: String
     let product: PanelProduct?
     let supportedDevices: Set<DeviceClass>
+    let manualChapterID: String
     private let factory: @MainActor @Sendable (PanelContext) -> AnyView
 
     init(
@@ -242,6 +245,7 @@ struct RegisteredPanelModule: AvionicsPanelModule {
         shortDescription: String,
         product: PanelProduct?,
         supportedDevices: Set<DeviceClass> = Set(DeviceClass.allCases),
+        manualChapterID: String = "02-garmin-panel-reference",
         factory: @escaping @MainActor @Sendable (PanelContext) -> AnyView
     ) {
         self.id = id
@@ -249,6 +253,7 @@ struct RegisteredPanelModule: AvionicsPanelModule {
         self.shortDescription = shortDescription
         self.product = product
         self.supportedDevices = supportedDevices
+        self.manualChapterID = manualChapterID
         self.factory = factory
     }
 
@@ -269,6 +274,7 @@ enum PanelRegistry {
             displayName: "G500 TXi PFD",
             shortDescription: "Primary flight display with synthetic vision",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "G500 TXi PFD", context: context)) }
         ),
         RegisteredPanelModule(
@@ -276,6 +282,7 @@ enum PanelRegistry {
             displayName: "G500 TXi MFD",
             shortDescription: "Moving map, EIS, charts, and terrain",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "G500 TXi MFD", context: context)) }
         ),
         RegisteredPanelModule(
@@ -283,6 +290,7 @@ enum PanelRegistry {
             displayName: "GTN 650Xi",
             shortDescription: "GPS/NAV/COM navigator",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "GTN 650Xi", context: context)) }
         ),
         RegisteredPanelModule(
@@ -290,6 +298,7 @@ enum PanelRegistry {
             displayName: "GFC 500",
             shortDescription: "Autopilot controller",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "GFC 500", context: context)) }
         ),
         RegisteredPanelModule(
@@ -297,6 +306,7 @@ enum PanelRegistry {
             displayName: "GTX 345",
             shortDescription: "ADS-B transponder",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "GTX 345", context: context)) }
         ),
         RegisteredPanelModule(
@@ -304,6 +314,7 @@ enum PanelRegistry {
             displayName: "GI 275",
             shortDescription: "Standby attitude and heading",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "GI 275", context: context)) }
         ),
         RegisteredPanelModule(
@@ -311,6 +322,7 @@ enum PanelRegistry {
             displayName: "PMA Audio Panel",
             shortDescription: "Audio panel and marker beacons",
             product: nil,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(FreeSuitePanelMarker(name: "PMA Audio Panel", context: context)) }
         ),
         RegisteredPanelModule(
@@ -318,6 +330,7 @@ enum PanelRegistry {
             displayName: "G1000 NXi",
             shortDescription: "G1000 NXi PFD/MFD and integrated autopilot",
             product: .g1000NXi,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(PaidPanelPlaceholderView(panelID: .g1000NXi, context: context)) }
         ),
         RegisteredPanelModule(
@@ -325,6 +338,7 @@ enum PanelRegistry {
             displayName: "G3X Touch",
             shortDescription: "G3X Touch PFD/MFD for experimental aircraft",
             product: .g3xTouch,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(PaidPanelPlaceholderView(panelID: .g3xTouch, context: context)) }
         ),
         RegisteredPanelModule(
@@ -332,6 +346,7 @@ enum PanelRegistry {
             displayName: "Classic Six-Pack",
             shortDescription: "Steam gauges and analog radios",
             product: .sixPack,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(PaidPanelPlaceholderView(panelID: .sixPack, context: context)) }
         ),
         RegisteredPanelModule(
@@ -339,6 +354,7 @@ enum PanelRegistry {
             displayName: "Avidyne IFD",
             shortDescription: "Avidyne IFD navigator",
             product: .avidyneAspen,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(PaidPanelPlaceholderView(panelID: .avidyneIFD, context: context)) }
         ),
         RegisteredPanelModule(
@@ -346,6 +362,7 @@ enum PanelRegistry {
             displayName: "Aspen EFD",
             shortDescription: "Aspen Evolution flight displays",
             product: .avidyneAspen,
+            manualChapterID: "02-garmin-panel-reference",
             factory: { context in AnyView(PaidPanelPlaceholderView(panelID: .aspenEFD, context: context)) }
         ),
     ]

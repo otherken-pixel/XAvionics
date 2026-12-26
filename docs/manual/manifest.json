@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "title": "XAVIONICS Pilot's Guide",
+  "chapters": [
+    {
+      "id": "01-quick-start",
+      "file": "01-quick-start.md",
+      "title": "Quick Start",
+      "order": 1,
+      "keywords": ["quick start", "Bench Mode", "BECN", "UDP", "49000", "manual IP", "firewall", "subnet", "iPad", "Mac", "iPhone Duo", "Local Network"],
+      "sections": [
+        { "id": "five-minute-path", "title": "Five-minute path", "keywords": ["quick start", "help"] },
+        { "id": "bench-mode", "title": "Bench Mode", "keywords": ["Bench Mode", "offline", "trainer"] },
+        { "id": "x-plane-12-udp-and-becn-discovery", "title": "X-Plane 12 UDP and BECN discovery", "keywords": ["BECN", "UDP", "49000", "49707", "discovery"] },
+        { "id": "manual-ip", "title": "Manual IP", "keywords": ["manual IP", "127.0.0.1", "host"] },
+        { "id": "firewall-and-subnet-checklist", "title": "Firewall and subnet checklist", "keywords": ["firewall", "subnet", "Wi-Fi"] },
+        { "id": "ipad-layout", "title": "iPad layout", "keywords": ["iPad", "layout"] },
+        { "id": "mac-layout", "title": "Mac layout", "keywords": ["Mac", "Quad cockpit"] },
+        { "id": "iphone-duo-layout", "title": "iPhone Duo layout", "keywords": ["iPhone Duo", "Duo Stack", "cover"] }
+      ]
+    },
+    {
+      "id": "02-garmin-panel-reference",
+      "file": "02-garmin-panel-reference.md",
+      "title": "Garmin Panel Reference",
+      "order": 2,
+      "keywords": ["G500", "G600", "G700", "TXi", "PFD", "MFD", "GTN", "GTN Xi", "GI 275", "GFC 500", "GMC 507", "GTX 345", "squawk", "LVL", "ESP", "dual-concentric"],
+      "sections": [
+        { "id": "g500-txi-pfd", "title": "G500 TXi PFD", "keywords": ["PFD", "SVT", "HDG", "BARO"] },
+        { "id": "g500-txi-mfd", "title": "G500 TXi MFD", "keywords": ["MFD", "map", "EIS", "NEXRAD"] },
+        { "id": "gtn-650xi", "title": "GTN 650Xi", "keywords": ["GTN", "Direct-To", "OBS", "FMS knob"] },
+        { "id": "gi-275-standby", "title": "GI 275 standby", "keywords": ["GI 275", "standby", "ADI"] },
+        { "id": "gfc-500-gmc-507", "title": "GFC 500 / GMC 507", "keywords": ["GFC 500", "LVL", "ESP", "AP DISC", "APR"] },
+        { "id": "pma-audio-panel", "title": "PMA audio panel", "keywords": ["PMA", "audio", "marker"] },
+        { "id": "gtx-345-transponder", "title": "GTX 345 transponder", "keywords": ["GTX 345", "squawk", "IDENT", "VFR", "octal"] },
+        { "id": "dual-concentric-knob-summary", "title": "Dual-concentric knob summary", "keywords": ["dual-concentric", "knob", "PUSH SYNC"] }
+      ]
+    },
+    {
+      "id": "03-ai-atc-and-coaching",
+      "file": "03-ai-atc-and-coaching.md",
+      "title": "AI ATC and Coaching",
+      "order": 3,
+      "keywords": ["AI ATC", "BYOK", "Gemini", "Grok", "OpenAI", "Claude", "Hybrid PTT", "Realtime Voice", "ElevenLabs", "Keychain", "5.1.2", "Free Flight", "Scenarios", "Readback"],
+      "sections": [
+        { "id": "byok-providers", "title": "BYOK providers", "keywords": ["BYOK", "Gemini", "Grok", "OpenAI", "Claude"] },
+        { "id": "hybrid-ptt-vs-realtime-voice", "title": "Hybrid PTT vs Realtime Voice", "keywords": ["Hybrid PTT", "Realtime Voice", "Live 1", "PTT"] },
+        { "id": "controller-voice-tts", "title": "Controller voice (TTS)", "keywords": ["TTS", "ElevenLabs", "Apple"] },
+        { "id": "icloud-keychain-storage", "title": "iCloud Keychain storage", "keywords": ["Keychain", "iCloud"] },
+        { "id": "app-store-guideline-5-1-2-i", "title": "App Store Guideline 5.1.2(i)", "keywords": ["5.1.2", "consent", "disclosure"] },
+        { "id": "free-flight", "title": "Free Flight", "keywords": ["Free Flight", "AI IFR"] },
+        { "id": "scenarios", "title": "Scenarios", "keywords": ["Scenarios", "Bench Mode"] },
+        { "id": "readback-coaching", "title": "Readback Coaching", "keywords": ["Readback", "Coach"] }
+      ]
+    },
+    {
+      "id": "04-panel-sync-and-duo",
+      "file": "04-panel-sync-and-duo.md",
+      "title": "Panel Sync and Duo",
+      "order": 4,
+      "keywords": ["PanelSync", "pairing", "Master", "Companion", "Duo", "cover screen", "standby", "default panel"],
+      "sections": [
+        { "id": "panelsync-roles", "title": "PanelSync roles", "keywords": ["PanelSync", "Master", "Companion"] },
+        { "id": "pairing-steps", "title": "Pairing steps", "keywords": ["pairing", "code"] },
+        { "id": "cover-screen-and-standby-layouts", "title": "Cover screen and standby layouts", "keywords": ["cover", "standby", "Duo"] },
+        { "id": "per-device-default-panel-on-open", "title": "Per-device default panel on open", "keywords": ["default panel", "Quad", "Duo Stack"] }
+      ]
+    },
+    {
+      "id": "05-troubleshooting",
+      "file": "05-troubleshooting.md",
+      "title": "Troubleshooting",
+      "order": 5,
+      "keywords": ["troubleshooting", "BECN", "Local Network", "audio", "mic", "VHF", "API key", "StoreKit", "restore"],
+      "sections": [
+        { "id": "x-plane-udp-becn-not-found", "title": "X-Plane UDP / BECN not found", "keywords": ["BECN", "UDP", "not found"] },
+        { "id": "local-network-permission-denied", "title": "Local Network permission denied", "keywords": ["Local Network", "permission"] },
+        { "id": "no-audio-mic-or-vhf-radio-filter", "title": "No audio, mic, or VHF radio filter", "keywords": ["audio", "mic", "VHF"] },
+        { "id": "ai-atc-api-key-errors", "title": "AI ATC API key errors", "keywords": ["API key", "401", "consent"] },
+        { "id": "storekit-restore-purchases", "title": "StoreKit restore purchases", "keywords": ["StoreKit", "restore", "purchases"] }
+      ]
+    },
+    {
+      "id": "06-cheat-sheets-and-playbooks",
+      "file": "06-cheat-sheets-and-playbooks.md",
+      "title": "Cheat Sheets and Playbooks",
+      "order": 6,
+      "keywords": ["cheat sheet", "GFC 500", "GTN Xi", "GTX 345", "squawk", "IDENT", "readback", "kneeboard", "PTT"],
+      "sections": [
+        { "id": "gfc-500-mode-transitions", "title": "GFC 500 mode transitions", "keywords": ["GFC 500", "NAV", "APR", "LVL"] },
+        { "id": "gtn-xi-flight-plan-direct-to-obs", "title": "GTN Xi flight plan, Direct-To, OBS", "keywords": ["GTN Xi", "Direct-To", "OBS"] },
+        { "id": "gtx-345-squawk-and-ident", "title": "GTX 345 squawk and IDENT", "keywords": ["squawk", "IDENT", "VFR"] },
+        { "id": "common-atc-readback-templates", "title": "Common ATC readback templates", "keywords": ["readback", "ATC", "PTT"] }
+      ]
+    }
+  ]
+}

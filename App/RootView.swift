@@ -53,6 +53,9 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showSettings = false
+    @State private var showPilotsGuide = false
+    @State private var pilotsGuideLink: ManualDeepLink?
+    @State private var pilotsGuideSearch = ""
     @State private var showStore = false
     @State private var showInstructor = false
     @State private var showScenarios = false
@@ -273,6 +276,15 @@ struct RootView: View {
                             onOpenInstructor: { showInstructor = true },
                             onOpenSettings: { showSettings = true },
                             onOpenConnection: { openConnectionSetup() },
+                            onOpenHelp: {
+                                openPilotsGuide(
+                                    link: PilotsGuideContext.deepLink(
+                                        for: screen,
+                                        coverTab: CoverTab(rawValue: coverTabRaw),
+                                        postureIsCover: metrics.posture == .compactCover
+                                    )
+                                )
+                            },
                             onCollapseBar: { withAnimation(.easeInOut(duration: 0.18)) { trainerBarCollapsed = true } },
                             onOpenWindow: { openWindow(value: $0) }
                         )
@@ -416,6 +428,16 @@ struct RootView: View {
                                 .padding(6)
                         }
                         .accessibilityLabel("AI IFR ATC & Radio Coach")
+                        PilotsGuideHelpButton {
+                            openPilotsGuide(
+                                link: PilotsGuideContext.deepLink(
+                                    for: screen,
+                                    coverTab: CoverTab(rawValue: coverTabRaw),
+                                    postureIsCover: metrics.posture == .compactCover
+                                )
+                            )
+                            CockpitHaptics.softkeyTap()
+                        }
                         Button { showSettings = true; CockpitHaptics.softkeyTap() } label: {
                             Image(systemName: "gearshape.fill")
                                 .font(.body)
@@ -520,6 +542,9 @@ struct RootView: View {
             .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
             .aiATCConsentAlerts(atc: cockpit.atc)
         }
+        .fullScreenCover(isPresented: $showPilotsGuide) {
+            PilotsGuideView(initialLink: pilotsGuideLink, initialSearch: pilotsGuideSearch)
+        }
         .sheet(isPresented: $showStore) {
             AvionicsStoreView()
                 .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
@@ -545,6 +570,10 @@ struct RootView: View {
                 CockpitAudio.shared.setupMuted = step != .aiATC && !setup.connectionOnly
                 restoreBenchPreviewIfNeeded()
             }
+            let launch = PilotsGuideContext.launchRequest()
+            if launch.open {
+                openPilotsGuide(link: launch.link ?? PilotsGuideContext.deepLink(for: screen), search: launch.search ?? "")
+            }
         }
         .onChange(of: screen) { _, new in
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
@@ -560,13 +589,22 @@ struct RootView: View {
                 navigator.release()
                 link.start(host: host)
             } else if !presenting, setup.shouldRestoreLiveAfterConnectionOnlyDismiss() {
+                let originalHost = setup.liveHostBeforeConnectionOnly.isEmpty ? host : setup.liveHostBeforeConnectionOnly
+                let scanChangedSession = setup.connectionOnlyScanStarted
                 setup.restoreLiveAfterConnectionOnly = false
+                setup.connectionOnlyScanStarted = false
                 _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
+                let stillOriginalLive = !scanChangedSession
+                    && link.isLive
+                    && !link.isBench
+                    && FirstTimeSetupStore.hostsMatch(endpoint: link.session.connectedEndpoint, chosen: originalHost)
                 // An uninterrupted live session must keep GPS with the current navigator.
-                if !(link.isLive && !link.isBench) {
+                // A Scan that went live to a probe host is not an confirmed Connect.
+                if !stillOriginalLive {
                     bench = false
+                    host = originalHost
                     navigator.release()
-                    cockpit.resumeLink(host: host)
+                    cockpit.resumeLink(host: originalHost)
                 }
             } else if !presenting {
                 setup.restoreLiveAfterConnectionOnly = false
@@ -582,6 +620,12 @@ struct RootView: View {
             PilotProfileStore.shared.noteSplitOrFull(full ? "full" : "split")
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
+    }
+
+    private func openPilotsGuide(link: ManualDeepLink?, search: String = "") {
+        pilotsGuideLink = link
+        pilotsGuideSearch = search
+        showPilotsGuide = true
     }
 
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
@@ -603,6 +647,7 @@ struct RootView: View {
         let wasLive = !bench && session.isLive && !session.isBench
         setup.presentConnectionStep()
         setup.restoreLiveAfterConnectionOnly = wasLive
+        setup.liveHostBeforeConnectionOnly = wasLive ? host : ""
     }
 
     private func beginSetupScan() {
@@ -632,7 +677,7 @@ struct RootView: View {
         host = chosen
         setup.manualHost = chosen
         setup.noteLiveConnectionChosen()
-        cockpit.panelSync.persistSoloAfterSuspendedCompanion()
+        cockpit.panelSync.persistSoloLeavingCompanion()
         navigator.release()
         link.beginUserDiscovery(host: chosen)
         CockpitHaptics.modeEngage()
@@ -660,7 +705,7 @@ struct RootView: View {
         setup.restoreBenchAfterConnectionOnlyScan = false
         setup.restoreLiveAfterConnectionOnly = false
         bench = true
-        cockpit.panelSync.persistSoloAfterSuspendedCompanion()
+        cockpit.panelSync.persistSoloLeavingCompanion()
         navigator.release()
         link.start(host: host)
         CockpitHaptics.modeEngage()
@@ -1037,6 +1082,7 @@ private struct DockedTrainerTopBar: View {
     let onOpenInstructor: () -> Void
     let onOpenSettings: () -> Void
     var onOpenConnection: () -> Void = {}
+    let onOpenHelp: () -> Void
     let onCollapseBar: () -> Void
     let onOpenWindow: (Screen) -> Void
 
@@ -1172,6 +1218,11 @@ private struct DockedTrainerTopBar: View {
                 CockpitHaptics.softkeyTap()
             }
 
+            PilotsGuideHelpButton {
+                onOpenHelp()
+                CockpitHaptics.softkeyTap()
+            }
+
             Button {
                 onOpenSettings()
                 CockpitHaptics.softkeyTap()
@@ -1239,6 +1290,7 @@ struct SettingsView: View {
     @AppStorage(SettingKey.showCockpitTips) private var showCockpitTips = true
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var showStore = false
+    @State private var showPilotsGuide = false
     @ObservedObject private var profileStore = PilotProfileStore.shared
     @ObservedObject private var profileSync = CloudProfileSyncEngine.shared
     @Environment(\.dismiss) private var dismiss
@@ -1266,6 +1318,17 @@ struct SettingsView: View {
                     }
                     Toggle("Show Cockpit Tips", isOn: $showCockpitTips)
                     Text("Tips appear once, in context, and never cover panel controls.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("Pilot's Guide") {
+                    Button {
+                        showPilotsGuide = true
+                        CockpitHaptics.softkeyTap()
+                    } label: {
+                        Label("Pilot's Guide", systemImage: "book.closed")
+                    }
+                    Text("Offline chapters, search, and the printable kneeboard PDF.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1654,6 +1717,9 @@ struct SettingsView: View {
                 AvionicsStoreView()
                     .environmentObject(entitlements)
                     .environmentObject(demoMode)
+            }
+            .fullScreenCover(isPresented: $showPilotsGuide) {
+                PilotsGuideView(initialLink: .quickStart)
             }
         }
     }

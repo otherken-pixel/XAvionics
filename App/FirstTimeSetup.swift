@@ -278,6 +278,10 @@ final class FirstTimeSetupController: ObservableObject {
     var restoreBenchAfterConnectionOnlyScan = false
     /// Connection-only card opened over a live X-Plane session; restore that session if the card is dismissed without a new choice.
     var restoreLiveAfterConnectionOnly = false
+    /// A connection-only Scan can go live to a probe host; dismissing without Connect must restore the original session.
+    var connectionOnlyScanStarted = false
+    /// Host that was live when the connection-only card opened.
+    var liveHostBeforeConnectionOnly = ""
     private var didSeedPresentation = false
     private(set) var activeDevice: DeviceClass = .iPad
     private var pausedTrainerForReduceMotion = false
@@ -322,6 +326,8 @@ final class FirstTimeSetupController: ObservableObject {
         choseBench = false
         restoreBenchAfterConnectionOnlyScan = false
         restoreLiveAfterConnectionOnly = false
+        connectionOnlyScanStarted = false
+        liveHostBeforeConnectionOnly = ""
     }
 
     /// A fresh Scan must not inherit an earlier Connect or Pair from this card.
@@ -331,6 +337,9 @@ final class FirstTimeSetupController: ObservableObject {
         choseBench = false
         isScanning = true
         scanStartedAt = Date()
+        if connectionOnly {
+            connectionOnlyScanStarted = true
+        }
     }
 
     func noteScanTimedOut() {

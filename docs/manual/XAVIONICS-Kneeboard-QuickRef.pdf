@@ -1,0 +1,137 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 2710 >>
+stream
+BT
+/F1 10 Tf
+0 0 0 rg
+/F1 16 Tf
+1 0 0 1 40 760 Tm
+(XAVIONICS KNEEBOARD QUICK REF) Tj
+/F1 9 Tf
+1 0 0 1 40 738 Tm
+(Not for flight. Offline trainer / X-Plane 12 companion.) Tj
+/F1 10 Tf
+1 0 0 1 40 723 Tm
+() Tj
+/F1 12 Tf
+1 0 0 1 40 707 Tm
+(X-PLANE 12 UDP) Tj
+/F1 10 Tf
+1 0 0 1 40 689 Tm
+(X-Plane Settings > Network: UDP 49000, incoming connections ON.) Tj
+/F1 10 Tf
+1 0 0 1 40 673 Tm
+(XAVIONICS Host blank = BECN discovery \(239.255.1.1:49707\).) Tj
+/F1 10 Tf
+1 0 0 1 40 657 Tm
+(Same Mac: 127.0.0.1    LAN: e.g. 192.168.1.20 or 192.168.1.20:49000) Tj
+/F1 10 Tf
+1 0 0 1 40 641 Tm
+(Allow Local Network. Same subnet. Firewall must allow UDP 49000.) Tj
+/F1 10 Tf
+1 0 0 1 40 625 Tm
+(No multicast on iPad? Enter the X-Plane computer IP manually.) Tj
+/F1 10 Tf
+1 0 0 1 40 609 Tm
+() Tj
+/F1 12 Tf
+1 0 0 1 40 593 Tm
+(GFC 500 / GMC 507) Tj
+/F1 10 Tf
+1 0 0 1 40 575 Tm
+(AP + FD    HDG/TRK    NAV    APR    ALT    VS    IAS    VNAV    YD) Tj
+/F1 10 Tf
+1 0 0 1 40 559 Tm
+(LVL = wings level + 0 FPM.  AP DISC disconnects. Hold 5s toggles ESP.) Tj
+/F1 10 Tf
+1 0 0 1 40 543 Tm
+(TO on ground / GA in air.  CWS.  Pitch wheel: drag down = nose up.) Tj
+/F1 10 Tf
+1 0 0 1 40 527 Tm
+(HDG/TRK and ALT SEL: outer coarse, inner fine, PUSH SYNC.) Tj
+/F1 10 Tf
+1 0 0 1 40 511 Tm
+() Tj
+/F1 12 Tf
+1 0 0 1 40 495 Tm
+(GTN 650Xi) Tj
+/F1 10 Tf
+1 0 0 1 40 477 Tm
+(HOME tap = Home, hold = Default Nav.  D-> tap = Direct-To, hold 2s = Smart Glide.) Tj
+/F1 10 Tf
+1 0 0 1 40 461 Tm
+(FMS knob PUSH: PAGE -> COM STBY -> NAV STBY. Outer MHz / page, inner kHz / scroll.) Tj
+/F1 10 Tf
+1 0 0 1 40 445 Tm
+(Hold VOL/SQ ~2s for 121.500.  OBS holds a selected course.) Tj
+/F1 10 Tf
+1 0 0 1 40 429 Tm
+() Tj
+/F1 12 Tf
+1 0 0 1 40 413 Tm
+(GTX 345) Tj
+/F1 10 Tf
+1 0 0 1 40 395 Tm
+(Modes: OFF  SBY  ON  ALT.  GND is automatic, not a key.) Tj
+/F1 10 Tf
+1 0 0 1 40 379 Tm
+(Squawk digits 0-7 only.  VFR toggles 1200.  IDNT = 18s IDENT.) Tj
+/F1 10 Tf
+1 0 0 1 40 363 Tm
+(CLR short = backspace.  CLR hold = cursor to digit 1.) Tj
+/F1 10 Tf
+1 0 0 1 40 347 Tm
+(FUNC / CRSR / ENT / START / 8-up / 9-down for XPDR TMR ALT SYS menus.) Tj
+/F1 10 Tf
+1 0 0 1 40 331 Tm
+() Tj
+/F1 12 Tf
+1 0 0 1 40 315 Tm
+(ATC PTT) Tj
+/F1 10 Tf
+1 0 0 1 40 297 Tm
+(Yoke PTT or floating PTT: tap to talk, tap to send.  Mac: hold Spacebar.) Tj
+/F1 10 Tf
+1 0 0 1 40 281 Tm
+(Read back: callsign, clearance, altitude, heading, squawk, frequency.) Tj
+/F1 10 Tf
+1 0 0 1 40 265 Tm
+(AI ATC is optional BYOK.  Apple speech works with no key.) Tj
+/F1 10 Tf
+1 0 0 1 40 249 Tm
+(Hybrid PTT = transcript + text reply + TTS.  Realtime Voice: Gemini, Grok, OpenAI.) Tj
+/F1 10 Tf
+1 0 0 1 40 233 Tm
+() Tj
+/F1 9 Tf
+1 0 0 1 40 217 Tm
+(Help: cockpit ? button or Settings > Pilot's Guide.  Search BECN, squawk, GFC 500.) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000003003 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+3073
+%%EOF

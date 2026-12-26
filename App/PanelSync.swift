@@ -223,11 +223,10 @@ final class PanelSync: ObservableObject {
         isCompanionSuspendedForSetup = false
     }
 
-    /// The pilot chose Bench or Connect during a Companion rerun, so persist Solo.
-    func persistSoloAfterSuspendedCompanion() {
-        guard isCompanionSuspendedForSetup else { return }
+    /// Bench or Connect must leave Companion, including after a relaunch that lost the in-memory suspension flag.
+    func persistSoloLeavingCompanion() {
         isCompanionSuspendedForSetup = false
-        if role != .solo {
+        if role == .companion {
             role = .solo
         }
     }
@@ -260,12 +259,17 @@ final class PanelSync: ObservableObject {
     func restart() {
         let wasRelayed = link?.isCompanionRelayed == true
         stop()
-        let isComp = (role == .companion) && !isCompanionSuspendedForSetup
+        if isCompanionSuspendedForSetup {
+            navigator?.isCompanionSlave = false
+            configureLinkRelay(enabled: false)
+            status = "Off (Solo)"
+            return
+        }
+        let isComp = (role == .companion)
         navigator?.isCompanionSlave = isComp
         configureLinkRelay(enabled: isComp)
         // stop() clears the relay flag, so leaving Companion must restart the local X-Plane link here.
-        // Setup rerun suspends Companion without starting local sockets.
-        if wasRelayed && !isComp && !isCompanionSuspendedForSetup {
+        if wasRelayed && !isComp {
             link?.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
         }
 
