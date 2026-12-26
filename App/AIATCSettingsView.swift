@@ -199,7 +199,7 @@ struct AIATCSettingsFormSections: View {
 }
 
 struct AIATCConsentAlerts: ViewModifier {
-    @EnvironmentObject private var atc: ATCEngine
+    @ObservedObject var atc: ATCEngine
 
     func body(content: Content) -> some View {
         content
@@ -254,7 +254,7 @@ struct AIATCConsentAlerts: ViewModifier {
 }
 
 extension View {
-    func aiATCConsentAlerts() -> some View {
-        modifier(AIATCConsentAlerts())
+    func aiATCConsentAlerts(atc: ATCEngine) -> some View {
+        modifier(AIATCConsentAlerts(atc: atc))
     }
 }

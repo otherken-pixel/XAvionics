@@ -437,9 +437,11 @@ struct RootView: View {
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showInstructor) {
             InstructorView()
+                .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
         }
         .sheet(isPresented: $showScenarios) {
             ScenarioPickerView()
+                .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(host: host, screen: screen, bench: bench, discoveredHost: session.discoveredHost) { newHost, newScreen, newBench in
@@ -449,14 +451,12 @@ struct RootView: View {
                 navigator.release()
                 link.start(host: newHost)
             }
-            .environmentObject(entitlements)
-            .environmentObject(demoMode)
-            .aiATCConsentAlerts()
+            .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
+            .aiATCConsentAlerts(atc: cockpit.atc)
         }
         .sheet(isPresented: $showStore) {
             AvionicsStoreView()
-                .environmentObject(entitlements)
-                .environmentObject(demoMode)
+                .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -469,7 +469,7 @@ struct RootView: View {
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
             if new == .atcCoach { showATC = false }
         }
-        .aiATCConsentAlerts()
+        .aiATCConsentAlerts(atc: cockpit.atc)
     }
 
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
@@ -1344,5 +1344,30 @@ private struct GTNPanelSlot: View {
                        set: { link.set($0, to: $1) },
                        press: { link.press($0) },
                        toggleVFR: { link.toggleVFRSquawk() })
+    }
+}
+
+private extension View {
+    func cockpitEnvironment(
+        _ cockpit: Cockpit,
+        entitlements: EntitlementManager,
+        demoMode: DemoModeManager
+    ) -> some View {
+        self
+            .environmentObject(cockpit.link)
+            .environmentObject(cockpit.navigator)
+            .environmentObject(cockpit.computer)
+            .environmentObject(cockpit.connext)
+            .environmentObject(cockpit.panelSync)
+            .environmentObject(cockpit.fmsBridge)
+            .environmentObject(cockpit.midi)
+            .environmentObject(cockpit.rsgGfc500)
+            .environmentObject(cockpit.tracker)
+            .environmentObject(cockpit.alerts)
+            .environmentObject(cockpit.simulator)
+            .environmentObject(cockpit.atc)
+            .environmentObject(cockpit.keyboard)
+            .environmentObject(entitlements)
+            .environmentObject(demoMode)
     }
 }

@@ -1,4 +1,6 @@
 import XCTest
+import SwiftUI
+import UIKit
 @testable import XAvionics
 
 @MainActor
@@ -1179,5 +1181,14 @@ final class ATCPhase6Tests: XCTestCase {
         let medianMs = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
         print("=== Online Gemini Suite: turns=\(latenciesMs.count), median=\(medianMs)ms, safetyErrors=\(safetyErrors) ===")
         XCTAssertEqual(safetyErrors, 0, "Zero unsafe Gemini replies may reach the pilot")
+    }
+
+    func testAIATCConsentAlertsDoesNotCrashWithoutEnvironmentObject() {
+        let atc = ATCEngine()
+        let host = UIHostingController(rootView: Text("Settings").aiATCConsentAlerts(atc: atc))
+        host.view.frame = CGRect(x: 0, y: 0, width: 320, height: 480)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertNotNil(host.view)
     }
 }
