@@ -78,8 +78,8 @@ final class CockpitAudio: ObservableObject {
 
     /// AFMS §3: abnormal AP disconnect loops the tone until AP DISC is pressed.
     func startAbnormalDisconnectTone() {
+        guard abnormalDisconnectTimer == nil else { return }
         playAutopilotDisconnect()
-        abnormalDisconnectTimer?.invalidate()
         abnormalDisconnectTimer = Timer.scheduledTimer(withTimeInterval: 1.15, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.playAutopilotDisconnect() }
         }

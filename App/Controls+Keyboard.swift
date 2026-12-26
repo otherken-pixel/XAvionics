@@ -25,8 +25,14 @@ extension XPlaneLink {
             set(.vsMode, to: 2)
             set(.selectedVerticalSpeed, to: 0)
         } else {
-            press(.verticalSpeed)
+            // vertical_speed is a toggle: only press it when VS is not already active.
+            if !isOn(.vsMode, 2) { press(.verticalSpeed) }
             set(.selectedVerticalSpeed, to: 0)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 75_000_000)
+                guard let self, self.lvlActive else { return }
+                self.set(.selectedVerticalSpeed, to: 0)
+            }
         }
         // Re-assert LVL because press(.level/.verticalSpeed) clears lvlActive for normal button presses.
         lvlActive = true

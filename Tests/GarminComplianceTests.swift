@@ -11,6 +11,11 @@ final class GarminComplianceTests: XCTestCase {
         let second = GTX345Logic.toggleVFR(current: first.code, previous: first.previous, showingVFR: first.showingVFR)
         XCTAssertEqual(second.code, 4521)
         XCTAssertFalse(second.showingVFR)
+
+        // A newly entered code while the VFR latch is stale must become the saved code.
+        let afterNew = GTX345Logic.toggleVFR(current: 3344, previous: 4521, showingVFR: false)
+        XCTAssertEqual(afterNew.code, 1200)
+        XCTAssertEqual(afterNew.previous, 3344)
     }
 
     func testGTX345CLRShortAndHold() {
@@ -37,6 +42,15 @@ final class GarminComplianceTests: XCTestCase {
         XCTAssertTrue(GTX345Logic.shouldAutoSwitchStandbyToAlt(previousOnGround: true, nowOnGround: false, mode: 1))
         XCTAssertFalse(GTX345Logic.shouldAutoSwitchStandbyToAlt(previousOnGround: true, nowOnGround: false, mode: 3))
         XCTAssertFalse(GTX345Logic.shouldAutoSwitchStandbyToAlt(previousOnGround: false, nowOnGround: false, mode: 1))
+        XCTAssertNil(GTX345Logic.onGroundState(radioAltitudeFt: nil, groundSpeedKt: nil))
+        XCTAssertEqual(GTX345Logic.onGroundState(radioAltitudeFt: 0, groundSpeedKt: 0), true)
+        XCTAssertEqual(GTX345Logic.onGroundState(radioAltitudeFt: 800, groundSpeedKt: 120), false)
+    }
+
+    func testWrapIndexNeverGoesNegative() {
+        XCTAssertEqual(GTX345Logic.wrapIndex(-1, count: 5), 4)
+        XCTAssertEqual(GTX345Logic.wrapIndex(-7, count: 5), 3)
+        XCTAssertEqual(GTX345Logic.wrapIndex(6, count: 5), 1)
     }
 
     func testGFC500IASClampFloorIs77() {
@@ -68,6 +82,16 @@ final class GarminComplianceTests: XCTestCase {
         XCTAssertEqual(link.values[.selectedVerticalSpeed], 0)
         XCTAssertEqual(link.values[.vsMode], 2)
         XCTAssertNotEqual(link.values[.altitudeMode], 2)
+
+        // LVL while VS is already active must keep VS on and command 0 FPM.
+        link.seedOfflineValues([
+            .altitude: 3000, .verticalSpeed: 0, .selectedVerticalSpeed: 500,
+            .autopilot: 1, .yawDamper: 1, .director: 1, .rollMode: 2, .vsMode: 2
+        ])
+        link.levelFlight()
+        XCTAssertTrue(link.lvlActive)
+        XCTAssertEqual(link.values[.vsMode], 2)
+        XCTAssertEqual(link.values[.selectedVerticalSpeed], 0)
     }
 
     @MainActor

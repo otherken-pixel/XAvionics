@@ -34,6 +34,7 @@ struct GI275View: View {
     @State private var batteryStarted: Date?
     @State private var knobTurned = 0
     @State private var knobOuter = false
+    @State private var knobHoldConsumed = false
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
     private let cyan = Color(red: 0, green: 0.90, blue: 1)
@@ -190,9 +191,9 @@ struct GI275View: View {
             cornerButton("ALT", field: .altitude, size: d)
                 .position(x: side * 0.84, y: side * 0.16)
             cornerButton("HDG", field: .heading, size: d)
-                .position(x: side * 0.16, y: side * 0.78)
+                .position(x: side * 0.22, y: side * 0.68)
             cornerButton("BARO", field: .baro, size: d)
-                .position(x: side * 0.84, y: side * 0.78)
+                .position(x: side * 0.84, y: side * 0.72)
         }
         .frame(width: side, height: side)
     }
@@ -225,7 +226,7 @@ struct GI275View: View {
                 .overlay(Circle().stroke(Color.gray.opacity(0.8), lineWidth: 1.5))
             Text("GI").font(.system(size: max(8, inner * 0.28), weight: .bold)).foregroundStyle(.gray)
         }
-        .position(x: side * 0.18, y: side * 0.90)
+        .position(x: side * 0.16, y: side * 0.92)
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { drag in
                 if knobTurned == 0 {
@@ -233,19 +234,25 @@ struct GI275View: View {
                     let dy = drag.startLocation.y - outer / 2
                     knobOuter = hypot(dx, dy) > inner / 2
                 }
-                let total = Int(-drag.translation.height / 10)
+                let total = Int(-drag.translation.height / 18)
                 let clicks = total - knobTurned
                 guard clicks != 0 else { return }
                 knobTurned = total
                 turnKnob(clicks: clicks, outer: knobOuter)
             }
             .onEnded { drag in
+                if knobHoldConsumed {
+                    knobHoldConsumed = false
+                    knobTurned = 0
+                    return
+                }
                 if knobTurned == 0 && abs(drag.translation.height) < 6 {
                     pushKnob(hold: false)
                 }
                 knobTurned = 0
             })
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
+            knobHoldConsumed = true
             pushKnob(hold: true)
         })
         .accessibilityLabel("GI 275 dual concentric knob")
@@ -255,12 +262,15 @@ struct GI275View: View {
         CockpitHaptics.knobDetent(coarse: outer)
         if menuOpen {
             if outer {
-                menuIndex = (menuIndex + clicks + MenuItem.allCases.count) % MenuItem.allCases.count
+                menuIndex = GTX345Logic.wrapIndex(menuIndex + clicks, count: MenuItem.allCases.count)
             }
             return
         }
         if outer {
-            page = page == .adi ? .hsi : .adi
+            let pages = Page.allCases
+            let idx = pages.firstIndex(of: page) ?? 0
+            let step = clicks > 0 ? 1 : -1
+            page = pages[GTX345Logic.wrapIndex(idx + step * abs(clicks), count: pages.count)]
             return
         }
         let field = activeField ?? (page == .adi ? .baro : .heading)
@@ -287,7 +297,8 @@ struct GI275View: View {
             return
         }
         if menuOpen {
-            activateMenuItem(MenuItem.allCases[menuIndex])
+            let idx = GTX345Logic.wrapIndex(menuIndex, count: MenuItem.allCases.count)
+            activateMenuItem(MenuItem.allCases[idx])
             return
         }
         switch activeField ?? .baro {
@@ -488,6 +499,11 @@ struct GI275View: View {
             let ias = values[.airspeed].map { "\(Int($0.rounded()))" } ?? "---"
             context.draw(Text(ias).font(.system(size: r * 0.13, weight: .bold, design: .monospaced)).foregroundColor(.white),
                          at: CGPoint(x: iasRect.midX, y: iasRect.midY))
+            if let bug = selectedBugIAS {
+                context.draw(Text("B \(Int(bug.rounded()))")
+                    .font(.system(size: r * 0.07, weight: .bold, design: .monospaced)).foregroundColor(cyan),
+                             at: CGPoint(x: iasRect.midX, y: iasRect.maxY + r * 0.08))
+            }
         }
 
         let altRect = CGRect(x: center.x + r * 0.52, y: center.y - r * 0.14, width: r * 0.42, height: r * 0.28)
@@ -499,6 +515,11 @@ struct GI275View: View {
             let altStr = stbyAltitude.map { "\(Int($0.rounded()))" } ?? "----"
             context.draw(Text(altStr).font(.system(size: r * 0.12, weight: .bold, design: .monospaced)).foregroundColor(.white),
                          at: CGPoint(x: altRect.midX, y: altRect.midY))
+            if let bug = selectedBugAlt {
+                context.draw(Text("B \(Int(bug.rounded()))")
+                    .font(.system(size: r * 0.07, weight: .bold, design: .monospaced)).foregroundColor(cyan),
+                             at: CGPoint(x: altRect.midX, y: altRect.maxY + r * 0.08))
+            }
         }
 
         let hdgRect = CGRect(x: center.x - r * 0.22, y: center.y - r * 0.94, width: r * 0.44, height: r * 0.17)

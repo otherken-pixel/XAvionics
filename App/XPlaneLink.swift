@@ -78,6 +78,8 @@ final class XPlaneLink: ObservableObject {
     private var pftStarted = false
     /// Previous GTX 345 ground state for automatic SBY → ALT switching.
     private var xpdrWasOnGround = true
+    private var xpdrGroundStateKnown = false
+    private var envelopeDisconnectLatched = false
     /// Saved squawk for the GTX 345 two-code VFR toggle.
     @Published var xpdrPreviousSquawk = 1200.0
     @Published var xpdrShowingVFR = false
@@ -143,6 +145,7 @@ final class XPlaneLink: ObservableObject {
     var onCompanionNudge: ((Double) -> Void)?
     var onCompanionToggleTrack: (() -> Void)?
     var onCompanionToggleESP: (() -> Void)?
+    var onCompanionToggleVFR: (() -> Void)?
 
     private var socketFD: Int32 = -1
     private var reader: DispatchSourceRead?
@@ -401,6 +404,8 @@ final class XPlaneLink: ObservableObject {
             pftStarted = false
             pftUntil = nil
             pftFailed = false
+            xpdrGroundStateKnown = false
+            envelopeDisconnectLatched = false
             CockpitAudio.shared.silenceAbnormalDisconnectTone()
             syncPanelTelemetry(force: true)
         }
@@ -422,6 +427,8 @@ final class XPlaneLink: ObservableObject {
         pftStarted = false
         pftUntil = nil
         pftFailed = false
+        xpdrGroundStateKnown = false
+        envelopeDisconnectLatched = false
         CockpitAudio.shared.silenceAbnormalDisconnectTone()
         syncPanelTelemetry(force: true)
     }
@@ -486,6 +493,9 @@ final class XPlaneLink: ObservableObject {
     func set(_ ref: DataRef, to value: Double) {
         guard isLive else { return }
         values[ref] = value
+        if ref == .squawk, abs(value - GTX345Logic.vfrCode) > 0.5 {
+            xpdrShowingVFR = false
+        }
         syncPanelTelemetry(force: true)
         if isCompanionRelayed {
             onCompanionSet?(ref, value)
@@ -580,6 +590,8 @@ final class XPlaneLink: ObservableObject {
             let engaging = (values[.autopilot] ?? 0) < 1
             apDisconnected = nil
             apAbnormalDisconnect = false
+            envelopeDisconnectLatched = false
+            CockpitAudio.shared.silenceAbnormalDisconnectTone()
             if engaging {
                 // On X-Plane 12 G1000 / GFC 700 (e.g. SR22), ensure Flight Director is active before engaging servos.
                 if (values[.director] ?? 0) < 1 {
@@ -660,8 +672,13 @@ final class XPlaneLink: ObservableObject {
     /// GTX 345 Rev. F two-code VFR toggle.
     func toggleVFRSquawk() {
         guard isLive else { return }
+        if isCompanionRelayed {
+            onCompanionToggleVFR?()
+            return
+        }
         let current = values[.squawk] ?? 1200
-        let next = GTX345Logic.toggleVFR(current: current, previous: xpdrPreviousSquawk, showingVFR: xpdrShowingVFR)
+        let showingVFR = xpdrShowingVFR && abs(current - GTX345Logic.vfrCode) < 0.5
+        let next = GTX345Logic.toggleVFR(current: current, previous: xpdrPreviousSquawk, showingVFR: showingVFR)
         xpdrPreviousSquawk = next.previous
         xpdrShowingVFR = next.showingVFR
         set(.squawk, to: next.code)
@@ -676,20 +693,25 @@ final class XPlaneLink: ObservableObject {
 
     private func evaluatePFT(now: Date) {
         guard pftStarted else { return }
-        let servoFail = (values[.failServo] ?? 0) >= 6
-        let ahrsFail = (values[.failAhars] ?? 0) >= 6
-        if servoFail || ahrsFail {
-            pftFailed = true
-        }
-        if let until = pftUntil, now >= until {
+        let inWindow = pftUntil.map { now < $0 } ?? false
+        if inWindow {
+            let servoFail = (values[.failServo] ?? 0) >= 6
+            let ahrsFail = (values[.failAhars] ?? 0) >= 6
+            pftFailed = servoFail || ahrsFail
+        } else if pftUntil != nil {
             pftUntil = nil
         }
     }
 
     /// GTX 3X5 §2.2: automatic SBY → ALT on ground-to-air transition.
     private func evaluateTransponderAutomation() {
-        let onGround = GTX345Logic.isOnGround(radioAltitudeFt: values[.radioAltitude],
-                                              groundSpeedKt: values[.groundSpeed])
+        guard let onGround = GTX345Logic.onGroundState(radioAltitudeFt: values[.radioAltitude],
+                                                       groundSpeedKt: values[.groundSpeed]) else { return }
+        if !xpdrGroundStateKnown {
+            xpdrWasOnGround = onGround
+            xpdrGroundStateKnown = true
+            return
+        }
         let mode = Int(values[.transponderMode] ?? 0)
         if GTX345Logic.shouldAutoSwitchStandbyToAlt(previousOnGround: xpdrWasOnGround, nowOnGround: onGround, mode: mode) {
             set(.transponderMode, to: 3)
@@ -777,17 +799,21 @@ final class XPlaneLink: ObservableObject {
             trackMode = false
             apDisconnected = now
             apAbnormalDisconnect = true
-            CockpitAudio.shared.startAbnormalDisconnectTone()
-            if isBench {
-                values[.autopilot] = 0
-                values[.yawDamper] = 0
-                ydDisconnected = now
-                ydAbnormalDisconnect = true
-            } else {
-                send(XCommand.apDisconnect.packet)
+            if !envelopeDisconnectLatched {
+                envelopeDisconnectLatched = true
+                CockpitAudio.shared.startAbnormalDisconnectTone()
+                if isBench {
+                    values[.autopilot] = 0
+                    values[.yawDamper] = 0
+                    ydDisconnected = now
+                    ydAbnormalDisconnect = true
+                } else {
+                    send(XCommand.apDisconnect.packet)
+                }
             }
             return
         }
+        if !apOn { envelopeDisconnectLatched = false }
 
         // 2. USP (MINSPD) / OSP (MAXSPD) with AFMS hysteresis & "AIRSPEED, AIRSPEED" voice alert!
         let spd = Self.evaluateSpeedProtection(ias: ias, vne: vne, apOn: apOn,
@@ -1075,7 +1101,7 @@ final class XPlaneLink: ObservableObject {
         lastPacket = Date()
         if !isLive {
             isLive = true
-            beginPowerUpPFT()
+            if !pftStarted { beginPowerUpPFT() }
         }
         if !batch.isEmpty {
             if let autopilot = batch[.autopilot] { noteAutopilot(autopilot) }

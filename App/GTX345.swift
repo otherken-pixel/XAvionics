@@ -54,9 +54,20 @@ enum GTX345Logic {
     }
 
     static func isOnGround(radioAltitudeFt: Double?, groundSpeedKt: Double?) -> Bool {
+        onGroundState(radioAltitudeFt: radioAltitudeFt, groundSpeedKt: groundSpeedKt) ?? false
+    }
+
+    /// Nil when neither radio altitude nor ground speed is available yet.
+    static func onGroundState(radioAltitudeFt: Double?, groundSpeedKt: Double?) -> Bool? {
+        guard radioAltitudeFt != nil || groundSpeedKt != nil else { return nil }
         let agl = radioAltitudeFt ?? 0
         let gs = groundSpeedKt ?? 0
         return agl < 40 && gs < 35
+    }
+
+    static func wrapIndex(_ index: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return (index % count + count) % count
     }
 }
 
@@ -93,6 +104,7 @@ struct GTX345Panel: View {
     @State private var menu: GTXMenuGroup? = nil
     @State private var pageIndex = 0
     @State private var cursorOn = false
+    @State private var clrHoldConsumed = false
     @State private var flightID = "SR22"
     @State private var editingFlightID = false
     @State private var adsbtxOn = true
@@ -277,10 +289,17 @@ struct GTX345Panel: View {
             HStack(spacing: 4) {
                 ForEach(labels, id: \.self) { label in
                     xpdrKey(label, lit: label == "IDNT" && identLit, height: keyH) {
+                        if label == "CLR", clrHoldConsumed {
+                            clrHoldConsumed = false
+                            return
+                        }
                         handleFunction(label)
                     }
                     .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
-                        if label == "CLR" { holdClear() }
+                        if label == "CLR" {
+                            clrHoldConsumed = true
+                            holdClear()
+                        }
                     })
                 }
             }
@@ -475,6 +494,7 @@ struct GTX345RemotePad: View {
     let press: (XCommand) -> Void
     var toggleVFR: () -> Void
     @Binding var typed: String
+    @State private var clrHoldConsumed = false
 
     private var identLit: Bool {
         (values[.transponderIdent] ?? 0) >= 1 || (identUntil.map { Date() < $0 } ?? false)
@@ -510,10 +530,15 @@ struct GTX345RemotePad: View {
             }
             HStack(spacing: 6) {
                 remoteKey("CLR") {
+                    if clrHoldConsumed {
+                        clrHoldConsumed = false
+                        return
+                    }
                     let result = GTX345Logic.clearShort(typed)
                     typed = result.cancelled ? "" : result.entry
                 }
                 .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
+                    clrHoldConsumed = true
                     typed = GTX345Logic.clearHold()
                 })
                 remoteKey("VFR") { typed = ""; toggleVFR() }
