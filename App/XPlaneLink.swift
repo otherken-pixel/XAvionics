@@ -5,6 +5,8 @@ import AudioToolbox
 /// Snapshot of GFC 500 AFCS state driven by `XPlaneLink` for PFD FMA & ControlsView.
 struct GFC500Status: Equatable, Codable {
     var lvlActive = false
+    /// GMC 507 / Duo LVL lamp follows LVL mode, not ALT hold (AFMS §7).
+    var lvlAnnunciatorLit: Bool { lvlActive }
     var trackMode = false
     var apDisconnected: Date? = nil
     var apAbnormalDisconnect = false

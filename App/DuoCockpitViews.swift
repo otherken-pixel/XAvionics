@@ -12,6 +12,7 @@ struct CompactGFC500Bar: View {
     let values: [DataRef: Double]
     let isLive: Bool
     var identUntil: Date? = nil
+    var gfc: GFC500Status = GFC500Status()
     var toggleVFR: () -> Void = {}
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
@@ -121,7 +122,7 @@ struct CompactGFC500Bar: View {
                             level()
                         } label: {
                             VStack(spacing: 3) {
-                                Capsule().fill(on(.autopilot) && on(.rollMode, 2) && on(.altitudeMode, 2) ? .green : .white.opacity(0.65))
+                                Capsule().fill(gfc.lvlAnnunciatorLit ? .green : .white.opacity(0.65))
                                     .frame(width: 22, height: 3)
                                 Text("LVL").font(.subheadline.bold())
                             }
@@ -242,9 +243,13 @@ struct CompactGFC500Bar: View {
                         CockpitHaptics.modeEngage()
                         level()
                     } label: {
-                        Text("LVL").font(.headline.bold())
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(Color(red: 0.08, green: 0.36, blue: 0.82), in: RoundedRectangle(cornerRadius: 8))
+                        VStack(spacing: 3) {
+                            Capsule().fill(gfc.lvlAnnunciatorLit ? .green : .white.opacity(0.65))
+                                .frame(width: 22, height: 3)
+                            Text("LVL").font(.headline.bold())
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(Color(red: 0.08, green: 0.36, blue: 0.82), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
                 }
@@ -488,6 +493,7 @@ struct DuoStackView<GTN: View>: View {
                     values: telemetry.values,
                     isLive: telemetry.isLive,
                     identUntil: telemetry.identUntil,
+                    gfc: telemetry.gfcStatus,
                     toggleVFR: { link.toggleVFRSquawk() },
                     set: { link.set($0, to: $1) },
                     press: { link.press($0) }

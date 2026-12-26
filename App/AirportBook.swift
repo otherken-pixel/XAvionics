@@ -63,7 +63,7 @@ struct AirportBook: Sendable {
     static func load() -> AirportBook {
         var book = AirportBook()
         guard let url = Bundle.main.url(forResource: "airports", withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return book }
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return builtInFallback }
         for line in text.split(separator: "\n") {
             let f = line.split(separator: "|", omittingEmptySubsequences: false)
             guard f.count >= 3 else { continue }
@@ -91,8 +91,130 @@ struct AirportBook: Sendable {
             }
             book.entries[String(f[0])] = Entry(name: String(f[1]), radios: radios, runways: runways, taxiways: taxiways)
         }
-        return book
+        return book.entries.isEmpty ? builtInFallback : book
     }
+
+    /// Trainer/CI fallback when gitignored `App/NavData/airports.txt` is not bundled.
+    /// Frequencies and runways match the Phase 3/4 fixture books used by the ATC suites.
+    static let builtInFallback: AirportBook = {
+        var book = AirportBook()
+        book.entries["KUZA"] = Entry(
+            name: "Rock Hill York Co Bryant Field",
+            radios: [
+                .init(code: "ATIS", khz: 120775, label: "ASOS"),
+                .init(code: "UNICOM", khz: 123050, label: "CTAF"),
+                .init(code: "APP", khz: 120050, label: "Charlotte Approach")
+            ],
+            runways: [.init(ends: "02/20", lengthFt: 5510, widthFt: 100, surface: "Asphalt", lighted: true)],
+            taxiways: ["A", "E"]
+        )
+        book.entries["KGMU"] = Entry(
+            name: "Greenville Downtown",
+            radios: [
+                .init(code: "ATIS", khz: 127075, label: "ATIS"),
+                .init(code: "GND", khz: 121700, label: "Greenville Ground"),
+                .init(code: "TWR", khz: 119900, label: "Greenville Tower"),
+                .init(code: "APP", khz: 118800, label: "Greer Approach")
+            ],
+            runways: [.init(ends: "01/19", lengthFt: 5393, widthFt: 100, surface: "Asphalt", lighted: true)],
+            taxiways: ["A", "C"]
+        )
+        book.entries["KGSP"] = Entry(
+            name: "Greenville Spartanburg Intl",
+            radios: [
+                .init(code: "ATIS", khz: 134250, label: "ATIS"),
+                .init(code: "GND", khz: 121900, label: "Greer Ground"),
+                .init(code: "TWR", khz: 120100, label: "Greer Tower"),
+                .init(code: "APP", khz: 118800, label: "Greer Approach")
+            ],
+            runways: [.init(ends: "04/22", lengthFt: 11009, widthFt: 150, surface: "Asphalt", lighted: true)],
+            taxiways: ["A", "B", "D"]
+        )
+        book.entries["KCLT"] = Entry(
+            name: "Charlotte Douglas Intl",
+            radios: [
+                .init(code: "ATIS", khz: 121150, label: "ATIS"),
+                .init(code: "CLNC", khz: 127150, label: "Charlotte Clearance"),
+                .init(code: "GND", khz: 121900, label: "Charlotte Ground"),
+                .init(code: "TWR", khz: 118100, label: "Charlotte Tower"),
+                .init(code: "APP", khz: 120050, label: "Charlotte Approach")
+            ],
+            runways: [
+                .init(ends: "18L/36R", lengthFt: 10000, widthFt: 150, surface: "Concrete", lighted: true),
+                .init(ends: "18C/36C", lengthFt: 10000, widthFt: 150, surface: "Concrete", lighted: true),
+                .init(ends: "18R/36L", lengthFt: 9000, widthFt: 150, surface: "Concrete", lighted: true)
+            ],
+            taxiways: ["A", "E", "W"]
+        )
+        book.entries["KAVL"] = Entry(
+            name: "Asheville Regional",
+            radios: [
+                .init(code: "ATIS", khz: 120200, label: "ATIS"),
+                .init(code: "GND", khz: 121900, label: "Asheville Ground"),
+                .init(code: "TWR", khz: 121100, label: "Asheville Tower"),
+                .init(code: "APP", khz: 124650, label: "Asheville Approach")
+            ],
+            runways: [.init(ends: "17/35", lengthFt: 8001, widthFt: 150, surface: "Asphalt", lighted: true)],
+            taxiways: ["A", "B"]
+        )
+        book.entries["KRDU"] = Entry(
+            name: "Raleigh Durham Intl",
+            radios: [
+                .init(code: "ATIS", khz: 123800, label: "ATIS"),
+                .init(code: "GND", khz: 121900, label: "Raleigh Ground"),
+                .init(code: "TWR", khz: 119300, label: "Raleigh Tower"),
+                .init(code: "APP", khz: 132775, label: "Raleigh Approach")
+            ],
+            runways: [.init(ends: "05L/23R", lengthFt: 10000, widthFt: 150, surface: "Concrete", lighted: true)],
+            taxiways: ["A", "B"]
+        )
+        book.entries["KPDK"] = Entry(
+            name: "DeKalb Peachtree",
+            radios: [
+                .init(code: "ATIS", khz: 128400, label: "ATIS"),
+                .init(code: "GND", khz: 121600, label: "Peachtree Ground"),
+                .init(code: "TWR", khz: 120900, label: "Peachtree Tower"),
+                .init(code: "APP", khz: 119800, label: "Atlanta Approach")
+            ],
+            runways: [
+                .init(ends: "03L/21R", lengthFt: 6000, widthFt: 100, surface: "Asphalt", lighted: true),
+                .init(ends: "03R/21L", lengthFt: 4000, widthFt: 75, surface: "Asphalt", lighted: true)
+            ],
+            taxiways: ["A", "B"]
+        )
+        book.entries["KATL"] = Entry(
+            name: "Hartsfield Jackson Atlanta Intl",
+            radios: [
+                .init(code: "ATIS", khz: 125550, label: "ATIS"),
+                .init(code: "CLNC", khz: 118100, label: "Atlanta Clearance"),
+                .init(code: "GND", khz: 121900, label: "Atlanta Ground"),
+                .init(code: "TWR", khz: 119100, label: "Atlanta Tower"),
+                .init(code: "APP", khz: 119800, label: "Atlanta Approach")
+            ],
+            runways: [.init(ends: "08L/26R", lengthFt: 9000, widthFt: 150, surface: "Concrete", lighted: true)],
+            taxiways: ["A", "B"]
+        )
+        book.entries["KSEZ"] = Entry(
+            name: "Sedona",
+            radios: [
+                .init(code: "ATIS", khz: 118525, label: "AWOS"),
+                .init(code: "UNICOM", khz: 123000, label: "CTAF")
+            ],
+            runways: [.init(ends: "03/21", lengthFt: 5132, widthFt: 100, surface: "Asphalt", lighted: true)],
+            taxiways: ["A"]
+        )
+        book.entries["KEQY"] = Entry(
+            name: "Charlotte-Monroe Executive",
+            radios: [
+                .init(code: "ATIS", khz: 120025, label: "ASOS"),
+                .init(code: "UNICOM", khz: 122800, label: "CTAF"),
+                .init(code: "APP", khz: 120050, label: "Charlotte Approach")
+            ],
+            runways: [.init(ends: "05/23", lengthFt: 7001, widthFt: 100, surface: "Asphalt", lighted: true)],
+            taxiways: ["A", "B"]
+        )
+        return book
+    }()
 
     /// "KGSP TWR" for a frequency in use at one of these airports, nearest first.
     func station(_ khz: Int, at airports: [String]) -> String {
