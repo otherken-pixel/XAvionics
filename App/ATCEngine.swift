@@ -480,6 +480,7 @@ final class ATCEngine: ObservableObject {
             UserDefaults.standard.set(openaiRealtimeModel.rawValue, forKey: "atcOpenAIRealtimeModel")
             openaiRealtimeSession.selectModel(openaiRealtimeModel)
             openaiRealtimeSession.disconnect()
+            realtimeConnectGeneration += 1
             if aiProvider == .openai,
                usesRealtimeVoice,
                filedIFRFlight != nil,
@@ -491,6 +492,8 @@ final class ATCEngine: ObservableObject {
     var realtimeReplyBuffer = ATCRealtimeReplyBuffer()
     var realtimeTurnFinalized = false
     var realtimeTurnAccepted = false
+    var realtimeAcceptedTranscript: String?
+    var realtimeConnectGeneration = 0
 
     var usesRealtimeVoice: Bool {
         aiPipelineMode == .liveRealtime && ATCRealtimeCapability.supportsRealtimeVoice(aiProvider)
@@ -510,6 +513,7 @@ final class ATCEngine: ObservableObject {
     }
 
     func disconnectAllRealtimeSessions() {
+        realtimeConnectGeneration += 1
         liveSession.disconnect()
         grokRealtimeSession.disconnect()
         openaiRealtimeSession.disconnect()
@@ -518,6 +522,7 @@ final class ATCEngine: ObservableObject {
         livePendingDelta = nil
         realtimeTurnFinalized = false
         realtimeTurnAccepted = false
+        realtimeAcceptedTranscript = nil
     }
 
     func revokeProviderConsent(_ provider: AIProviderID) {

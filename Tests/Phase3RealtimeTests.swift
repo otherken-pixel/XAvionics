@@ -40,6 +40,47 @@ final class MockRealtimeSocket: RealtimeSocket {
 }
 
 @MainActor
+final class HangThenFailRealtimeSocket: RealtimeSocket {
+    var openedRequest: URLRequest?
+    var sent: [String] = []
+    var incoming: [RealtimeSocketMessage] = []
+    var closed = false
+    var hangNextOpen = true
+    private var openContinuation: CheckedContinuation<Void, Error>?
+
+    func open(request: URLRequest) async throws {
+        closed = false
+        if hangNextOpen {
+            hangNextOpen = false
+            try await withCheckedThrowingContinuation { continuation in
+                openContinuation = continuation
+            }
+        }
+        openedRequest = request
+    }
+
+    func send(text: String) async throws {
+        sent.append(text)
+    }
+
+    func receive() async throws -> RealtimeSocketMessage {
+        while incoming.isEmpty {
+            if closed { throw URLError(.cancelled) }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return incoming.removeFirst()
+    }
+
+    func close() {
+        closed = true
+        if let openContinuation {
+            self.openContinuation = nil
+            openContinuation.resume(throwing: URLError(.networkConnectionLost))
+        }
+    }
+}
+
+@MainActor
 final class Phase3RealtimeTests: XCTestCase {
     private var links: [XPlaneLink] = []
 
@@ -558,6 +599,154 @@ final class Phase3RealtimeTests: XCTestCase {
         XCTAssertFalse(AIThirdPartyConsent.hasConsented(.grok))
         XCTAssertFalse(atc.grokRealtimeSession.isConnected)
         XCTAssertTrue(socket.closed)
+    }
+
+    func testCancelledResponseBeforeCreatedIsIgnoredOnNextTurn() async throws {
+        let socket = MockRealtimeSocket()
+        let session = GrokRealtimeATCSession(socket: socket)
+        var audio: [Data] = []
+        var finals: [String] = []
+        session.onAudioPCM = { audio.append($0) }
+        session.onModelTranscript = { text, isFinal in
+            if isFinal { finals.append(text) }
+        }
+        try await session.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.beginPTT()
+        session.endPTT()
+        try await waitForSentCount(socket, atLeast: 5)
+        session.beginPTT()
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_cancelled","metadata":{"xavionics_turn":"1"}}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio.delta","response_id":"resp_cancelled","delta":"\#(Data([0x01, 0x00]).base64EncodedString())"}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.done","response_id":"resp_cancelled","transcript":"Stale cancelled reply"}"#)
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_cancelled","metadata":{"xavionics_turn":"1"}}}"#)
+        XCTAssertTrue(audio.isEmpty, "Cancelled reply audio must not become the next turn")
+        XCTAssertTrue(finals.isEmpty, "Cancelled reply transcript must not finalize the next turn")
+
+        session.endPTT()
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_new","metadata":{"xavionics_turn":"2"}}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.done","response_id":"resp_new","transcript":"Cirrus 4SR, radar contact."}"#)
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_new","metadata":{"xavionics_turn":"2"}}}"#)
+        XCTAssertEqual(finals, ["Cirrus 4SR, radar contact."])
+        session.disconnect()
+    }
+
+    func testCancelledTurnDoesNotSendToolFollowUp() async throws {
+        let socket = MockRealtimeSocket()
+        let session = OpenAIRealtimeATCSession(socket: socket)
+        try await session.connect(apiKey: "ok", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_tool"}}"#)
+        let before = socket.sent.count
+        session.ingestServerEventForTests(#"{"type":"response.function_call_arguments.done","response_id":"resp_tool","call_id":"call_cancel","name":"commit_clearance","arguments":"{\"assignedAltFt\":4000}"}"#)
+        session.beginPTT()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let later = Array(socket.sentObjects().suffix(from: min(before, socket.sentObjects().count)))
+        let followUps = later.filter {
+            let type = $0["type"] as? String
+            if type == "response.create" { return true }
+            if type == "conversation.item.create",
+               let item = $0["item"] as? [String: Any],
+               (item["type"] as? String) == "function_call_output" {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(followUps.isEmpty, "Cancelled turn must not send tool output or response.create")
+        session.disconnect()
+    }
+
+    func testLateUserTranscriptFromPreviousTurnIsIgnored() async throws {
+        let socket = MockRealtimeSocket()
+        let session = GrokRealtimeATCSession(socket: socket)
+        var heard: [String] = []
+        session.onUserTranscript = { heard.append($0) }
+        try await session.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.beginPTT()
+        session.endPTT()
+        session.beginPTT()
+        session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_old","transcript":"Previous PTT call"}"#)
+        XCTAssertTrue(heard.isEmpty, "Late transcript from the previous PTT must not be treated as the new call")
+        session.endPTT()
+        session.ingestServerEventForTests(#"{"type":"input_audio_buffer.committed","item_id":"item_new"}"#)
+        session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_new","transcript":"Greer Approach, Cirrus 224SR"}"#)
+        XCTAssertEqual(heard, ["Greer Approach, Cirrus 224SR"])
+        session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_old","transcript":"Previous PTT call"}"#)
+        XCTAssertEqual(heard, ["Greer Approach, Cirrus 224SR"])
+        session.disconnect()
+    }
+
+    func testStaleConnectFailureDoesNotCancelModelReconnect() async throws {
+        let atc = ATCEngine()
+        ProviderKeychain.save("ok", slot: .openai)
+        AIThirdPartyConsent.grant(.openai)
+        let socket = HangThenFailRealtimeSocket()
+        atc.openaiRealtimeSession.replaceSocketForTests(socket)
+        atc.aiProvider = .openai
+        atc.aiPipelineMode = .liveRealtime
+        atc.filedIFRFlight = FiledIFRFlight(departure: "KGSP", destination: "KGMU", alternate: "", route: "Direct", cruiseAltitudeFt: 6000)
+
+        let staleConnect = Task { await atc.connectRealtimeSession() }
+        let hangDeadline = Date().addingTimeInterval(2)
+        while socket.hangNextOpen && Date() < hangDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(socket.hangNextOpen, "First connect should be waiting on the hung socket open")
+
+        atc.openaiRealtimeModel = .mini
+        await staleConnect.value
+        let deadline = Date().addingTimeInterval(2)
+        while (!atc.openaiRealtimeSession.isConnected || socket.openedRequest?.url?.absoluteString.contains("mini") != true) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(atc.aiPipelineMode, .liveRealtime, "Stale connect failure must not drop the pipeline to Hybrid PTT")
+        XCTAssertTrue(atc.openaiRealtimeSession.isConnected)
+        XCTAssertEqual(socket.openedRequest?.url?.absoluteString, "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini")
+        XCTAssertNil(atc.frequencyWarning)
+    }
+
+    func testLateClearanceMustPassReplyValidator() async throws {
+        let atc = ATCEngine()
+        ProviderKeychain.save("gk", slot: .grok)
+        AIThirdPartyConsent.grant(.grok)
+        let socket = MockRealtimeSocket()
+        atc.grokRealtimeSession.replaceSocketForTests(socket)
+        let link = makeBenchLink()
+        atc.link = link
+        atc.book = makeBook()
+        let flight = FiledIFRFlight(departure: "KGSP", destination: "KGMU", alternate: "", route: "Direct", cruiseAltitudeFt: 6000)
+        atc.filedIFRFlight = flight
+        atc.aiProvider = .grok
+        atc.aiPipelineMode = .liveRealtime
+        atc.ifrDirector.terrainElevationFtProvider = { _ in 1000.0 }
+        atc.ifrDirector.obstacleDatabaseOverride = .empty
+        atc.ifrDirector.startSession(flight: flight, book: atc.book, link: link, navigator: nil)
+        atc.ifrDirector.clearance.activeFacilityName = "KGSP GREER APP/DEP"
+        atc.ifrDirector.clearance.activeFacilityRole = "approach"
+        atc.ifrDirector.clearance.activeFacilityFreqKhz = 118800
+        atc.ifrDirector.clearance.assignedAltFt = 6000
+        atc.activeIFRClearance = atc.ifrDirector.clearance
+        await atc.connectRealtimeSession()
+        XCTAssertTrue(atc.grokRealtimeSession.isConnected)
+
+        let snap = atc.ifrDirector.buildSnapshot(callsign: "N224SR", link: link, navigator: nil, book: atc.book, triggerReason: "pilot_transmission")
+        atc.finishRealtimeControllerTurn(transcript: "\(snap.shortCallsign), Greer Approach, radar contact.")
+        XCTAssertTrue(atc.realtimeTurnAccepted)
+
+        var invalid = ActiveClearanceDelta()
+        invalid.clearedRunway = "27"
+        atc.grokRealtimeSession.onClearanceUpdate?(invalid)
+        XCTAssertNil(atc.ifrDirector.clearance.clearedRunway, "Invalid late runway must not skip ATCReplyValidator")
+
+        var unsafeAlt = ActiveClearanceDelta()
+        unsafeAlt.assignedAltFt = 500
+        atc.grokRealtimeSession.onClearanceUpdate?(unsafeAlt)
+        XCTAssertEqual(atc.ifrDirector.clearance.assignedAltFt, 6000, "Unsafe late altitude must not be applied")
+
+        var valid = ActiveClearanceDelta()
+        valid.assignedSquawk = 4271
+        atc.grokRealtimeSession.onClearanceUpdate?(valid)
+        XCTAssertEqual(atc.ifrDirector.clearance.assignedSquawk, 4271)
+        XCTAssertEqual(atc.activeIFRClearance.assignedSquawk, 4271)
+        atc.disconnectAllRealtimeSessions()
     }
 
     func testGeminiLiveSessionConformsToRealtimeProvider() {
