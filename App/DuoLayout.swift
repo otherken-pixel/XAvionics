@@ -134,11 +134,7 @@ struct CockpitLayoutMetrics: Equatable, Sendable {
     var isLikelyDuoHardware: Bool {
         if isMac { return false }
         if hasHardwareHinge { return true }
-        let maxSide = max(size.width, size.height)
-        let minSide = min(size.width, size.height)
-        if minSide >= 450 && minSide <= 490 && maxSide >= 650 && maxSide <= 710 { return true }
-        if minSide >= 600 && minSide <= 660 && maxSide >= 860 && maxSide <= 930 { return true }
-        return false
+        return DeviceClass.classifyPhoneCanvas(size) != .iPhone
     }
 
     /// True when the container is an iPhone Duo unfolded display (flat or flexed).

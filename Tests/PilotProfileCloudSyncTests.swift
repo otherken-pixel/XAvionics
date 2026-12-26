@@ -560,6 +560,33 @@ final class PilotProfileCloudSyncTests: XCTestCase {
         XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 466, height: 678)), .duoFolded)
         XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 890, height: 626)), .duoUnfolded)
         XCTAssertNotEqual(DeviceClass.phoneClass(for: CGSize(width: 393, height: 852)), .duoFolded)
+        // Display Zoom shrinks point bounds; native pixels still identify the Duo canvas.
+        XCTAssertEqual(
+            DeviceClass.phoneClass(
+                for: CGSize(width: 420, height: 610),
+                nativePixelSize: CGSize(width: 1398, height: 2034),
+                nativeScale: 3
+            ),
+            .duoFolded
+        )
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 420, height: 610)), .duoFolded)
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 800, height: 564)), .duoUnfolded)
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 375, height: 812)), .iPhone)
+    }
+
+    func testCloudKitCacheDropsRecordsTheServerNoLongerReturns() {
+        let pruned = CloudKitPrivateTransport.prunedCacheKeys(
+            existing: ["PilotProfile/aaa", "PilotProfile/bbb", "PanelPresetRecord/ccc"],
+            recordType: "PilotProfile",
+            returnedNames: ["aaa"]
+        )
+        XCTAssertEqual(Set(pruned), ["PilotProfile/aaa", "PanelPresetRecord/ccc"])
+        let emptied = CloudKitPrivateTransport.prunedCacheKeys(
+            existing: ["PilotProfile/aaa"],
+            recordType: "PilotProfile",
+            returnedNames: []
+        )
+        XCTAssertTrue(emptied.isEmpty)
     }
 
     func testSettingsSaveCapturesHostAfterDefaultsAreWritten() {
