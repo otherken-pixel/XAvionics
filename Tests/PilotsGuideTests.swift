@@ -56,6 +56,43 @@ final class PilotsGuideTests: XCTestCase {
         XCTAssertTrue(eleven.contains { $0.id == "03-ai-atc-and-coaching" })
     }
 
+    func testSearchHitIDsAreUniqueForHeadingQueries() {
+        let store = ManualStore.shared
+        store.reload()
+        for query in ["Bench Mode", "GI 275 standby"] {
+            let hits = store.search(query)
+            let ids = hits.map(\.id)
+            XCTAssertEqual(ids.count, Set(ids).count, "Search hits for \(query) must have unique IDs")
+            XCTAssertFalse(hits.isEmpty, "\(query) should return hits")
+        }
+    }
+
+    func testRepeatedTroubleshootingBulletsKeepTheirOwnSection() {
+        let store = ManualStore.shared
+        store.reload()
+        let hits = store.search("Yes → continue.")
+        let sections = Set(hits.compactMap(\.sectionID))
+        XCTAssertTrue(sections.contains("x-plane-udp-becn-not-found"))
+        XCTAssertTrue(
+            sections.contains("ai-atc-api-key-errors"),
+            "Later identical bullets must stay in their own troubleshooting section"
+        )
+    }
+
+    func testTroubleshootingPathReplacesTheOppositeBranch() throws {
+        let root = try XCTUnwrap(TroubleshootingTree.nodes["becn-running"])
+        var path = TroubleshootingPath()
+        path.choose(from: root, yes: true)
+        XCTAssertTrue(path.contains("becn-discovered"))
+        XCTAssertFalse(path.contains("becn-enable"))
+
+        path.choose(from: root, yes: false)
+        XCTAssertTrue(path.contains("becn-enable"))
+        XCTAssertFalse(path.contains("becn-discovered"))
+        XCTAssertFalse(path.contains("becn-live"))
+        XCTAssertFalse(path.contains("becn-manual"))
+    }
+
     func testContextHelpMapsCockpitScreens() {
         XCTAssertEqual(PilotsGuideContext.deepLink(for: .pfd).chapterID, "02-garmin-panel-reference")
         XCTAssertEqual(PilotsGuideContext.deepLink(for: .gtn).sectionID, "gtn-650xi")

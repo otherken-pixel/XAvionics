@@ -50,7 +50,7 @@ enum ManualBlock: Equatable, Sendable {
 }
 
 struct ManualSearchHit: Equatable, Identifiable, Sendable {
-    var id: String { "\(chapterID)|\(sectionID ?? "")|\(snippet)" }
+    var id: String { "\(chapterID)|\(sectionID ?? "")|\(matchedIn)|\(snippet)" }
     var chapterID: String
     var chapterTitle: String
     var sectionID: String?
@@ -245,19 +245,16 @@ final class ManualStore: @unchecked Sendable {
                     hits.append(hit(chapter: chapter, section: section, snippet: keyword, matchedIn: "keyword"))
                 }
             }
-            for block in chapter.blocks {
+            for (index, block) in chapter.blocks.enumerated() {
                 let text = blockSearchText(block)
                 guard text.lowercased().contains(needle) else { continue }
-                let section = enclosingSection(for: block, in: chapter)
+                let section = enclosingSection(at: index, in: chapter)
                 hits.append(hit(chapter: chapter, section: section, snippet: snippet(text, needle: needle), matchedIn: "body"))
             }
         }
 
         var seen = Set<String>()
-        return hits.filter { hit in
-            let key = "\(hit.chapterID)|\(hit.sectionID ?? "")|\(hit.matchedIn)|\(hit.snippet)"
-            return seen.insert(key).inserted
-        }
+        return hits.filter { seen.insert($0.id).inserted }
     }
 
     func chaptersMatching(_ query: String) -> [ManualChapter] {
@@ -285,14 +282,14 @@ final class ManualStore: @unchecked Sendable {
         }
     }
 
-    private func enclosingSection(for block: ManualBlock, in chapter: ManualChapter) -> ManualSection? {
+    private func enclosingSection(at index: Int, in chapter: ManualChapter) -> ManualSection? {
         var current: ManualSection?
-        for item in chapter.blocks {
+        guard chapter.blocks.indices.contains(index) else { return nil }
+        for item in chapter.blocks[0...index] {
             if case .heading(let level, _, let id) = item, level >= 2 {
                 current = chapter.index.sections.first { $0.id == id }
                     ?? ManualSection(id: id, title: headingTitle(item), keywords: [])
             }
-            if item == block { return current }
         }
         return current
     }
@@ -371,6 +368,33 @@ struct TroubleshootingNode: Identifiable, Equatable {
     var no: String?
     var resolution: String?
     var deepLink: ManualDeepLink?
+}
+
+/// One active route through the troubleshooting decision tree.
+struct TroubleshootingPath: Equatable {
+    private(set) var ids: [String] = []
+
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    mutating func choose(from node: TroubleshootingNode, yes: Bool) {
+        let chosen = yes ? node.yes : node.no
+        let abandoned = yes ? node.no : node.yes
+        if let abandoned {
+            let drop = Self.subtreeIDs(startingAt: abandoned)
+            ids.removeAll { drop.contains($0) }
+        }
+        if let chosen, !ids.contains(chosen) {
+            ids.append(chosen)
+        }
+    }
+
+    static func subtreeIDs(startingAt id: String) -> Set<String> {
+        var collected: Set<String> = [id]
+        guard let node = TroubleshootingTree.nodes[id] else { return collected }
+        if let yes = node.yes { collected.formUnion(subtreeIDs(startingAt: yes)) }
+        if let no = node.no { collected.formUnion(subtreeIDs(startingAt: no)) }
+        return collected
+    }
 }
 
 enum TroubleshootingTree {

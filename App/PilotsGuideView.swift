@@ -12,6 +12,7 @@ struct PilotsGuideView: View {
     @State private var query = ""
     @State private var selectedChapterID: String?
     @State private var selectedSectionID: String?
+    @State private var compactPath: [String] = []
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @State private var sharePDF = false
 
@@ -33,7 +34,7 @@ struct PilotsGuideView: View {
                     detail
                 }
             } else {
-                NavigationStack {
+                NavigationStack(path: $compactPath) {
                     sidebar
                 }
             }
@@ -72,8 +73,7 @@ struct PilotsGuideView: View {
                 } else {
                     ForEach(hits) { hit in
                         Button {
-                            selectedChapterID = hit.chapterID
-                            selectedSectionID = hit.sectionID
+                            openChapter(hit.chapterID, sectionID: hit.sectionID)
                         } label: {
                             searchRow(hit)
                         }
@@ -132,8 +132,7 @@ struct PilotsGuideView: View {
                     }
                     if chapterID == "05-troubleshooting" {
                         TroubleshootingTreeView { link in
-                            selectedChapterID = link.chapterID
-                            selectedSectionID = link.sectionID
+                            openChapter(link.chapterID, sectionID: link.sectionID)
                         }
                     }
                     if let chapter = store.chapter(id: chapterID) {
@@ -298,10 +297,17 @@ struct PilotsGuideView: View {
     private func applyInitialState() {
         if query.isEmpty { query = initialSearch }
         if let initialLink {
-            selectedChapterID = initialLink.chapterID
-            selectedSectionID = initialLink.sectionID
+            openChapter(initialLink.chapterID, sectionID: initialLink.sectionID)
         } else if selectedChapterID == nil {
             selectedChapterID = store.chapters.first?.id
+        }
+    }
+
+    private func openChapter(_ chapterID: String, sectionID: String?) {
+        selectedChapterID = chapterID
+        selectedSectionID = sectionID
+        if !useSplit {
+            compactPath = [chapterID]
         }
     }
 
@@ -333,7 +339,7 @@ private struct FlexibleCalloutWrap: View {
 struct TroubleshootingTreeView: View {
     var onOpen: (ManualDeepLink) -> Void
     @State private var expanded: Set<String> = ["becn"]
-    @State private var path: [String] = []
+    @State private var path = TroubleshootingPath()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -342,7 +348,7 @@ struct TroubleshootingTreeView: View {
                 .foregroundStyle(.white)
             ForEach(TroubleshootingTree.roots) { root in
                 DisclosureGroup(isExpanded: binding(for: root.id)) {
-                    branch(root)
+                    branch(root, isRoot: true)
                 } label: {
                     Text(root.prompt).font(.subheadline.bold()).foregroundStyle(cyan)
                 }
@@ -361,9 +367,14 @@ struct TroubleshootingTreeView: View {
         )
     }
 
-    private func branch(_ node: TroubleshootingNode) -> AnyView {
+    private func branch(_ node: TroubleshootingNode, isRoot: Bool = false) -> AnyView {
         AnyView(
             VStack(alignment: .leading, spacing: 8) {
+                if !isRoot {
+                    Text(node.prompt)
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                }
                 if let resolution = node.resolution {
                     Text(resolution).font(.caption).foregroundStyle(.white)
                 }
@@ -372,7 +383,7 @@ struct TroubleshootingTreeView: View {
                         .font(.caption.bold())
                 }
                 if let yes = node.yes, let next = TroubleshootingTree.nodes[yes] {
-                    Button("Yes") { path.append(yes) }
+                    Button("Yes") { path.choose(from: node, yes: true) }
                         .buttonStyle(.borderedProminent)
                         .tint(.cyan)
                     if path.contains(yes) {
@@ -380,7 +391,7 @@ struct TroubleshootingTreeView: View {
                     }
                 }
                 if let no = node.no, let next = TroubleshootingTree.nodes[no] {
-                    Button("No") { path.append(no) }
+                    Button("No") { path.choose(from: node, yes: false) }
                         .buttonStyle(.bordered)
                     if path.contains(no) {
                         branch(next).padding(.leading, 10)
