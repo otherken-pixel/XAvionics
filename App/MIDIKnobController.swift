@@ -63,6 +63,7 @@ final class MIDIKnobController: ObservableObject {
     @Published private(set) var bindings: [Action: BindingKey] = [:]
     @Published var learningAction: Action?
     @Published private(set) var lastEventDescription = "No MIDI activity yet"
+    @Published private(set) var lastError: String?
     @Published var relativeEncoders: Bool {
         didSet { UserDefaults.standard.set(relativeEncoders, forKey: "midiRelativeEncoders") }
     }
@@ -91,9 +92,12 @@ final class MIDIKnobController: ObservableObject {
         let status = MIDIClientCreateWithBlock("XAVIONICS MIDI" as CFString, &client) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refreshSources() }
         }
-        guard status == noErr else { return }
+        guard status == noErr else {
+            lastError = "CoreMIDI client error (\(status))"
+            return
+        }
 
-        MIDIInputPortCreateWithProtocol(client, "XAVIONICS In" as CFString, ._1_0, &inputPort) { [weak self] eventListPtr, _ in
+        let portStatus = MIDIInputPortCreateWithProtocol(client, "XAVIONICS In" as CFString, ._1_0, &inputPort) { [weak self] eventListPtr, _ in
             var packet = eventListPtr.pointee.packet
             let count = Int(eventListPtr.pointee.numPackets)
             for _ in 0..<count {
@@ -110,15 +114,38 @@ final class MIDIKnobController: ObservableObject {
                 packet = MIDIEventPacketNext(&packet).pointee
             }
         }
+        guard portStatus == noErr else {
+            lastError = "CoreMIDI input port error (\(portStatus))"
+            return
+        }
+        lastError = nil
         refreshSources()
+    }
+
+    func reconnect() {
+        if inputPort != 0 {
+            MIDIPortDispose(inputPort)
+            inputPort = 0
+        }
+        if client != 0 {
+            MIDIClientDispose(client)
+            client = 0
+        }
+        lastError = nil
+        guard let link, let navigator else { return }
+        start(link: link, navigator: navigator, atc: atc)
     }
 
     func refreshSources() {
         let count = MIDIGetNumberOfSources()
         var names: [String] = []
+        var firstError: OSStatus?
         for i in 0..<count {
             let src = MIDIGetSource(i)
-            MIDIPortConnectSource(inputPort, src, nil)
+            let connectStatus = MIDIPortConnectSource(inputPort, src, nil)
+            if connectStatus != noErr, firstError == nil {
+                firstError = connectStatus
+            }
             var cfName: Unmanaged<CFString>?
             if MIDIObjectGetStringProperty(src, kMIDIPropertyDisplayName, &cfName) == noErr,
                let name = cfName?.takeRetainedValue() as String? {
@@ -126,6 +153,11 @@ final class MIDIKnobController: ObservableObject {
             } else {
                 names.append("MIDI Device \(i + 1)")
             }
+        }
+        if let firstError {
+            lastError = "CoreMIDI connect error (\(firstError))"
+        } else {
+            lastError = nil
         }
         connectedSources = names
     }

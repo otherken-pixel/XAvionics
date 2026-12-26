@@ -38,11 +38,15 @@ struct ImportedFlightPlan: Identifiable, Codable, Equatable {
 /// Parses ForeFlight route strings, `foreflightmobile://` links, Garmin `.fpl` XML, and `.gpx` files
 /// against our X-Plane AIRAC NavDatabase, Airways, and CIFP Procedures.
 enum FlightPlanImport {
+    static let maxInputBytes = 256_000
+    static let maxTokens = 250
+    static let maxWaypoints = 200
 
     // MARK: - Unified Entry Points
 
     static func parse(text: String, source: String, database: NavDatabase,
                       near: GeoPoint?, variation: Double) -> ImportedFlightPlan? {
+        guard text.utf8.count <= maxInputBytes else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -75,7 +79,11 @@ enum FlightPlanImport {
                       near: GeoPoint?, variation: Double) -> ImportedFlightPlan? {
         let accessed = fileURL.startAccessingSecurityScopedResource()
         defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        if let fileSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           fileSize > maxInputBytes {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: fileURL), data.count <= maxInputBytes else { return nil }
         let ext = fileURL.pathExtension.lowercased()
         let label = ext == "fpl" ? "Garmin .fpl" : ext == "gpx" ? "ForeFlight GPX" : ext == "fms" ? "X-Plane .fms" : fileURL.lastPathComponent
         if ext == "fms" {
@@ -155,12 +163,22 @@ enum FlightPlanImport {
 
     static func parseRouteString(_ raw: String, source: String, database: NavDatabase,
                                  near: GeoPoint?, variation: Double) -> ImportedFlightPlan? {
+        guard raw.utf8.count <= maxInputBytes else { return nil }
         let cleaned = stripRoutePrefix(raw)
-        let tokens = cleaned
+        let allTokens = cleaned
             .split { $0.isWhitespace || $0 == "," || $0 == ">" }
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ";|")) }
             .filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return nil }
+        guard !allTokens.isEmpty else { return nil }
+
+        var warnings: [String] = []
+        let tokens: [String]
+        if allTokens.count > maxTokens {
+            tokens = Array(allTokens.prefix(maxTokens))
+            warnings.append("Route truncated to \(maxTokens) tokens")
+        } else {
+            tokens = allTokens
+        }
 
         // Pre-resolve destination airport if the last token is an airport (helps STAR & proximity lookup).
         let firstAirport = tokens.first.flatMap {
@@ -171,10 +189,9 @@ enum FlightPlanImport {
         } : nil
 
         var result: [Waypoint] = []
-        var warnings: [String] = []
         var index = 0
 
-        while index < tokens.count {
+        while index < tokens.count && result.count < maxWaypoints {
             let rawToken = tokens[index].uppercased()
             let (token, altFt) = splitAltitudeTag(rawToken)
             let isFirst = index == 0
@@ -273,6 +290,10 @@ enum FlightPlanImport {
             index += 1
         }
 
+        if result.count > maxWaypoints {
+            result = Array(result.prefix(maxWaypoints))
+            warnings.append("Route truncated to \(maxWaypoints) waypoints")
+        }
         guard !result.isEmpty else { return nil }
         let title = makeTitle(waypoints: result, fallback: cleaned)
         return ImportedFlightPlan(name: title, source: source, rawRoute: cleaned,
@@ -282,6 +303,7 @@ enum FlightPlanImport {
     // MARK: - Garmin .fpl & GPX XML Parser
 
     static func parseXML(data: Data, source: String, database: NavDatabase, near: GeoPoint?) -> ImportedFlightPlan? {
+        guard data.count <= maxInputBytes else { return nil }
         let delegate = FlightPlanXMLDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
@@ -294,6 +316,10 @@ enum FlightPlanImport {
         // Prefer explicit route points; fall back to standalone waypoints/table.
         let rawPoints = delegate.routePoints.isEmpty ? delegate.tablePoints : delegate.routePoints
         for pt in rawPoints {
+            if waypoints.count >= maxWaypoints {
+                warnings.append("Route truncated to \(maxWaypoints) waypoints")
+                break
+            }
             let ident = pt.ident.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             let coord = (pt.lat != nil && pt.lon != nil) ? GeoPoint(lat: pt.lat!, lon: pt.lon!) : nil
 
@@ -604,10 +630,12 @@ enum FlightPlanImport {
     /// Parses an X-Plane v3 or v1100 `.fms` flight plan string.
     static func parseXPlaneFMS(_ text: String, source: String, database: NavDatabase,
                                near: GeoPoint?) -> ImportedFlightPlan? {
+        guard text.utf8.count <= maxInputBytes else { return nil }
         let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         var waypoints: [Waypoint] = []
 
         for line in lines {
+            if waypoints.count >= maxWaypoints { break }
             let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
             guard parts.count >= 5, let xpType = Int(parts[0]),
                   [1, 2, 3, 11, 28].contains(xpType) else { continue }
@@ -671,17 +699,14 @@ private final class FlightPlanXMLDelegate: NSObject, XMLParserDelegate {
 
     private var waypointTable: [String: RawPoint] = [:]
     private var currentPoint: RawPoint?
-    private var currentElement = ""
     private var currentText = ""
     private var inRoute = false
     private var inWaypointTable = false
-    private var inGPXPoint = false
 
     func parser(_ parser: XMLParser, didStartElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?,
                 attributes attributeDict: [String: String] = [:]) {
         let el = elementName.lowercased()
-        currentElement = el
         currentText = ""
 
         switch el {
@@ -694,7 +719,6 @@ private final class FlightPlanXMLDelegate: NSObject, XMLParserDelegate {
         case "route-point":
             if inRoute { currentPoint = RawPoint() }
         case "rtept", "wpt":
-            inGPXPoint = true
             var pt = RawPoint()
             pt.lat = attributeDict["lat"].flatMap(Double.init)
             pt.lon = attributeDict["lon"].flatMap(Double.init)
@@ -743,8 +767,12 @@ private final class FlightPlanXMLDelegate: NSObject, XMLParserDelegate {
         switch el {
         case "waypoint":
             if let pt = currentPoint {
-                if !pt.ident.isEmpty { waypointTable[pt.ident.uppercased()] = pt }
-                tablePoints.append(pt)
+                if !pt.ident.isEmpty, waypointTable.count < FlightPlanImport.maxWaypoints {
+                    waypointTable[pt.ident.uppercased()] = pt
+                }
+                if tablePoints.count < FlightPlanImport.maxWaypoints {
+                    tablePoints.append(pt)
+                }
             }
             currentPoint = nil
         case "route-point":
@@ -754,17 +782,21 @@ private final class FlightPlanXMLDelegate: NSObject, XMLParserDelegate {
                     pt.lon = pt.lon ?? looked.lon
                     pt.typeCode = pt.typeCode ?? looked.typeCode
                 }
-                routePoints.append(pt)
+                if routePoints.count < FlightPlanImport.maxWaypoints {
+                    routePoints.append(pt)
+                }
             }
             currentPoint = nil
         case "rtept":
-            if let pt = currentPoint { routePoints.append(pt) }
+            if let pt = currentPoint, routePoints.count < FlightPlanImport.maxWaypoints {
+                routePoints.append(pt)
+            }
             currentPoint = nil
-            inGPXPoint = false
         case "wpt":
-            if let pt = currentPoint { tablePoints.append(pt) }
+            if let pt = currentPoint, tablePoints.count < FlightPlanImport.maxWaypoints {
+                tablePoints.append(pt)
+            }
             currentPoint = nil
-            inGPXPoint = false
         case "waypoint-table":
             inWaypointTable = false
         case "route", "rte":

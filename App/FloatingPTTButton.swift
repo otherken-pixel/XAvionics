@@ -1,12 +1,23 @@
 import SwiftUI
 
+private struct CockpitLinkKey: EnvironmentKey {
+    static let defaultValue: XPlaneLink? = nil
+}
+
+extension EnvironmentValues {
+    var cockpitLink: XPlaneLink? {
+        get { self[CockpitLinkKey.self] }
+        set { self[CockpitLinkKey.self] = newValue }
+    }
+}
+
 /// Draggable, thumb-sized virtual yoke Push-to-Talk (PTT) button for iPad, Duo, and Offline flying.
 /// Tap once to start transmitting, tap again to send. Shows live tuned COM frequency,
 /// pulsing red mic-level ring when transmitting, amber indicator while Gemini is thinking,
 /// and green waveform while ATC is speaking. Position persists across launches.
 struct FloatingPTTButton: View {
     @EnvironmentObject private var atc: ATCEngine
-    @EnvironmentObject private var link: XPlaneLink
+    @Environment(\.cockpitLink) private var link
     let containerSize: CGSize
 
     @AppStorage("floatingPTTPosX") private var savedX: Double = -1
@@ -31,10 +42,7 @@ struct FloatingPTTButton: View {
         return CGPoint(x: x, y: y)
     }
 
-    private var activeFreqLabel: String {
-        let v = link.values
-        let mic = Int((v[.micSelect] ?? 6).rounded())
-        let khz = Int(((mic == 7 ? v[.com2Active] : v[.com1Active]) ?? Double(atc.activeIFRClearance.activeFacilityFreqKhz)).rounded())
+    fileprivate static func formatFreqLabel(khz: Int) -> String {
         if khz >= 118000 && khz <= 136995 {
             return String(format: "%.2f", Double(khz) / 1000.0)
         }
@@ -65,14 +73,27 @@ struct FloatingPTTButton: View {
                 Image(systemName: atc.isListeningMic ? "mic.fill"
                       : (atc.aiIsThinking ? "ellipsis" : (CockpitAudio.shared.isRadioSpeaking ? "waveform" : "mic")))
                     .font(.system(size: 18, weight: .bold))
-                Text(atc.isListeningMic ? "TX" : activeFreqLabel)
-                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .lineLimit(1)
+                if atc.isListeningMic {
+                    Text("TX")
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .lineLimit(1)
+                } else if let telemetry = link?.panelTelemetry {
+                    PTTFrequencyBadge(
+                        telemetry: telemetry,
+                        fallbackFreqKhz: atc.activeIFRClearance.activeFacilityFreqKhz
+                    )
+                } else {
+                    Text(Self.formatFreqLabel(khz: atc.activeIFRClearance.activeFacilityFreqKhz))
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .lineLimit(1)
+                }
             }
             .foregroundStyle(.white)
             .frame(width: diameter, height: diameter)
             .background(fillColor, in: Circle())
-            .overlay(Circle().stroke(Color.white.opacity(atc.isListeningMic ? 0.9 : 0.45), lineWidth: atc.isListeningMic ? 2.5 : 1.5))
+            .overlay {
+                Circle().stroke(Color.white.opacity(atc.isListeningMic ? 0.9 : 0.45), lineWidth: atc.isListeningMic ? 2.5 : 1.5)
+            }
             .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
         }
         .position(pos)
@@ -99,5 +120,23 @@ struct FloatingPTTButton: View {
                 }
         )
         .accessibilityLabel("Floating Push to Talk")
+    }
+}
+
+private struct PTTFrequencyBadge: View {
+    @ObservedObject var telemetry: PanelTelemetry
+    let fallbackFreqKhz: Int
+
+    private var label: String {
+        let v = telemetry.values
+        let mic = Int((v[.micSelect] ?? 6).rounded())
+        let khz = Int(((mic == 7 ? v[.com2Active] : v[.com1Active]) ?? Double(fallbackFreqKhz)).rounded())
+        return FloatingPTTButton.formatFreqLabel(khz: khz)
+    }
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+            .lineLimit(1)
     }
 }

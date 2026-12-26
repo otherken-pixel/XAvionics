@@ -3,8 +3,7 @@ import SwiftUI
 /// Interactive Virtual ATC, Real-Frequency ATIS, External-EFB Copy-by-Ear Clearance Trainer,
 /// Yoke-Style Press-and-Hold PTT, and Live Cockpit-Step Checklist.
 struct CommsCoachView: View {
-    @EnvironmentObject private var link: XPlaneLink
-    @EnvironmentObject private var navigator: Navigator
+    @Environment(\.cockpitLink) private var link
     @EnvironmentObject private var simulator: FlightSimulator
     @EnvironmentObject private var atc: ATCEngine
     var onClose: (() -> Void)? = nil
@@ -249,8 +248,8 @@ struct CommsCoachView: View {
                 Spacer()
                 if atc.coachMode == .guided {
                     Button("Load STBY") {
-                        let mic = Int(link.values[.micSelect] ?? 6)
-                        link.set(mic == 7 ? .com2Standby : .com1Standby, to: Double(step.frequencyKhz))
+                        let mic = Int(link?.values[.micSelect] ?? 6)
+                        link?.set(mic == 7 ? .com2Standby : .com1Standby, to: Double(step.frequencyKhz))
                         CockpitHaptics.softkeyTap()
                     }
                     .font(.caption2.bold())

@@ -13,6 +13,7 @@ final class VHFRadioAudioDSP {
     private let eq = AVAudioUnitEQ(numberOfBands: 3)
     private let distortion = AVAudioUnitDistortion()
     private let busFormat = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+    private let decodeQueue = DispatchQueue(label: "com.xavionics.vhfdsp.decode", qos: .userInitiated)
 
     private var ready = false
     private var playbackGeneration = 0
@@ -118,7 +119,7 @@ final class VHFRadioAudioDSP {
         interrupt: Bool = true,
         onFinished: (() -> Void)? = nil
     ) {
-        guard ensureRunning(), let buffer = decodeToBusBuffer(data: data, fallbackSampleRate: sampleRate) else {
+        guard ensureRunning() else {
             onFinished?()
             return
         }
@@ -126,54 +127,98 @@ final class VHFRadioAudioDSP {
             stop()
         }
         let gen = playbackGeneration
-        activePlaybackCount += 1
-        voicePlayer.volume = max(0.05, min(1.0, volume))
+        let filterEnabled = vhfFilterEnabled
+        let targetFormat = busFormat
 
-        if vhfFilterEnabled {
-            scheduleCarrierStatic(durationSeconds: Double(buffer.frameLength) / busFormat.sampleRate,
-                                  distanceFactor: distanceFactor,
-                                  volume: volume)
-        }
-
-        voicePlayer.scheduleBuffer(buffer, at: nil, options: []) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.playbackGeneration == gen else { return }
-                self.activePlaybackCount = max(0, self.activePlaybackCount - 1)
-                if self.activePlaybackCount == 0 {
-                    self.staticPlayer.stop()
+        decodeQueue.async { [weak self] in
+            guard let buffer = Self.decodeToBusBuffer(data: data, fallbackSampleRate: sampleRate, busFormat: targetFormat) else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { onFinished?() }
                 }
-                onFinished?()
+                return
             }
-        }
-        if !voicePlayer.isPlaying {
-            voicePlayer.play()
+            let staticBuf: AVAudioPCMBuffer? = filterEnabled
+                ? Self.makeCarrierStaticBuffer(
+                    durationSeconds: Double(buffer.frameLength) / targetFormat.sampleRate,
+                    distanceFactor: distanceFactor,
+                    volume: volume,
+                    busFormat: targetFormat
+                )
+                : nil
+
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.playbackGeneration == gen else {
+                        onFinished?()
+                        return
+                    }
+                    self.activePlaybackCount += 1
+                    self.voicePlayer.volume = max(0.05, min(1.0, volume))
+
+                    if let staticBuf {
+                        self.staticPlayer.stop()
+                        self.staticPlayer.scheduleBuffer(staticBuf, at: nil, options: [])
+                        self.staticPlayer.play()
+                    }
+
+                    self.voicePlayer.scheduleBuffer(buffer, at: nil, options: []) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.playbackGeneration == gen else { return }
+                            self.activePlaybackCount = max(0, self.activePlaybackCount - 1)
+                            if self.activePlaybackCount == 0 {
+                                self.staticPlayer.stop()
+                            }
+                            onFinished?()
+                        }
+                    }
+                    if !self.voicePlayer.isPlaying {
+                        self.voicePlayer.play()
+                    }
+                }
+            }
         }
     }
 
     /// Appends a streaming PCM16 chunk (e.g. from `gemini-live-1` 24 kHz audio output) without interrupting.
+    /// Decodes and resamples off MainActor on the serial `decodeQueue` to preserve chunk order.
     func enqueueLivePCM16Chunk(_ pcmData: Data, sampleRate: Double = 24_000, distanceFactor: Float = 0.10) {
-        guard ensureRunning(), let buffer = decodeToBusBuffer(data: pcmData, fallbackSampleRate: sampleRate) else { return }
+        guard ensureRunning() else { return }
         let gen = playbackGeneration
-        activePlaybackCount += 1
-        voicePlayer.volume = 0.92
-        voicePlayer.scheduleBuffer(buffer, at: nil, options: []) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.playbackGeneration == gen else { return }
-                self.activePlaybackCount = max(0, self.activePlaybackCount - 1)
+        let targetFormat = busFormat
+
+        decodeQueue.async { [weak self] in
+            guard let buffer = Self.decodeToBusBuffer(data: pcmData, fallbackSampleRate: sampleRate, busFormat: targetFormat) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.playbackGeneration == gen else { return }
+                    self.activePlaybackCount += 1
+                    self.voicePlayer.volume = 0.92
+                    self.voicePlayer.scheduleBuffer(buffer, at: nil, options: []) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.playbackGeneration == gen else { return }
+                            self.activePlaybackCount = max(0, self.activePlaybackCount - 1)
+                        }
+                    }
+                    if !self.voicePlayer.isPlaying {
+                        self.voicePlayer.play()
+                    }
+                }
             }
-        }
-        if !voicePlayer.isPlaying {
-            voicePlayer.play()
         }
     }
 
     /// Generates a subtle band-limited VHF carrier static floor matched to the transmission length.
-    private func scheduleCarrierStatic(durationSeconds: Double, distanceFactor: Float, volume: Float) {
+    nonisolated private static func makeCarrierStaticBuffer(
+        durationSeconds: Double,
+        distanceFactor: Float,
+        volume: Float,
+        busFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
         let clampedDur = max(0.15, min(35.0, durationSeconds + 0.08))
         let frames = Int(clampedDur * busFormat.sampleRate)
         guard frames > 0,
               let buf = AVAudioPCMBuffer(pcmFormat: busFormat, frameCapacity: AVAudioFrameCount(frames)),
-              let ch = buf.floatChannelData?[0] else { return }
+              let ch = buf.floatChannelData?[0] else { return nil }
         buf.frameLength = AVAudioFrameCount(frames)
 
         let clampedDist = max(0.0, min(1.0, distanceFactor))
@@ -193,18 +238,20 @@ final class VHFRadioAudioDSP {
             let edge = min(Float(i) / 240.0, Float(frames - i) / 240.0, 1.0)
             ch[i] = hp * level * edge
         }
-        staticPlayer.stop()
-        staticPlayer.scheduleBuffer(buf, at: nil, options: [])
-        staticPlayer.play()
+        return buf
     }
 
     // MARK: - WAV / PCM16 Decoding + Resampling to 24 kHz Mono Float32
 
-    private func decodeToBusBuffer(data: Data, fallbackSampleRate: Double) -> AVAudioPCMBuffer? {
-        if let compressed = Self.decodeCompressedAudio(data) {
-            return convertBufferToBus(compressed)
+    nonisolated private static func decodeToBusBuffer(
+        data: Data,
+        fallbackSampleRate: Double,
+        busFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        if let compressed = decodeCompressedAudio(data) {
+            return convertBufferToBus(compressed, busFormat: busFormat)
         }
-        let parsed = Self.parseWAVOrRawPCM16(data: data, fallbackSampleRate: fallbackSampleRate)
+        let parsed = parseWAVOrRawPCM16(data: data, fallbackSampleRate: fallbackSampleRate)
         guard !parsed.samples.isEmpty else { return nil }
 
         guard let srcFormat = AVAudioFormat(standardFormatWithSampleRate: parsed.sampleRate, channels: 1),
@@ -240,7 +287,7 @@ final class VHFRadioAudioDSP {
         return convError == nil && outBuf.frameLength > 0 ? outBuf : srcBuf
     }
 
-    private func convertBufferToBus(_ srcBuf: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    nonisolated private static func convertBufferToBus(_ srcBuf: AVAudioPCMBuffer, busFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
         if abs(srcBuf.format.sampleRate - busFormat.sampleRate) < 1.0,
            srcBuf.format.channelCount == 1,
            srcBuf.format.commonFormat == .pcmFormatFloat32 {
@@ -265,7 +312,7 @@ final class VHFRadioAudioDSP {
     }
 
     /// Decodes MP3/AAC/WAV containers that are not raw PCM16, so OpenAI/Grok/ElevenLabs audio can use the VHF filter.
-    private static func decodeCompressedAudio(_ data: Data) -> AVAudioPCMBuffer? {
+    nonisolated private static func decodeCompressedAudio(_ data: Data) -> AVAudioPCMBuffer? {
         let bytes = [UInt8](data.prefix(4))
         let looksCompressed = (bytes.count >= 3 && bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33)
             || (bytes.count >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
@@ -285,7 +332,7 @@ final class VHFRadioAudioDSP {
         }
     }
 
-    private static func parseWAVOrRawPCM16(data: Data, fallbackSampleRate: Double) -> (samples: [Float], sampleRate: Double) {
+    nonisolated private static func parseWAVOrRawPCM16(data: Data, fallbackSampleRate: Double) -> (samples: [Float], sampleRate: Double) {
         let bytes = [UInt8](data)
         // Check for RIFF...WAVE header
         if bytes.count > 44,
@@ -327,7 +374,7 @@ final class VHFRadioAudioDSP {
         return (pcm16BytesToMonoFloat(bytes[...], channels: 1), fallbackSampleRate)
     }
 
-    private static func pcm16BytesToMonoFloat(_ slice: ArraySlice<UInt8>, channels: Int) -> [Float] {
+    nonisolated private static func pcm16BytesToMonoFloat(_ slice: ArraySlice<UInt8>, channels: Int) -> [Float] {
         let frameStride = 2 * channels
         guard frameStride > 0 else { return [] }
         let frameCount = slice.count / frameStride

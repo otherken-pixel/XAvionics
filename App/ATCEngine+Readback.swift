@@ -410,13 +410,6 @@ extension ATCEngine {
         return result
     }
 
-    // MARK: - Aviation Text Normalization (Preserves Prepositions "to" / "for")
-
-    /// Normalizes punctuation and phonetic number words without turning "to" or "for" into digits.
-    nonisolated static func normalizeAviationSpeech(_ raw: String) -> String {
-        tokenize(raw).joined(separator: " ")
-    }
-
     // MARK: - Tokenization & Numeric Parsers
 
     private enum AltitudeCue { case none, assigned, expect }
@@ -466,12 +459,6 @@ extension ATCEngine {
             }
         }
         return cleaned.split(whereSeparator: \.isWhitespace).map(String.init)
-    }
-
-    private nonisolated static func digitValue(_ token: String) -> Int? {
-        if let v = singleDigitWords[token] { return v }
-        if token.count == 1, let v = Int(token) { return v }
-        return nil
     }
 
     /// Reads 1..maxDigits single digits (spoken words or numeric characters) as a digit string.

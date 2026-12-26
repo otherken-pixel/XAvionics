@@ -35,6 +35,13 @@ final class FirstTimeSetupTests: XCTestCase {
         XCTAssertFalse(FirstTimeSetupStore.shouldPresentSetup())
     }
 
+    func testLegacyOnboardingFlagMigratesWithoutForcingSetup() {
+        UserDefaults.standard.set(true, forKey: "didCompleteOnboarding")
+        FirstTimeSetupStore.migrateIfNeeded()
+        XCTAssertTrue(FirstTimeSetupStore.hasCompleted())
+        XCTAssertFalse(FirstTimeSetupStore.shouldPresentSetup())
+    }
+
     func testSkippingStepsCanCompleteWithoutAnAPIKey() {
         let setup = FirstTimeSetupController()
         setup.presentIfNeeded(device: .iPad)

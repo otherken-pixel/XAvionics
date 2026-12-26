@@ -8,7 +8,7 @@ struct AIATCSettingsFormSections: View {
     @State private var elevenLabsDraft = ""
 
     var body: some View {
-        Section("AI ATC (Optional · BYOK)") {
+        Section("AI ATC (Optional · Bring Your Own Key)") {
             Text("AI ATC is optional. All avionics panels and the offline ATC trainer work fully without any API key.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -19,24 +19,28 @@ struct AIATCSettingsFormSections: View {
                 }
             }
 
-            ForEach(AIProviderID.allCases) { provider in
-                providerKeyBlock(provider)
+            providerKeyBlock(atc.aiProvider)
+
+            if let status = atc.aiTestStatus {
+                Text(status)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(status.hasPrefix("✓") ? .green : (status.hasPrefix("✗") ? .red : .orange))
             }
 
             if atc.aiProvider == .gemini {
-                Picker("Gemini Pipeline", selection: $atc.aiPipelineMode) {
+                Picker("Voice Mode", selection: $atc.aiPipelineMode) {
                     ForEach(GeminiATCPipelineMode.allCases) { mode in
                         Text(mode.shortLabel).tag(mode)
                     }
                 }
             }
 
-            Picker("Hybrid Voice / TTS", selection: $atc.aiVoiceEngine) {
+            Picker("Controller Voice", selection: $atc.aiVoiceEngine) {
                 ForEach(ATCVoiceEngine.allCases) { engine in
                     Text(engine.displayName).tag(engine)
                 }
             }
-            Text("The voice picker applies to hybrid mode. Realtime voice sessions already return native audio.")
+            Text("Used when controller responses are generated as text. Live voice sessions use built-in audio.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
@@ -105,11 +109,6 @@ struct AIATCSettingsFormSections: View {
             }
             .buttonStyle(.bordered)
         }
-        if let status = atc.aiTestStatus {
-            Text(status)
-                .font(.caption.monospaced())
-                .foregroundStyle(status.hasPrefix("✓") ? .green : (status.hasPrefix("✗") ? .red : .orange))
-        }
     }
 
     private var elevenLabsBlock: some View {
@@ -121,7 +120,7 @@ struct AIATCSettingsFormSections: View {
                     .font(.caption.bold())
                     .foregroundStyle(atc.hasElevenLabsKey ? .green : .orange)
             }
-            SecureField("Paste ELEVENLABS_API_KEY", text: $elevenLabsDraft)
+            SecureField("Paste your ElevenLabs API key", text: $elevenLabsDraft)
                 .autocorrectionDisabled()
             Picker("ElevenLabs Quality", selection: $atc.elevenLabsQuality) {
                 ForEach(ElevenLabsQuality.allCases) { q in
@@ -173,7 +172,7 @@ struct AIATCSettingsFormSections: View {
                 }
             }
             HStack {
-                Text("ElevenLabs TTS")
+                Text("ElevenLabs Voice")
                 Spacer()
                 if AIThirdPartyConsent.hasElevenLabsConsent() {
                     Button("Revoke") {

@@ -189,9 +189,4 @@ enum GeminiKeychain {
     static func saveAPIKey(_ key: String) -> Bool {
         ProviderKeychain.save(key, slot: .gemini)
     }
-
-    @discardableResult
-    static func deleteAPIKey() -> Bool {
-        ProviderKeychain.delete(.gemini)
-    }
 }

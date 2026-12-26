@@ -14,7 +14,8 @@ enum FirstTimeSetupStore {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let hasSavedHost = !host.isEmpty
         let hasBenchPreference = defaults.object(forKey: SettingKey.bench) != nil
-        if hasSavedHost || hasBenchPreference {
+        let completedLegacyOnboarding = defaults.bool(forKey: "didCompleteOnboarding")
+        if hasSavedHost || hasBenchPreference || completedLegacyOnboarding {
             defaults.set(true, forKey: SettingKey.hasCompletedFirstTimeSetup)
             defaults.set(true, forKey: SettingKey.localNetworkDiscoveryUnlocked)
         } else {
@@ -151,6 +152,7 @@ enum FirstTimeSetupStore {
             SettingKey.aircraftProfile,
             SettingKey.coverTab,
             "practiceTailNumber",
+            "didCompleteOnboarding",
         ] {
             defaults.removeObject(forKey: key)
         }

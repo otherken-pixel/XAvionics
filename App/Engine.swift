@@ -11,7 +11,10 @@ final class EngineComputer: ObservableObject {
         case celsius = "Convert °C → °F"
     }
 
-    static let cylinders = 6
+    /// Dynamic cylinder count from the active `AircraftProfile`.
+    static var cylinders: Int { AircraftProfile.current.cylinders }
+    var cylinders: Int { AircraftProfile.current.cylinders }
+
     /// X-Plane 12 100LL Avgas density (~5.87 lb/gal = 2.662 kg/US gal).
     static let avgasKgPerGallon = 2.662
 
@@ -24,25 +27,64 @@ final class EngineComputer: ObservableObject {
     @Published private(set) var leanMode: LeanMode?
     /// Cylinders in the order their EGT peaked, and the highest EGT (°F) of each.
     @Published private(set) var peaked: [Int] = []
-    @Published private(set) var peaks = [Double](repeating: 0, count: cylinders)
+    @Published private(set) var peaks = [Double](repeating: 0, count: AircraftProfile.current.cylinders)
     /// 3-second reverse-video "PEAK XXXX" flash when a target peak is detected (Pilot's Guide §8.5.2 p. 8-16).
     @Published private(set) var recentPeakBanner: (cylinder: Int, temp: Double, at: Date)? = nil
 
     /// CHT change in °F a minute.
-    @Published private(set) var rates = [Double](repeating: 0, count: cylinders)
+    @Published private(set) var rates = [Double](repeating: 0, count: AircraftProfile.current.cylinders)
     @Published private(set) var selected: Int?
     private var selectedAt = Date()
 
     private var last: Date?
+    private var lastSavedAt = Date.distantPast
     private var history: [(Date, [Double])] = []
+    private nonisolated(unsafe) var profileObserver: NSObjectProtocol?
 
     init() {
         let stored = UserDefaults.standard
+        let profile = AircraftProfile.current
         remaining = stored.object(forKey: "fuelRemaining") as? Double
         used = stored.double(forKey: "fuelUsed")
-        // SR22 G1 POH defaults: 81 gal usable (40.5/side), tabs 56 gal.
-        full = stored.object(forKey: SettingKey.fuelFull) as? Double ?? 81
-        tabs = stored.object(forKey: SettingKey.fuelTabs) as? Double ?? 56
+        full = stored.object(forKey: SettingKey.fuelFull) as? Double ?? profile.fuelFullGal
+        tabs = stored.object(forKey: SettingKey.fuelTabs) as? Double ?? profile.fuelTabsGal
+
+        profileObserver = NotificationCenter.default.addObserver(
+            forName: .aircraftProfileDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncWithCurrentProfile()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = profileObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func syncWithCurrentProfile() {
+        let profile = AircraftProfile.current
+        if full != profile.fuelFullGal { full = profile.fuelFullGal }
+        if tabs != profile.fuelTabsGal { tabs = profile.fuelTabsGal }
+        ensureCylinderArrays(count: profile.cylinders)
+    }
+
+    private func ensureCylinderArrays(count: Int) {
+        if peaks.count != count {
+            peaks = [Double](repeating: 0, count: count)
+            peaked.removeAll { $0 >= count }
+        }
+        if rates.count != count {
+            rates = [Double](repeating: 0, count: count)
+            history = []
+        }
+        if let sel = selected, sel >= count {
+            selected = nil
+        }
     }
 
     static func fahrenheit(_ celsius: Double) -> Double { celsius * 9 / 5 + 32 }
@@ -68,21 +110,26 @@ final class EngineComputer: ObservableObject {
         }
     }
 
-    /// Fuel flow in US gallons/hour using X-Plane 12's 100LL Avgas density.
+    /// Fuel flow in US gallons/hour using the active aircraft's fuel density (100LL Avgas or Jet-A).
     static func gph(_ values: [DataRef: Double]) -> Double? {
-        values[.fuelFlow].map { $0 * 3600 / avgasKgPerGallon }
+        let density = AircraftProfile.current.fuelKgPerGal
+        return values[.fuelFlow].map { $0 * 3600 / density }
     }
 
     static func tankGallons(_ kg: Double) -> Double {
-        kg / avgasKgPerGallon
+        kg / AircraftProfile.current.fuelKgPerGal
     }
 
     static func cht(_ values: [DataRef: Double]) -> [Double?] {
-        [DataRef.cht1, .cht2, .cht3, .cht4, .cht5, .cht6].map { values[$0].map(fahrenheit) }
+        [DataRef.cht1, .cht2, .cht3, .cht4, .cht5, .cht6]
+            .prefix(cylinders)
+            .map { values[$0].map(fahrenheit) }
     }
 
     static func egt(_ values: [DataRef: Double]) -> [Double?] {
-        [DataRef.egt1, .egt2, .egt3, .egt4, .egt5, .egt6].map { values[$0].map(fahrenheit) }
+        [DataRef.egt1, .egt2, .egt3, .egt4, .egt5, .egt6]
+            .prefix(cylinders)
+            .map { values[$0].map(fahrenheit) }
     }
 
     /// A new EST Fuel Remaining starts the count again.
@@ -93,6 +140,7 @@ final class EngineComputer: ObservableObject {
     }
 
     private func save() {
+        lastSavedAt = Date()
         UserDefaults.standard.set(remaining, forKey: "fuelRemaining")
         UserDefaults.standard.set(used, forKey: "fuelUsed")
     }
@@ -100,7 +148,7 @@ final class EngineComputer: ObservableObject {
     func lean(_ mode: LeanMode?) {
         leanMode = mode
         peaked = []
-        peaks = [Double](repeating: 0, count: Self.cylinders)
+        peaks = [Double](repeating: 0, count: cylinders)
         recentPeakBanner = nil
     }
 
@@ -112,6 +160,8 @@ final class EngineComputer: ObservableObject {
     /// Called once a second. Nil values mean X-Plane is not talking.
     func update(_ values: [DataRef: Double]?) {
         let now = Date()
+        let cylCount = cylinders
+        ensureCylinderArrays(count: cylCount)
         // A long gap means the app was asleep; that time is not counted.
         let elapsed = min(last.map { now.timeIntervalSince($0) } ?? 0, 5)
         last = now
@@ -120,24 +170,36 @@ final class EngineComputer: ObservableObject {
             history = []
             return
         }
+        var fuelChanged = false
         if remaining == nil, let l = values[.fuelLeft], let r = values[.fuelRight], (l + r) > 0.1 {
             remaining = Self.tankGallons(l + r)
             save()
         }
-        if let flow = Self.gph(values), flow > 0 {
+        if let flow = Self.gph(values), flow > 0, elapsed > 0 {
             let burned = flow * elapsed / 3600
-            used += burned
-            if let left = remaining { remaining = max(left - burned, 0) }
+            if burned > 0 {
+                used += burned
+                if let left = remaining {
+                    let next = max(left - burned, 0)
+                    if next != left { remaining = next }
+                }
+                fuelChanged = true
+            }
+        }
+        if fuelChanged && now.timeIntervalSince(lastSavedAt) >= 12.0 {
             save()
         }
 
         let cht = Self.cht(values).map { $0 ?? 0 }
         history.append((now, cht))
         history.removeAll { now.timeIntervalSince($0.0) > 15 }
-        if let first = history.first {
+        if let first = history.first, first.1.count == cht.count {
             let span = now.timeIntervalSince(first.0)
             if span > 8 {
-                rates = cht.indices.map { (cht[$0] - first.1[$0]) / span * 60 }
+                let newRates = cht.indices.map { (cht[$0] - first.1[$0]) / span * 60 }
+                if newRates.count != rates.count || zip(rates, newRates).contains(where: { abs($0 - $1) >= 0.5 }) {
+                    rates = newRates
+                }
             }
         }
 
@@ -149,14 +211,16 @@ final class EngineComputer: ObservableObject {
     /// Pilot's Guide §8.5.2 (p. 8-16): Detects peak once EGT drops >= 6°F, AND keeps updating
     /// `peaks[index]` if EGT later rises above the previously recorded peak!
     func updateLeanPeaks(egt: [Double?], mode: LeanMode, now: Date = Date()) {
-        for (index, temperature) in egt.enumerated() {
-            guard let temperature, index < Self.cylinders else { continue }
+        let cylCount = cylinders
+        ensureCylinderArrays(count: cylCount)
+        for (index, temperature) in egt.prefix(cylCount).enumerated() {
+            guard let temperature else { continue }
             if temperature > peaks[index] {
                 peaks[index] = temperature
             } else if !peaked.contains(index), peaks[index] - temperature >= 6 {
                 peaked.append(index)
                 let isTargetPeak = (mode == .rop && peaked.count == 1)
-                    || (mode == .lop && peaked.count == Self.cylinders)
+                    || (mode == .lop && peaked.count == cylCount)
                     || (mode == .egt)
                 if isTargetPeak {
                     recentPeakBanner = (index, peaks[index], now)
@@ -290,11 +354,17 @@ struct EnginePage: View {
             VStack(spacing: 8) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 10) {
+                        let profile = AircraftProfile.current
                         HStack(spacing: 14) {
-                            RoundGauge(name: "RPM", value: value(.rpm), range: 0...3000, caution: 2550, limit: 2710)
-                            RoundGauge(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31, caution: 29.6, limit: 30.5)
+                            RoundGauge(name: "RPM", value: value(.rpm),
+                                       range: 0...max(3000, profile.maxRPM + 300),
+                                       caution: profile.cautionRPM, limit: profile.maxRPM)
+                            RoundGauge(name: "MAN IN", value: value(.manifold), format: "%.1f",
+                                       range: 10...max(31, profile.maxMAP + 2),
+                                       caution: profile.maxMAP - 0.9, limit: profile.maxMAP)
                             RoundGauge(name: "FFLOW GPH", value: isLive ? EngineComputer.gph(values) : nil,
-                                       format: "%.1f", range: 0...30, caution: 24, limit: 28)
+                                       format: "%.1f", range: 0...max(16, profile.maxFuelFlow + 4),
+                                       caution: profile.maxFuelFlow * 0.85, limit: profile.maxFuelFlow)
                         }
                         .frame(height: 136)
                         cylinderGraph
@@ -328,23 +398,26 @@ struct EnginePage: View {
     // MARK: - Authentic G500 TXi Stacked EGT-over-CHT Cylinder Graph with Peak Saddles (Pilot's Guide §8.5 p. 8-16)
 
     private var cylinderGraph: some View {
-        let cht = isLive ? EngineComputer.cht(values) : Array(repeating: nil, count: 6)
-        let egt = isLive ? EngineComputer.egt(values) : Array(repeating: nil, count: 6)
+        let profile = AircraftProfile.current
+        let cylCount = profile.cylinders
+        let cht = isLive ? EngineComputer.cht(values) : Array(repeating: nil, count: cylCount)
+        let egt = isLive ? EngineComputer.egt(values) : Array(repeating: nil, count: cylCount)
         let hottestCHT = cht.indices.max { (cht[$0] ?? 0) < (cht[$1] ?? 0) } ?? 0
         let hottestEGT = egt.indices.max { (egt[$0] ?? 0) < (egt[$1] ?? 0) } ?? 0
-        let shownCHT = computer.selected ?? hottestCHT, shownEGT = computer.selected ?? hottestEGT
+        let selectedIdx = computer.selected.flatMap { $0 < cylCount ? $0 : nil }
+        let shownCHT = selectedIdx ?? hottestCHT, shownEGT = selectedIdx ?? hottestEGT
         let egtVals = egt.compactMap { $0 }
         let egtSpread: Double? = (egtVals.count >= 2) ? ((egtVals.max() ?? 0) - (egtVals.min() ?? 0)) : nil
         let targetPeakCyl: Int? = {
             switch computer.leanMode {
             case .rop: return computer.peaked.first
-            case .lop: return computer.peaked.count == EngineComputer.cylinders ? computer.peaked.last : nil
+            case .lop: return computer.peaked.count == cylCount ? computer.peaked.last : nil
             case .egt: return computer.peaked.first
             case nil: return nil
             }
         }()
         let egtRange: ClosedRange<Double> = 900...1700
-        let chtRange: ClosedRange<Double> = 150...500
+        let chtRange: ClosedRange<Double> = 100...max(500, profile.redlineCHT + 40)
 
         return VStack(spacing: 4) {
             HStack {
@@ -364,7 +437,8 @@ struct EnginePage: View {
                 if let text = leanText(egt) { Text(text).foregroundStyle(.cyan).bold() }
                 Spacer()
                 Text("CHT #\(shownCHT + 1)  \(cht[shownCHT].map { String(format: "%.0f°F", $0) } ?? "---")")
-                    .foregroundStyle((cht[shownCHT] ?? 0) >= 460 ? .red : (cht[shownCHT] ?? 0) >= 420 ? .orange : .white)
+                    .foregroundStyle((cht[shownCHT] ?? 0) >= profile.redlineCHT ? .red
+                                     : (cht[shownCHT] ?? 0) >= profile.cautionCHT ? .orange : .white)
             }
             .font(.subheadline.bold().monospacedDigit())
 
@@ -380,15 +454,16 @@ struct EnginePage: View {
                     }
                     .frame(width: 28)
 
-                    ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
+                    ForEach(0..<cylCount, id: \.self) { index in
                         let isPeaked = computer.peaked.contains(index)
                         let isTarget = targetPeakCyl == index
                         let barColor: Color = isTarget ? .white : isPeaked ? Color(red: 0.78, green: 0.65, blue: 1.0) : Color(white: 0.72)
                         let saddleColor: Color = isTarget ? .white : Color(red: 0.85, green: 0.45, blue: 1.0)
+                        let peakVal = index < computer.peaks.count ? computer.peaks[index] : 0
                         GeometryReader { space in
                             let h = space.size.height
                             let valFrac = egt[index].map { min(max(($0 - egtRange.lowerBound) / (egtRange.upperBound - egtRange.lowerBound), 0), 1) } ?? 0
-                            let peakFrac = min(max((computer.peaks[index] - egtRange.lowerBound) / (egtRange.upperBound - egtRange.lowerBound), 0), 1)
+                            let peakFrac = min(max((peakVal - egtRange.lowerBound) / (egtRange.upperBound - egtRange.lowerBound), 0), 1)
                             ZStack(alignment: .bottom) {
                                 // Reference gridlines
                                 VStack {
@@ -400,7 +475,7 @@ struct EnginePage: View {
                                 Rectangle().fill(barColor)
                                     .frame(width: 22, height: max(2, h * valFrac))
                                 // Horizontal Peak-EGT Saddle (Pilot's Guide §8.5.2 p. 8-16)
-                                if computer.leanMode != nil && isPeaked && computer.peaks[index] > egtRange.lowerBound {
+                                if computer.leanMode != nil && isPeaked && peakVal > egtRange.lowerBound {
                                     Rectangle().fill(saddleColor)
                                         .frame(width: 28, height: 3)
                                         .offset(y: -max(4, h * peakFrac - 1.5))
@@ -414,16 +489,17 @@ struct EnginePage: View {
                 }
                 .frame(minHeight: 74, maxHeight: 112)
 
-                // Middle divider: Cylinder numbers 1–6 (and peak delta when leaning)
+                // Middle divider: Cylinder numbers (and peak delta when leaning)
                 HStack(spacing: 10) {
                     Text("°F").font(.system(size: 10, weight: .bold)).foregroundStyle(.gray).frame(width: 28)
-                    ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
+                    ForEach(0..<cylCount, id: \.self) { index in
                         let isTarget = targetPeakCyl == index
                         let labelColor: Color = isTarget ? .white : computer.selected == index ? .cyan
                             : (hottestCHT == index && isLive ? .orange : .gray)
                         VStack(spacing: 0) {
                             Text("\(index + 1)").font(.system(size: 13, weight: .heavy)).foregroundStyle(labelColor)
-                            if computer.leanMode != nil, computer.peaked.contains(index), let nowEgt = egt[index] {
+                            if computer.leanMode != nil, computer.peaked.contains(index),
+                               index < computer.peaks.count, let nowEgt = egt[index] {
                                 Text(String(format: "%+.0f", nowEgt - computer.peaks[index]))
                                     .font(.system(size: 10, weight: .bold).monospacedDigit())
                                     .foregroundStyle(isTarget ? .white : .cyan)
@@ -439,17 +515,18 @@ struct EnginePage: View {
                 // Lower pane: CHT bars + hottest-cylinder orange box + shock-cooling arrows
                 HStack(alignment: .bottom, spacing: 10) {
                     VStack {
-                        Text("460").font(.system(size: 9).monospacedDigit()).foregroundStyle(.red)
+                        Text("\(Int(profile.redlineCHT))").font(.system(size: 9).monospacedDigit()).foregroundStyle(.red)
                         Spacer()
-                        Text("350").font(.system(size: 9).monospacedDigit()).foregroundStyle(.gray)
+                        Text("\(Int((profile.redlineCHT + chtRange.lowerBound) * 0.5))").font(.system(size: 9).monospacedDigit()).foregroundStyle(.gray)
                         Spacer()
                         Text("CHT").font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
                     }
                     .frame(width: 28)
 
-                    ForEach(0..<EngineComputer.cylinders, id: \.self) { index in
+                    ForEach(0..<cylCount, id: \.self) { index in
                         let temp = cht[index] ?? 0
-                        let barColor: Color = temp >= 460 ? .red : temp >= 420 ? .orange : Color(white: 0.85)
+                        let barColor: Color = temp >= profile.redlineCHT ? .red
+                            : temp >= profile.cautionCHT ? .orange : Color(white: 0.85)
                         let isHottest = hottestCHT == index && isLive
                         GeometryReader { space in
                             let h = space.size.height
@@ -463,7 +540,7 @@ struct EnginePage: View {
                                 }
                                 Rectangle().fill(barColor)
                                     .frame(width: 22, height: max(2, h * valFrac))
-                                    .overlay(Rectangle().stroke(isHottest ? Color.orange : Color.clear, lineWidth: 2))
+                                    .overlay { Rectangle().stroke(isHottest ? Color.orange : Color.clear, lineWidth: 2) }
                                 if !arrows(index).isEmpty {
                                     Text(arrows(index)).font(.system(size: 12, weight: .heavy)).foregroundStyle(.cyan)
                                         .offset(y: -max(12, h * valFrac + 2))
@@ -484,6 +561,7 @@ struct EnginePage: View {
 
     /// One arrow when a head cools faster than 30° a minute, two faster than 60°.
     private func arrows(_ index: Int) -> String {
+        guard index < computer.rates.count else { return "" }
         let rate = computer.rates[index]
         return rate < -60 ? "⇊" : rate < -30 ? "↓" : ""
     }
@@ -492,19 +570,21 @@ struct EnginePage: View {
     /// Rich of peak that is the first to peak; lean of peak, the last.
     private func leanText(_ egt: [Double?]) -> String? {
         guard let mode = computer.leanMode else { return nil }
+        let cylCount = computer.cylinders
         let index: Int?
         switch mode {
         case .rop: index = computer.peaked.first
-        case .lop: index = computer.peaked.count == EngineComputer.cylinders ? computer.peaked.last : nil
+        case .lop: index = computer.peaked.count == cylCount ? computer.peaked.last : nil
         case .egt:
-            let target = computer.selected ?? (egt.indices.max { (egt[$0] ?? 0) < (egt[$1] ?? 0) } ?? 0)
-            if let now = egt[target] {
+            let sel = computer.selected.flatMap { $0 < egt.count ? $0 : nil }
+            let target = sel ?? (egt.indices.max { (egt[$0] ?? 0) < (egt[$1] ?? 0) } ?? 0)
+            if target < egt.count, let now = egt[target] {
                 return String(format: "EGT LEAN  #%d  %.0f°F", target + 1, now)
             }
             return "EGT LEAN"
         }
-        guard let index, let now = egt[index] else {
-            return "\(mode.rawValue): \(computer.peaked.count) of 6 peaked"
+        guard let index, index < egt.count, index < computer.peaks.count, let now = egt[index] else {
+            return "\(mode.rawValue): \(computer.peaked.count) of \(cylCount) peaked"
         }
         return String(format: "%@  PEAK #%d  Δ %+.0f°F", mode.rawValue, index + 1, now - computer.peaks[index])
     }
@@ -512,13 +592,16 @@ struct EnginePage: View {
     // MARK: - Data blocks
 
     private var engineData: some View {
-        VStack(spacing: 8) {
-            GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil, range: 0...250, caution: 220, limit: 240)
+        let profile = AircraftProfile.current
+        return VStack(spacing: 8) {
+            GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil,
+                     range: 0...max(250, profile.redlineOilTemp + 15),
+                     caution: profile.cautionOilTemp, limit: profile.redlineOilTemp)
             GaugeBar(name: "OIL PSI", value: value(.oilPressure), range: 0...100)
             GaugeBar(name: "ALT 1 AMPS", value: value(.amps1), range: 0...60, limit: 60)
             GaugeBar(name: "ALT 2 AMPS", value: value(.amps2), range: 0...20, limit: 20)
             GaugeBar(name: "BAT AMPS", value: value(.batteryAmps), range: -60...60)
-            GaugeBar(name: "BUS VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
+            GaugeBar(name: "BUS VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: profile.maxVolts)
         }
     }
 
@@ -619,14 +702,15 @@ struct EnginePage: View {
     /// The limits used here are for practice; the airplane's POH governs.
     private var advisories: [String] {
         guard isLive else { return [] }
+        let profile = AircraftProfile.current
         var list: [String] = []
-        if EngineComputer.cht(values).contains(where: { ($0 ?? 0) >= 460 }) { list.append("High CHT") }
+        if EngineComputer.cht(values).contains(where: { ($0 ?? 0) >= profile.redlineCHT }) { list.append("High CHT") }
         if computer.rates.contains(where: { $0 < -60 }) { list.append("CHT Cooling Rate") }
-        if (EngineComputer.oilTempF(values) ?? 0) >= 240 { list.append("High Oil Temperature") }
+        if (EngineComputer.oilTempF(values) ?? 0) >= profile.redlineOilTemp { list.append("High Oil Temperature") }
         if (values[.rpm] ?? 0) > 800, let psi = values[.oilPressure], psi < 30 { list.append("Low Oil Pressure") }
         if let volts = values[.volts] {
-            if volts >= 30 { list.append("High Bus Voltage") }
-            if volts < 24.5 { list.append("Low Bus Voltage") }
+            if volts >= profile.maxVolts { list.append("High Bus Voltage") }
+            if volts < profile.minVolts { list.append("Low Bus Voltage") }
         }
         if let remaining = computer.remaining, let flow = EngineComputer.gph(values), flow > 0.5 {
             if remaining / flow < 0.75 { list.append("Low Endurance") }

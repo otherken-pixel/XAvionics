@@ -60,9 +60,14 @@ enum GTX345Logic {
         (radioAltitudeFt ?? 0) >= 500
     }
 
-    /// Ground-to-air: SBY automatically becomes ALT when configured for airborne determination.
+    /// Ground-to-air: SBY (1) or GND (5) automatically becomes ALT (3) when airborne.
     static func shouldAutoSwitchStandbyToAlt(previousOnGround: Bool, nowOnGround: Bool, mode: Int) -> Bool {
-        previousOnGround && !nowOnGround && mode == 1
+        previousOnGround && !nowOnGround && (mode == 1 || mode == 5)
+    }
+
+    /// Air-to-ground: ALT (3) automatically becomes GND (5) on touchdown.
+    static func shouldAutoSwitchAltToGround(previousOnGround: Bool, nowOnGround: Bool, mode: Int) -> Bool {
+        !previousOnGround && nowOnGround && mode == 3
     }
 
     static func isOnGround(radioAltitudeFt: Double?, groundSpeedKt: Double?) -> Bool {
@@ -188,13 +193,16 @@ struct GTX345Panel: View {
     @State private var audioOn = true
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
+    private var xpdrFailed: Bool { (values[.failXpndr] ?? 0) >= 6 }
+
     private var identLit: Bool {
-        (values[.transponderIdent] ?? 0) >= 1 || (identUntil.map { Date() < $0 } ?? false)
+        !xpdrFailed && ((values[.transponderIdent] ?? 0) >= 1 || (identUntil.map { Date() < $0 } ?? false))
     }
 
     private var mode: Int { Int(values[.transponderMode] ?? -1) }
 
     private var squawkText: String {
+        if xpdrFailed { return "NO TX" }
         if entryActive {
             return entry + String(repeating: "_", count: max(0, 4 - entry.count))
         }
@@ -230,16 +238,16 @@ struct GTX345Panel: View {
                     } else {
                         Text("XPDR").font(.caption.bold()).foregroundStyle(.gray)
                     }
-                    if (values[.transponderLight] ?? 0) >= 0.5 {
+                    if !xpdrFailed && (values[.transponderLight] ?? 0) >= 0.5 {
                         Text("R").font(.caption.bold()).foregroundStyle(.green)
                     }
-                    Text(GTX345Logic.modeLabel(mode))
+                    Text(xpdrFailed ? "FAIL" : GTX345Logic.modeLabel(mode))
                         .font(.caption.bold())
-                        .foregroundStyle(mode == 3 ? .green : .white)
+                        .foregroundStyle(xpdrFailed ? .red : (mode == 3 ? .green : .white))
                 }
                 Text(squawkText)
                     .font((tight ? Font.title : Font.largeTitle).monospacedDigit().bold())
-                    .foregroundStyle(entryActive ? .cyan : .green)
+                    .foregroundStyle(xpdrFailed ? .red : (entryActive ? .cyan : .green))
                     .lineLimit(1).minimumScaleFactor(0.6)
                 Text(pressureAltText)
                     .font(.caption.monospacedDigit()).foregroundStyle(.cyan)
@@ -285,7 +293,9 @@ struct GTX345Panel: View {
         case (.alt, "Density Alt"):
             let sat = values[.airTemp] ?? 15
             let pa = pressureAltitude
-            return String(format: "DA %.0f  SAT %.0f°", pa + (sat - 15) * 120, sat)
+            let isa = 15.0 - 0.0019812 * pa
+            let da = pa + (sat - isa) * 120.0
+            return String(format: "DA %.0f  SAT %.0f°", da, sat)
         case (.alt, _):
             if altMonitorOn, let ref = altMonitorRef, let alt = values[.altitude] {
                 return String(format: "%@  Δ%.0f", "ON", alt - ref)
@@ -294,7 +304,7 @@ struct GTX345Panel: View {
         case (.sys, "Bluetooth"): return bluetoothOn ? "ON" : "OFF"
         case (.sys, "Backlight"): return "\(backlight)%"
         case (.sys, "Audio"): return audioOn ? "ON" : "OFF"
-        case (.sys, _): return isLive ? "RECEIVING" : "NO DATA"
+        case (.sys, _): return xpdrFailed ? "FAIL" : (isLive ? "RECEIVING" : "NO DATA")
         }
     }
 
@@ -574,8 +584,10 @@ struct GTX345RemotePad: View {
     @Binding var typed: String
     @State private var clrHold = HoldPressLatch()
 
+    private var xpdrFailed: Bool { (values[.failXpndr] ?? 0) >= 6 }
+
     private var identLit: Bool {
-        (values[.transponderIdent] ?? 0) >= 1 || (identUntil.map { Date() < $0 } ?? false)
+        !xpdrFailed && ((values[.transponderIdent] ?? 0) >= 1 || (identUntil.map { Date() < $0 } ?? false))
     }
     private var mode: Int { Int(values[.transponderMode] ?? -1) }
     private var squawk: String { values[.squawk].map { String(format: "%04.0f", $0) } ?? "----" }
@@ -583,16 +595,17 @@ struct GTX345RemotePad: View {
     var body: some View {
         VStack(spacing: 6) {
             HStack {
-                Text(typed.isEmpty ? squawk : typed + String(repeating: "_", count: 4 - typed.count))
-                    .font(.system(size: 32, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                Text(xpdrFailed ? "NO TX" : (typed.isEmpty ? squawk : typed + String(repeating: "_", count: 4 - typed.count)))
+                    .font(.system(size: 32, weight: .bold).monospacedDigit())
+                    .foregroundStyle(xpdrFailed ? .red : .cyan)
                     .lineLimit(1).minimumScaleFactor(0.6)
                 Spacer()
                 if identLit {
                     Text("IDENT").font(.caption.bold()).foregroundStyle(.yellow)
                 }
-                Text(GTX345Logic.modeLabel(mode))
+                Text(xpdrFailed ? "FAIL" : GTX345Logic.modeLabel(mode))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(mode == 3 ? .green : .white)
+                    .foregroundStyle(xpdrFailed ? .red : (mode == 3 ? .green : .white))
             }
             .padding(.horizontal, 8)
             HStack(spacing: 6) {
@@ -635,7 +648,7 @@ struct GTX345RemotePad: View {
                 .foregroundStyle(lit ? .black : .white)
                 .frame(maxWidth: .infinity, minHeight: 28)
                 .background(lit ? Color.green : Color.black, in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.4), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
         .disabled(!isLive)

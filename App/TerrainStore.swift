@@ -18,6 +18,7 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
     @MainActor @Published private(set) var revision = 0
     @MainActor @Published private(set) var cachedTileCount = 0
     @MainActor @Published private(set) var isDownloading = false
+    @MainActor @Published private(set) var lastError: String?
 
     private let zoom = 10 // ~150m/px, ~21 NM per tile, ~40 KB PNG
     private let lock = NSLock()
@@ -104,14 +105,42 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
         for key in keys { requestTile(key, keep: false) }
     }
 
+    /// Acquires `lock` once to return a copy-on-write snapshot of all currently loaded elevation tiles.
+    func snapshotTiles() -> [TileKey: [Float]] {
+        lock.withLock { tiles }
+    }
+
+    /// Bilinearly interpolated elevation in meters MSL from a pre-snapshotted tile map (lock-free).
+    nonisolated private static func sample(lat: Double, lon: Double, zoom: Int, tiles: [TileKey: [Float]]) -> Double? {
+        let coord = tileXY(lat: lat, lon: lon, z: zoom)
+        let key = TileKey(z: zoom, x: coord.x, y: coord.y)
+        guard let grid = tiles[key], grid.count == 65536 else { return nil }
+
+        let px = max(0.0, min(255.0, coord.fx * 255.0))
+        let py = max(0.0, min(255.0, coord.fy * 255.0))
+        let x0 = Int(px), y0 = Int(py)
+        let x1 = min(255, x0 + 1), y1 = min(255, y0 + 1)
+        let tx = Double(px - Double(x0)), ty = Double(py - Double(y0))
+
+        let e00 = Double(grid[y0 * 256 + x0])
+        let e10 = Double(grid[y0 * 256 + x1])
+        let e01 = Double(grid[y1 * 256 + x0])
+        let e11 = Double(grid[y1 * 256 + x1])
+        let top = e00 + (e10 - e00) * tx
+        let bot = e01 + (e11 - e01) * tx
+        return top + (bot - top) * ty
+    }
+
+    /// Lock-free elevation lookup against a snapshot returned by `snapshotTiles()`.
+    func elevationMeters(lat: Double, lon: Double, in snapshot: [TileKey: [Float]]) -> Float? {
+        Self.sample(lat: lat, lon: lon, zoom: zoom, tiles: snapshot).map(Float.init)
+    }
+
     /// Bilinearly interpolated elevation in meters MSL, or nil if the tile isn't loaded yet.
     func elevationMeters(lat: Double, lon: Double) -> Float? {
         let coord = Self.tileXY(lat: lat, lon: lon, z: zoom)
         let key = TileKey(z: zoom, x: coord.x, y: coord.y)
-
-        lock.lock()
-        let grid = tiles[key]
-        lock.unlock()
+        let grid = lock.withLock { tiles[key] }
         guard let grid, grid.count == 65536 else { return nil }
 
         let px = max(0.0, min(255.0, coord.fx * 255.0))
@@ -129,13 +158,17 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
         return top + (bot - top) * ty
     }
 
-    func hasTile(at point: GeoPoint) -> Bool {
-        let c = Self.tileXY(lat: point.lat, lon: point.lon, z: zoom)
-        let key = TileKey(z: zoom, x: c.x, y: c.y)
-        lock.lock()
-        let ok = tiles[key] != nil
-        lock.unlock()
-        return ok
+    /// Clears backoff for previously failed tiles and retries downloading them immediately.
+    func retryFailedTiles() {
+        let keys: [TileKey] = lock.withLock {
+            let failed = Array(failedAt.keys)
+            failedAt.removeAll()
+            return failed
+        }
+        Task { @MainActor in self.lastError = nil }
+        for key in keys {
+            requestTile(key, keep: true)
+        }
     }
 
     // MARK: - Async Fetch & Decode
@@ -163,15 +196,24 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
             let fileURL = self.cacheDir.appendingPathComponent("\(key.z)_\(key.x)_\(key.y).png")
             var pngData = try? Data(contentsOf: fileURL)
             var downloaded = false
+            var fetchError: String?
 
             if pngData == nil {
                 await MainActor.run { self.isDownloading = true }
                 if let url = URL(string: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/\(key.z)/\(key.x)/\(key.y).png") {
-                    if let (data, resp) = try? await self.session.data(from: url),
-                       (resp as? HTTPURLResponse)?.statusCode == 200 {
-                        pngData = data
-                        downloaded = true
-                        try? data.write(to: fileURL, options: .atomic)
+                    do {
+                        let (data, resp) = try await self.session.data(from: url)
+                        if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                            pngData = data
+                            downloaded = true
+                            try? data.write(to: fileURL, options: .atomic)
+                        } else if let http = resp as? HTTPURLResponse {
+                            fetchError = "DEM HTTP \(http.statusCode)"
+                        } else {
+                            fetchError = "DEM download failed"
+                        }
+                    } catch {
+                        fetchError = "DEM offline"
                     }
                 }
             }
@@ -190,7 +232,7 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
                 return
             }
             if let pngData, let grid = Self.decodeTerrariumPNG(pngData) {
-                let stillBusy = self.lock.withLock { () -> Bool in
+                let (stillBusy, hasFailures) = self.lock.withLock { () -> (Bool, Bool) in
                     self.tiles[key] = grid
                     self.inFlight.remove(key)
                     self.wanted.remove(key)
@@ -203,21 +245,26 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
                             self.lastUsed[old] = nil
                         }
                     }
-                    return !self.inFlight.isEmpty
+                    return (!self.inFlight.isEmpty, !self.failedAt.isEmpty)
                 }
                 await MainActor.run {
                     self.revision &+= 1
                     if wasDownloaded { self.cachedTileCount += 1 }
+                    if !hasFailures { self.lastError = nil }
                     self.isDownloading = stillBusy
                 }
             } else {
+                let errMsg = fetchError ?? "DEM decode failed"
                 let stillBusy = self.lock.withLock { () -> Bool in
                     self.inFlight.remove(key)
                     self.wanted.remove(key)
                     self.failedAt[key] = Date()
                     return !self.inFlight.isEmpty
                 }
-                await MainActor.run { self.isDownloading = stillBusy }
+                await MainActor.run {
+                    self.lastError = errMsg
+                    self.isDownloading = stillBusy
+                }
             }
         }
     }
@@ -301,6 +348,7 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
             coords[i] = shaped * maxMeters
         }
 
+        let tileSnapshot = snapshotTiles()
         var heights = [Float](repeating: .nan, count: gridCount * gridCount)
         var anyReal = false
         var sumReal: Double = 0
@@ -313,10 +361,10 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
             for col in 0..<gridCount {
                 let eastM = coords[col]
                 let lon = anchor.lon + eastM / metersPerDegLon
-                if let h = elevationMeters(lat: lat, lon: lon) {
-                    heights[base + col] = h
+                if let h = Self.sample(lat: lat, lon: lon, zoom: zoom, tiles: tileSnapshot) {
+                    heights[base + col] = Float(h)
                     anyReal = true
-                    sumReal += Double(h)
+                    sumReal += h
                     countReal += 1
                 }
             }
@@ -325,8 +373,8 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
         // Fill missing/still-downloading tiles with local anchor or mean ground elevation
         // (never 0 m sea level) so unloaded tiles don't render as a vertical blue water wall.
         let fallbackElev: Float = {
-            if let anchorElev = elevationMeters(lat: anchor.lat, lon: anchor.lon) {
-                return max(5.0, anchorElev)
+            if let anchorElev = Self.sample(lat: anchor.lat, lon: anchor.lon, zoom: zoom, tiles: tileSnapshot) {
+                return max(5.0, Float(anchorElev))
             }
             if countReal > 0 {
                 return max(5.0, Float(sumReal / Double(countReal)))
@@ -403,6 +451,7 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
         let cosR = cos(rotRad), sinR = sin(rotRad)
         let cosLat = max(cos(center.lat.radians), 0.2)
 
+        let tileSnapshot = snapshotTiles()
         var maxElevFt = -1000.0
         var hasData = false
         var alert = TAWSAlert.none
@@ -416,9 +465,9 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
                 let lat = center.lat + northNM / 60.0
                 let lon = center.lon + eastNM / (60.0 * cosLat)
 
-                guard let elevM = elevationMeters(lat: lat, lon: lon) else { continue }
+                guard let elevM = Self.sample(lat: lat, lon: lon, zoom: zoom, tiles: tileSnapshot) else { continue }
                 hasData = true
-                let elevFt = Double(elevM) * 3.28084
+                let elevFt = elevM * 3.28084
                 if elevFt > maxElevFt { maxElevFt = elevFt }
 
                 let relFt = elevFt - aircraftAltFt // positive = above aircraft

@@ -29,7 +29,7 @@ extension XPlaneLink {
             if !isOn(.vsMode, 2) { press(.verticalSpeed) }
             set(.selectedVerticalSpeed, to: 0)
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 75_000_000)
+                try? await Task.sleep(for: .milliseconds(75))
                 guard let self, self.lvlActive else { return }
                 self.set(.selectedVerticalSpeed, to: 0)
             }
@@ -54,9 +54,10 @@ extension XPlaneLink {
         if isOn(.vsMode, 2), let rate = values[.selectedVerticalSpeed] {
             set(.selectedVerticalSpeed, to: Self.clampVS(rate + direction * 100))
         } else if isOn(.speedMode, 2), let speed = values[.selectedAirspeed] {
-            let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? 204) : 204.0
+            let profile = AircraftProfile.current
+            let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? profile.vne) : profile.vne
             // Nose up means fly slower.
-            set(.selectedAirspeed, to: Self.clampIAS(speed - direction, vne: vne))
+            set(.selectedAirspeed, to: Self.clampIAS(speed - direction, vne: vne, minKt: profile.uspMinKt))
         } else if isOn(.altitudeMode, 2) {
             let cur = values[.altitudeHoldFt] ?? values[.altitude] ?? 0
             let base = altHoldBaseFt ?? cur
@@ -95,7 +96,7 @@ extension XPlaneLink {
         // On Live X-Plane 12, CMND vertical_speed can reset vvi_dial_fpm on the same frame.
         if !isBench {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 75_000_000)
+                try? await Task.sleep(for: .milliseconds(75))
                 self?.set(.selectedVerticalSpeed, to: targetVS)
             }
         }
@@ -107,7 +108,9 @@ extension XPlaneLink {
     /// Engages IAS (FLC) mode synced to current airspeed.
     func engageIASMode() {
         if !isOn(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
-            set(.selectedAirspeed, to: Self.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
+            let profile = AircraftProfile.current
+            let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? profile.vne) : profile.vne
+            set(.selectedAirspeed, to: Self.clampIAS(ias.rounded(), vne: vne, minKt: profile.uspMinKt))
         }
         press(.indicatedAirspeed)
     }
@@ -213,10 +216,7 @@ struct CockpitCommands: Commands {
                 link.engageVSAtCurrentRate()
             },
             Shortcut(menu: "Autopilot", title: "IAS", key: "i", keyLabel: "i", shift: false) {
-                if !link.isOn(.speedMode, 2), let ias = link.values[.airspeed], ias > 40 {
-                    link.set(.selectedAirspeed, to: XPlaneLink.clampIAS(ias.rounded(), vne: link.values[.vne] ?? 204))
-                }
-                link.press(.indicatedAirspeed)
+                link.engageIASMode()
             },
             Shortcut(menu: "Autopilot", title: "VNAV", key: "b", keyLabel: "b", shift: false) { navigator.toggleVNAV() },
             Shortcut(menu: "Autopilot", title: "TO/GA (Go-Around)", key: "o", keyLabel: "o", shift: false) { link.press(.goAround) },

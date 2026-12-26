@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build & Test (iOS Simulator)
         run: |
           SIM_ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; sims=[s for r,l in d.items() if 'iOS' in r for s in l if s.get('isAvailable')]; ipad=[s for s in sims if 'iPad' in s['name']]; print((ipad or sims)[0]['udid'])")
@@ -26,7 +26,7 @@ jobs:
         runner: [macos-26, xcode-27]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Release build with the newest Xcode on this machine
         run: |
           XCODE=$(ls -d /Applications/Xcode_*.app | grep -E '/Xcode_[0-9.]+\.app$' | sort -V | tail -1)

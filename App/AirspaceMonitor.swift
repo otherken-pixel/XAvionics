@@ -26,7 +26,7 @@ enum AirspaceMonitor {
             let floor = space.floorFtMSL(fieldElevationFt: fieldElevationFt)
             let ceiling = space.ceilingFtMSL(fieldElevationFt: fieldElevationFt)
             guard altitudeFt >= floor && altitudeFt <= ceiling else { return false }
-            return contains(point: position, polygon: space.corners)
+            return position.isInside(polygon: space.corners)
         }
     }
 
@@ -90,20 +90,7 @@ enum AirspaceMonitor {
     }
 
     static func contains(point: GeoPoint, polygon: [GeoPoint]) -> Bool {
-        guard polygon.count >= 3 else { return false }
-        var inside = false
-        let x = point.lon
-        let y = point.lat
-        var j = polygon.count - 1
-        for i in 0..<polygon.count {
-            let yi = polygon[i].lat, xi = polygon[i].lon
-            let yj = polygon[j].lat, xj = polygon[j].lon
-            let intersect = ((yi > y) != (yj > y)) &&
-                (x < (xj - xi) * (y - yi) / ((yj - yi) == 0 ? 1e-9 : (yj - yi)) + xi)
-            if intersect { inside.toggle() }
-            j = i
-        }
-        return inside
+        point.isInside(polygon: polygon)
     }
 }
 
@@ -203,17 +190,6 @@ enum CTAFCallGrader {
             matchedElements: matched,
             missedElements: missed
         )
-    }
-
-    /// Generates an optional simulated CTAF traffic announcement (clearly NOT a controller, Spec 3.5).
-    static func simulatedTrafficCall(airportName: String, runway: String) -> String {
-        let rwy = ReadbackItem.displayRunway(runway)
-        let samples = [
-            "\(airportName) traffic, Skyhawk 514 Juliet Bravo, left downwind runway \(rwy), full stop, \(airportName).",
-            "\(airportName) traffic, Warrior 829 Mike Tango, turning left base runway \(rwy), touch-and-go, \(airportName).",
-            "\(airportName) traffic, Bonanza 312 Victor Alpha, clear of runway \(rwy), taxiing to the ramp, \(airportName)."
-        ]
-        return samples.randomElement() ?? samples[0]
     }
 }
 

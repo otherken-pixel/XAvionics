@@ -71,8 +71,6 @@ struct PFDView: View {
     @State private var prevSpeed: Double?
     @State private var prevSpeedTime: Date?
     @State var speedTrend: Double = 0
-    @State private var lastLatActive: String?
-    @State private var lastVertActive: String?
     @State var latCaptureAt: Date = .distantPast
     @State var vertCaptureAt: Date = .distantPast
     @EnvironmentObject var alerts: AuralAlerts
@@ -166,7 +164,7 @@ struct PFDView: View {
             if showAdvisories { advisoriesOverlay }
             if let activePad = keypad { keypadOverlay(activePad) }
         }
-        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .overlay { Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false) }
         .overlay(alignment: .bottomTrailing) {
             Color.clear
                 .frame(width: 44, height: 44)
@@ -212,7 +210,7 @@ struct PFDView: View {
         .padding(16)
         .frame(maxWidth: 420, maxHeight: 280)
         .background(Color(white: 0.08).opacity(0.96), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.yellow.opacity(0.5), lineWidth: 1))
+        .overlay { RoundedRectangle(cornerRadius: 12).stroke(Color.yellow.opacity(0.5), lineWidth: 1) }
         .padding()
     }
 

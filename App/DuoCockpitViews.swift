@@ -13,28 +13,30 @@ struct CompactGFC500Bar: View {
     let isLive: Bool
     var identUntil: Date? = nil
     var gfc: GFC500Status = GFC500Status()
+    var toggleESP: () -> Void = {}
+    var setESPInterrupted: (Bool) -> Void = { _ in }
     var toggleVFR: () -> Void = {}
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
 
-    @State private var wheelClicks = 0
+    @State private var apDiscHoldStart: Date?
     @State private var showRadioDrawer = false
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
+    private var actions: GFC500Actions {
+        GFC500Actions(
+            values: values,
+            isLive: isLive,
+            gfc: gfc,
+            set: set,
+            press: press,
+            levelAction: level,
+            nudgeAction: nudge
+        )
+    }
+
     private func on(_ ref: DataRef, _ level: Double = 1) -> Bool {
-        isLive && (values[ref] ?? 0) >= level
-    }
-
-    private func turnHeading(_ delta: Double) {
-        guard let bug = values[.headingBug] else { return }
-        set(.headingBug, (bug.rounded() + delta + 360).truncatingRemainder(dividingBy: 360))
-        CockpitHaptics.knobDetent(coarse: abs(delta) >= 10)
-    }
-
-    private func turnAlt(_ delta: Double) {
-        guard let sel = values[.selectedAltitude] else { return }
-        set(.selectedAltitude, max(0, (sel / 100).rounded() * 100 + delta))
-        CockpitHaptics.knobDetent(coarse: abs(delta) >= 1000)
+        actions.isOn(ref, level)
     }
 
     private var targetText: String {
@@ -75,11 +77,15 @@ struct CompactGFC500Bar: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(white: 0.24), lineWidth: 1))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12).stroke(Color(white: 0.24), lineWidth: 1)
+            }
         }
         .foregroundStyle(.white)
         .disabled(!isLive)
-        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .overlay {
+            Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false)
+        }
         .sheet(isPresented: $showRadioDrawer) {
             radioTransponderSheet
         }
@@ -95,9 +101,9 @@ struct CompactGFC500Bar: View {
                     miniRotary(
                         title: "HDG",
                         value: values[.headingBug].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---",
-                        sync: { if let h = values[.heading] { set(.headingBug, h.rounded()); CockpitHaptics.modeEngage() } },
-                        coarse: { turnHeading($0 * 10) },
-                        fine: { turnHeading($0) }
+                        sync: { actions.syncHeading(haptics: true) },
+                        coarse: { actions.stepHeading($0 * 10, haptics: true) },
+                        fine: { actions.stepHeading($0, haptics: true) }
                     )
                     HStack(spacing: 5) {
                         apKey("HDG", lit: on(.headingMode, 2)) { press(.heading) }
@@ -119,7 +125,7 @@ struct CompactGFC500Bar: View {
                         apKey("YD", lit: on(.yawDamper)) { press(.yawDamper) }
                         Button {
                             CockpitHaptics.modeEngage()
-                            level()
+                            actions.level()
                         } label: {
                             VStack(spacing: 3) {
                                 Capsule().fill(gfc.lvlAnnunciatorLit ? .green : .white.opacity(0.65))
@@ -135,42 +141,25 @@ struct CompactGFC500Bar: View {
                 .frame(width: 146)
 
                 // Center: Draggable vertical pitch wheel
-                compactPitchWheel
+                GFCPitchWheel(compact: true, nudge: { actions.pitchNudge($0) })
 
                 // Right block: ALT SEL rotary + ALT/VS/VNAV/IAS
                 VStack(spacing: 5) {
                     miniRotary(
                         title: "ALT SEL",
                         value: values[.selectedAltitude].map { String(format: "%.0f ft", $0) } ?? "---",
-                        sync: { if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100); CockpitHaptics.modeEngage() } },
-                        coarse: { turnAlt($0 * 1000) },
-                        fine: { turnAlt($0 * 100) }
+                        sync: { actions.syncAltitude(haptics: true) },
+                        coarse: { actions.stepAltitude($0 * 1000, haptics: true) },
+                        fine: { actions.stepAltitude($0 * 100, haptics: true) }
                     )
                     HStack(spacing: 5) {
                         apKey("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
-                        apKey("VS", lit: on(.vsMode, 2)) {
-                            let wasVS = on(.vsMode, 2)
-                            press(.verticalSpeed)
-                            if !wasVS {
-                                let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
-                                let targetVS = XPlaneLink.clampVS(curVS)
-                                set(.selectedVerticalSpeed, targetVS)
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 75_000_000)
-                                    set(.selectedVerticalSpeed, targetVS)
-                                }
-                            }
-                        }
+                        apKey("VS", lit: on(.vsMode, 2)) { actions.engageVS() }
                         apKey("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
                               armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
                             navigator.toggleVNAV()
                         }
-                        apKey("IAS", lit: on(.speedMode, 2)) {
-                            if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
-                                set(.selectedAirspeed, XPlaneLink.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
-                            }
-                            press(.indicatedAirspeed)
-                        }
+                        apKey("IAS", lit: on(.speedMode, 2)) { actions.engageIAS() }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -178,16 +167,7 @@ struct CompactGFC500Bar: View {
 
             // Bottom Yoke + Transponder + Audio Quick Strip
             HStack(spacing: 8) {
-                Button {
-                    CockpitHaptics.modeEngage()
-                    press(.apDisconnect)
-                } label: {
-                    Text("AP DISC")
-                        .font(.caption.bold())
-                        .frame(width: 84, height: 34)
-                        .background(Color(red: 0.72, green: 0.12, blue: 0.12), in: RoundedRectangle(cornerRadius: 7))
-                }
-                .buttonStyle(.plain)
+                apDiscButton(width: 90)
 
                 smallPill("GA", lit: on(.togaStatus)) { press(.goAround) }
                 smallPill(atc.isListeningMic ? "TX" : "PTT", lit: atc.isListeningMic, accent: .red) {
@@ -199,6 +179,8 @@ struct CompactGFC500Bar: View {
                 Text(targetText)
                     .font(.subheadline.bold().monospacedDigit()).foregroundStyle(.cyan)
                     .lineLimit(1).minimumScaleFactor(0.75)
+
+                statusAnnunciatorPills
 
                 Spacer()
 
@@ -214,9 +196,11 @@ struct CompactGFC500Bar: View {
                         Text("· AUDIO").font(.caption2.bold()).foregroundStyle(.cyan)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 34)
+                    .frame(minHeight: 44)
                     .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(white: 0.32), lineWidth: 1))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7).stroke(Color(white: 0.32), lineWidth: 1)
+                    }
                 }
                 .buttonStyle(.plain)
 
@@ -235,13 +219,18 @@ struct CompactGFC500Bar: View {
                     Spacer()
                     Text(targetText).font(.subheadline.bold().monospacedDigit()).foregroundStyle(.cyan)
                 }
+                if hasStatusAnnunciators {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        statusAnnunciatorPills
+                    }
+                }
                 HStack(spacing: 6) {
                     apKey("AP", lit: on(.autopilot), engage: true) { press(.autopilot) }
                     apKey("FD", lit: on(.director)) { if !on(.autopilot) { press(.flightDirector) } }
                     apKey("YD", lit: on(.yawDamper)) { press(.yawDamper) }
                     Button {
                         CockpitHaptics.modeEngage()
-                        level()
+                        actions.level()
                     } label: {
                         VStack(spacing: 3) {
                             Capsule().fill(gfc.lvlAnnunciatorLit ? .green : .white.opacity(0.65))
@@ -262,54 +251,38 @@ struct CompactGFC500Bar: View {
                 }
                 HStack(spacing: 6) {
                     apKey("ALT", lit: on(.altitudeMode, 2), armed: values[.altitudeMode] == 1) { press(.altitude) }
-                    apKey("VS", lit: on(.vsMode, 2)) {
-                        let wasVS = on(.vsMode, 2)
-                        press(.verticalSpeed)
-                        if !wasVS, let vs = values[.verticalSpeed] {
-                            set(.selectedVerticalSpeed, XPlaneLink.clampVS((vs / 100).rounded() * 100))
-                        }
-                    }
+                    apKey("VS", lit: on(.vsMode, 2)) { actions.engageVS() }
                     apKey("VNAV", lit: navigator.vnavCoupled || navigator.vnavAltCaptured != nil,
                           armed: navigator.vnavArmed && !navigator.vnavCoupled && navigator.vnavAltCaptured == nil) {
                         navigator.toggleVNAV()
                     }
-                    apKey("IAS", lit: on(.speedMode, 2)) {
-                        if !on(.speedMode, 2), let ias = values[.airspeed], ias > 40 {
-                            set(.selectedAirspeed, XPlaneLink.clampIAS(ias.rounded(), vne: values[.vne] ?? 204))
-                        }
-                        press(.indicatedAirspeed)
-                    }
+                    apKey("IAS", lit: on(.speedMode, 2)) { actions.engageIAS() }
                 }
                 HStack(spacing: 8) {
                     VStack(spacing: 6) {
                         miniRotary(
                             title: "HDG",
                             value: values[.headingBug].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---",
-                            sync: { if let h = values[.heading] { set(.headingBug, h.rounded()); CockpitHaptics.modeEngage() } },
-                            coarse: { turnHeading($0 * 10) },
-                            fine: { turnHeading($0) }
+                            sync: { actions.syncHeading(haptics: true) },
+                            coarse: { actions.stepHeading($0 * 10, haptics: true) },
+                            fine: { actions.stepHeading($0, haptics: true) }
                         )
                         miniRotary(
                             title: "ALT SEL",
                             value: values[.selectedAltitude].map { String(format: "%.0f", $0) } ?? "---",
-                            sync: { if let a = values[.altitude] { set(.selectedAltitude, (a / 100).rounded() * 100); CockpitHaptics.modeEngage() } },
-                            coarse: { turnAlt($0 * 1000) },
-                            fine: { turnAlt($0 * 100) }
+                            sync: { actions.syncAltitude(haptics: true) },
+                            coarse: { actions.stepAltitude($0 * 1000, haptics: true) },
+                            fine: { actions.stepAltitude($0 * 100, haptics: true) }
                         )
                     }
-                    compactPitchWheel
+                    GFCPitchWheel(compact: true, nudge: { actions.pitchNudge($0) })
                 }
                 HStack(spacing: 6) {
-                    Button {
-                        CockpitHaptics.modeEngage()
-                        press(.apDisconnect)
-                    } label: {
-                        Text("AP DISC").font(.subheadline.bold())
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Color(red: 0.72, green: 0.12, blue: 0.12), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .buttonStyle(.plain)
+                    apDiscButton(width: nil)
                     smallPill("GA", lit: on(.togaStatus)) { press(.goAround) }
+                    smallPill(atc.isListeningMic ? "TX" : "PTT", lit: atc.isListeningMic, accent: .red) {
+                        atc.handlePTTPress()
+                    }
                     smallPill("IDNT", lit: identLit, accent: .yellow) { press(.ident) }
                     smallPill("XPDR/AUD", lit: false, accent: .cyan) { showRadioDrawer = true }
                 }
@@ -320,42 +293,85 @@ struct CompactGFC500Bar: View {
 
     // MARK: - Subcomponents
 
-    private var compactPitchWheel: some View {
-        VStack(spacing: 3) {
-            Button { nudge(-1); CockpitHaptics.knobDetent() } label: {
-                Text("DN ▲").font(.system(size: 10, weight: .bold))
-                    .frame(width: 60, height: 24)
-                    .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.plain)
-
-            VStack(spacing: 3) {
-                ForEach(0..<4, id: \.self) { _ in
-                    Capsule().fill(Color(white: 0.48)).frame(width: 38, height: 3)
+    private func apDiscButton(width: CGFloat?) -> some View {
+        Text(apDiscHoldStart != nil ? "HOLD 5s" : "AP DISC")
+            .font(width == nil ? .subheadline.bold() : .caption.bold())
+            .foregroundStyle(.white)
+            .frame(maxWidth: width == nil ? .infinity : nil, minHeight: 44)
+            .frame(width: width)
+            .background(apDiscHoldStart != nil ? Color.orange : Color(red: 0.72, green: 0.12, blue: 0.12),
+                        in: RoundedRectangle(cornerRadius: width == nil ? 8 : 7))
+            .contentShape(RoundedRectangle(cornerRadius: width == nil ? 8 : 7))
+            .accessibilityAddTraits(.isButton)
+            .onLongPressGesture(minimumDuration: 5.0, perform: {
+                apDiscHoldStart = nil
+                setESPInterrupted(false)
+                if gfc.espEnabled {
+                    toggleESP()
+                    CockpitAudio.shared.playChime()
                 }
-            }
-            .frame(width: 60, height: 40)
-            .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.gray.opacity(0.6), lineWidth: 1))
-            .gesture(DragGesture(minimumDistance: 5)
-                .onChanged { drag in
-                    let total = Int(drag.translation.height / 13)
-                    let clicks = total - wheelClicks
-                    if clicks != 0 {
-                        wheelClicks = total
-                        nudge(Double(clicks))
-                        CockpitHaptics.knobDetent()
-                    }
+            }, onPressingChanged: { pressing in
+                if pressing {
+                    apDiscHoldStart = Date()
+                    CockpitHaptics.modeEngage()
+                    press(.apDisconnect)
+                    setESPInterrupted(true)
+                } else {
+                    apDiscHoldStart = nil
+                    setESPInterrupted(false)
                 }
-                .onEnded { _ in wheelClicks = 0 })
+            })
+    }
 
-            Button { nudge(1); CockpitHaptics.knobDetent() } label: {
-                Text("UP ▼").font(.system(size: 10, weight: .bold))
-                    .frame(width: 60, height: 24)
-                    .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 6))
+    private var xpdrFailed: Bool {
+        (values[.failXpndr] ?? 0) >= 6
+    }
+
+    private var hasStatusAnnunciators: Bool {
+        gfc.pftFailed || gfc.pftActive || gfc.minSpdActive || gfc.maxSpdActive
+            || gfc.espActiveReason != nil || !gfc.espEnabled || gfc.espInterrupted
+            || gfc.apDisconnected != nil || gfc.ydDisconnected != nil || xpdrFailed
+    }
+
+    private var statusAnnunciatorPills: some View {
+        HStack(spacing: 4) {
+            if gfc.pftFailed {
+                statusBadge("PFT FAIL", bg: .red, fg: .white)
+            } else if gfc.pftActive {
+                statusBadge("PFT", bg: .white, fg: .black)
             }
-            .buttonStyle(.plain)
+            if gfc.minSpdActive {
+                statusBadge("MINSPD", bg: .orange, fg: .black)
+            }
+            if gfc.maxSpdActive {
+                statusBadge("MAXSPD", bg: .orange, fg: .black)
+            }
+            if let reason = gfc.espActiveReason {
+                statusBadge("ESP \(reason)", bg: .green, fg: .black)
+            } else if gfc.espInterrupted {
+                statusBadge("ESP INT", bg: .orange, fg: .black)
+            } else if !gfc.espEnabled {
+                statusBadge("ESP OFF", bg: .orange, fg: .black)
+            }
+            if gfc.apDisconnected != nil {
+                statusBadge("AP DISC", bg: gfc.apAbnormalDisconnect ? .red : .orange, fg: gfc.apAbnormalDisconnect ? .white : .black)
+            }
+            if gfc.ydDisconnected != nil {
+                statusBadge("YD DISC", bg: gfc.ydAbnormalDisconnect ? .red : .orange, fg: gfc.ydAbnormalDisconnect ? .white : .black)
+            }
+            if xpdrFailed {
+                statusBadge("XPDR FAIL", bg: .red, fg: .white)
+            }
         }
+    }
+
+    private func statusBadge(_ text: String, bg: Color, fg: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(bg, in: RoundedRectangle(cornerRadius: 4))
     }
 
     private func miniRotary(title: String, value: String,
@@ -370,7 +386,7 @@ struct CompactGFC500Bar: View {
                 Text(value).font(.subheadline.bold().monospacedDigit()).foregroundStyle(.cyan)
                     .lineLimit(1).minimumScaleFactor(0.75)
             }
-            .frame(maxWidth: .infinity, minHeight: 42)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
             .onTapGesture(perform: sync)
@@ -382,7 +398,7 @@ struct CompactGFC500Bar: View {
     private func stepBtn(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title).font(.subheadline.bold())
-                .frame(width: 36, height: 42)
+                .frame(width: 36, height: 44)
                 .background(Color(white: 0.21), in: RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -413,7 +429,7 @@ struct CompactGFC500Bar: View {
             Text(title).font(.caption.bold())
                 .foregroundStyle(lit ? .black : .white)
                 .padding(.horizontal, 10)
-                .frame(height: 34)
+                .frame(minHeight: 44)
                 .background(lit ? accent : Color(white: 0.22), in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
@@ -494,6 +510,8 @@ struct DuoStackView<GTN: View>: View {
                     isLive: telemetry.isLive,
                     identUntil: telemetry.identUntil,
                     gfc: telemetry.gfcStatus,
+                    toggleESP: { link.toggleESP() },
+                    setESPInterrupted: { link.setESPInterrupted($0) },
                     toggleVFR: { link.toggleVFRSquawk() },
                     set: { link.set($0, to: $1) },
                     press: { link.press($0) }
@@ -737,8 +755,10 @@ struct CoverQuickSwitcherView<GI275: View, GFC: View, PFD: View, MFD: View>: Vie
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .background(selectedTab == tab ? Color.cyan.opacity(0.16) : Color(white: 0.13),
                                     in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .stroke(selectedTab == tab ? Color.cyan.opacity(0.7) : Color.clear, lineWidth: 1))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(selectedTab == tab ? Color.cyan.opacity(0.7) : Color.clear, lineWidth: 1)
+                        }
                     }
                     .buttonStyle(.plain)
                 }

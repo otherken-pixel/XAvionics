@@ -25,8 +25,12 @@ final class ConnextBridge: ObservableObject {
             if wifiBridgeEnabled { startHTTPListener(preferredPort: 8765) } else { stopHTTPListener() }
         }
     }
-    /// Part of the address in the QR code; requests without it are refused.
-    private let accessCode = PairingCode.stored(under: "connextAccessCode")
+    /// Ephemeral, rotatable token embedded in the QR code fragment; requests without it are refused.
+    @Published private(set) var accessCode = PairingCode.generate()
+
+    func rotateAccessCode() {
+        accessCode = PairingCode.generate()
+    }
 
     @Published var watchClipboard: Bool {
         didSet { UserDefaults.standard.set(watchClipboard, forKey: "connextClipboardWatch") }
@@ -43,24 +47,31 @@ final class ConnextBridge: ObservableObject {
 
     var bridgeURLString: String? {
         guard isListening, let ip = localIP else { return nil }
-        return "http://\(ip):\(listenPort)/?k=\(accessCode)"
+        return "http://\(ip):\(listenPort)/#k=\(accessCode)"
     }
+
+    private static let maxHTTPConnections = 8
+    private static let maxHTTPBodyBytes = 512_000
 
     private weak var navigator: Navigator?
     private weak var link: XPlaneLink?
     private var listener: NWListener?
     private let networkQueue = DispatchQueue(label: "com.xplaneavionics.connext", qos: .utility)
+    nonisolated(unsafe) private var activeHTTPConnections = 0
 
     private var clipboardTimer: Timer?
     private var lastChangeCount = UIPasteboard.general.changeCount
     private var ignoredClipboardText: String?
 
     private var gdl90Timer: Timer?
-    private var gdl90Socket: Int32 = -1
+    nonisolated(unsafe) private var gdl90Socket: Int32 = -1
     private var gdl90TickCount = 0
+    nonisolated(unsafe) private var pendingGDL90Packets = 0
+    nonisolated(unsafe) private var lastGDL90PublishedAt: CFAbsoluteTime = 0
 
     init() {
         let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "connextAccessCode")
         if defaults.object(forKey: "connextClipboardWatch") == nil {
             // Default ON on Mac (Universal Clipboard from iPhone ForeFlight), OFF on iPad to avoid iOS paste prompts.
             watchClipboard = ProcessInfo.processInfo.isiOSAppOnMac
@@ -87,7 +98,9 @@ final class ConnextBridge: ObservableObject {
         clipboardTimer = nil
         gdl90Timer?.invalidate()
         gdl90Timer = nil
-        if gdl90Socket >= 0 { close(gdl90Socket); gdl90Socket = -1 }
+        networkQueue.async { [weak self] in
+            self?.closeGDL90SocketOnQueue()
+        }
     }
 
     /// Call when our own app copies a route to ForeFlight so we don't re-import our own clipboard text.
@@ -148,6 +161,7 @@ final class ConnextBridge: ObservableObject {
         listener = nil
         isListening = false
         lastStatus = "Off"
+        rotateAccessCode()
     }
 
     private func startHTTPListener(preferredPort: UInt16) {
@@ -188,6 +202,25 @@ final class ConnextBridge: ObservableObject {
     }
 
     nonisolated private func handleHTTPConnection(_ connection: NWConnection) {
+        if activeHTTPConnections >= Self.maxHTTPConnections {
+            connection.cancel()
+            return
+        }
+        activeHTTPConnections += 1
+        nonisolated(unsafe) var released = false
+        let releaseOnce: @Sendable () -> Void = { [weak self] in
+            guard !released else { return }
+            released = true
+            self?.activeHTTPConnections = max(0, (self?.activeHTTPConnections ?? 1) - 1)
+        }
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                releaseOnce()
+            default:
+                break
+            }
+        }
         connection.start(queue: networkQueue)
         // A phone that goes to sleep halfway must not keep the connection open. No effect once closed.
         networkQueue.asyncAfter(deadline: .now() + 120) { connection.cancel() }
@@ -208,17 +241,21 @@ final class ConnextBridge: ObservableObject {
             if let range = buffer.range(of: headerEnd) {
                 let headerData = buffer[..<range.lowerBound]
                 let headerStr = String(decoding: headerData, as: UTF8.self)
-                let contentLength = Self.parseContentLength(headerStr)
+                guard let contentLength = Self.parseContentLength(headerStr) else {
+                    connection.cancel()
+                    return
+                }
                 let bodyData = buffer[range.upperBound...]
                 if bodyData.count >= contentLength || isComplete || error != nil {
+                    let body = Data(bodyData.prefix(min(contentLength, bodyData.count)))
                     Task { @MainActor [weak self] in
-                        await self?.processHTTPRequest(header: headerStr, body: Data(bodyData.prefix(max(contentLength, bodyData.count))), connection: connection)
+                        await self?.processHTTPRequest(header: headerStr, body: body, connection: connection)
                     }
                     return
                 }
             }
 
-            if isComplete || error != nil || buffer.count > 512_000 {
+            if isComplete || error != nil || buffer.count > Self.maxHTTPBodyBytes {
                 connection.cancel()
                 return
             }
@@ -226,15 +263,26 @@ final class ConnextBridge: ObservableObject {
         }
     }
 
-    nonisolated private static func parseContentLength(_ header: String) -> Int {
+    nonisolated private static func parseContentLength(_ header: String) -> Int? {
         for line in header.split(separator: "\r\n") {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
                 let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                return Int(val) ?? 0
+                guard let len = Int(val), len >= 0, len <= maxHTTPBodyBytes else { return nil }
+                return len
             }
         }
         return 0
+    }
+
+    nonisolated private static func parseHeader(_ name: String, from header: String) -> String? {
+        let prefix = name.lowercased() + ":"
+        for line in header.split(separator: "\r\n").dropFirst() {
+            if line.lowercased().hasPrefix(prefix) {
+                return line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
     }
 
     private func processHTTPRequest(header: String, body: Data, connection: NWConnection) async {
@@ -242,19 +290,17 @@ final class ConnextBridge: ObservableObject {
         let parts = firstLine.split(separator: " ")
         let method = parts.count > 0 ? String(parts[0]) : "GET"
         let path = parts.count > 1 ? String(parts[1]) : "/"
+        let authHeader = Self.parseHeader("Authorization", from: header)
 
-        guard PairingCode.allows(target: path, code: accessCode) else {
-            sendHTTP(connection, status: "403 Forbidden", contentType: "text/plain",
-                     body: Data("Scan the QR code on the Flight Stream 510 page again.".utf8))
+        if method == "GET" && (path == "/" || path.hasPrefix("/?")) {
+            let html = Self.companionHTML()
+            sendHTTP(connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(html.utf8))
             return
         }
 
-        if method == "GET" && (path == "/" || path.hasPrefix("/?")) {
-            let activeRoute = navigator.map { FlightPlanImport.foreflightRouteString(from: $0.plan) } ?? ""
-            let ffURL = (navigator.flatMap { FlightPlanImport.foreflightURL(from: $0.plan) } ?? "")
-                .replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
-            let html = Self.companionHTML(activeRoute: activeRoute, foreflightURL: ffURL)
-            sendHTTP(connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(html.utf8))
+        guard PairingCode.allows(target: path, authorizationHeader: authHeader, code: accessCode) else {
+            sendHTTP(connection, status: "403 Forbidden", contentType: "text/plain",
+                     body: Data("Scan the QR code on the Flight Stream 510 page again.".utf8))
             return
         }
 
@@ -343,9 +389,7 @@ final class ConnextBridge: ObservableObject {
         localIP = address ?? "127.0.0.1"
     }
 
-    private static func companionHTML(activeRoute: String, foreflightURL: String) -> String {
-        let escapedRoute = activeRoute.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
+    private static func companionHTML() -> String {
         return """
         <!doctype html>
         <html lang="en"><head>
@@ -373,22 +417,50 @@ final class ConnextBridge: ObservableObject {
         </div>
         <div class="card">
           <h1 style="font-size:16px">Active GTN Flight Plan</h1>
-          <p><code>\(escapedRoute.isEmpty ? "No active flight plan" : escapedRoute)</code></p>
-          \(foreflightURL.isEmpty ? "" : "<a class=\"btn btn2\" href=\"\(foreflightURL)\">Open in ForeFlight</a>")
+          <p><code id="activeRoute">Loading…</code></p>
+          <a id="ffLink" class="btn btn2" href="#" style="display:none">Open in ForeFlight</a>
         </div>
         <script>
+        let token='';
+        (function initToken(){
+          const h=new URLSearchParams(location.hash.replace(/^#/,''));
+          const q=new URLSearchParams(location.search);
+          token=h.get('k')||q.get('k')||'';
+          if(location.hash||location.search){
+            history.replaceState(null,'',location.pathname);
+          }
+        })();
+        function authHeaders(extra){
+          const h=Object.assign({},extra||{});
+          if(token)h['Authorization']='Bearer '+token;
+          return h;
+        }
+        async function loadActive(){
+          const el=document.getElementById('activeRoute');
+          const link=document.getElementById('ffLink');
+          if(!token){el.textContent='Scan the QR code on the Flight Stream 510 page again.';return;}
+          try{
+            const res=await fetch('/active',{headers:authHeaders()});
+            if(!res.ok){el.textContent='Scan the QR code on the Flight Stream 510 page again.';return;}
+            const j=await res.json();
+            el.textContent=j.route||'No active flight plan';
+            if(j.foreflightURL){link.href=j.foreflightURL;link.style.display='block';}
+          }catch(e){el.textContent='No active flight plan';}
+        }
         async function postData(body){
           const st=document.getElementById('status');
           st.className='';st.textContent='Sending to panel…';
           try{
-            const res=await fetch('/fpl'+location.search,{method:'POST',headers:{'Content-Type':'text/plain'},body});
+            const res=await fetch('/fpl',{method:'POST',headers:authHeaders({'Content-Type':'text/plain'}),body});
+            if(res.status===403){st.className='err';st.textContent='Scan the QR code on the Flight Stream 510 page again.';return;}
             const j=await res.json();
-            if(j.ok){st.className='ok';st.textContent='Sent: '+j.name+' ('+j.waypoints+' wpts) — check GTN MSG!';}
+            if(j.ok){st.className='ok';st.textContent='Sent: '+j.name+' ('+j.waypoints+' wpts) — check GTN MSG!';loadActive();}
             else{st.className='err';st.textContent=j.error||'Import failed';}
           }catch(e){st.className='err';st.textContent='Network error: '+e;}
         }
         function sendRoute(){const v=document.getElementById('r').value.trim();if(v)postData(v);}
         function sendFile(inp){const f=inp.files[0];if(!f)return;const rd=new FileReader();rd.onload=()=>postData(rd.result);rd.readAsText(f);}
+        loadActive();
         </script></body></html>
         """
     }
@@ -398,60 +470,101 @@ final class ConnextBridge: ObservableObject {
     private func updateGDL90Timer() {
         gdl90Timer?.invalidate()
         gdl90Timer = nil
-        if gdl90Socket >= 0 { close(gdl90Socket); gdl90Socket = -1 }
-        guard gdl90Enabled else { return }
+        guard gdl90Enabled else {
+            networkQueue.async { [weak self] in
+                self?.closeGDL90SocketOnQueue()
+            }
+            return
+        }
 
-        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
-        gdl90Socket = fd
+        networkQueue.async { [weak self] in
+            self?.openGDL90SocketOnQueue()
+        }
 
         gdl90Timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sendGDL90Tick() }
         }
     }
 
+    nonisolated private func openGDL90SocketOnQueue() {
+        closeGDL90SocketOnQueue()
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        gdl90Socket = fd
+        pendingGDL90Packets = 0
+        lastGDL90PublishedAt = CFAbsoluteTimeGetCurrent()
+    }
+
+    nonisolated private func closeGDL90SocketOnQueue() {
+        if gdl90Socket >= 0 {
+            close(gdl90Socket)
+            gdl90Socket = -1
+        }
+        pendingGDL90Packets = 0
+    }
+
     private func sendGDL90Tick() {
-        guard gdl90Enabled, gdl90Socket >= 0, let link, link.isLive else { return }
+        guard gdl90Enabled, let link, link.isLive else { return }
         gdl90TickCount += 1
+        let isOneHzTick = (gdl90TickCount % 5 == 0)
 
-        // 5 Hz: ForeFlight AHRS packet (0x65 0x01)
-        sendGDL90(GDL90Encoder.foreflightAHRS(values: link.values))
+        let values = link.values
+        let traffic = isOneHzTick ? link.traffic : [:]
+        let variation = isOneHzTick ? (navigator?.variation ?? 0) : 0
+        let host = gdl90Host
 
-        // 1 Hz: Heartbeat, ForeFlight ID, Ownship, Geometric Alt, and Traffic
-        if gdl90TickCount % 5 == 0 {
-            sendGDL90(GDL90Encoder.heartbeat())
-            sendGDL90(GDL90Encoder.foreflightID())
-            if let own = GDL90Encoder.ownship(values: link.values, variation: navigator?.variation ?? 0) {
-                sendGDL90(own)
+        networkQueue.async { [weak self] in
+            guard let self, self.gdl90Socket >= 0 else { return }
+            var sent = 0
+            // 5 Hz: ForeFlight AHRS packet (0x65 0x01)
+            if self.sendGDL90OnQueue(GDL90Encoder.foreflightAHRS(values: values), host: host) { sent += 1 }
+
+            // 1 Hz: Heartbeat, ForeFlight ID, Ownship, Geometric Alt, and Traffic
+            if isOneHzTick {
+                if self.sendGDL90OnQueue(GDL90Encoder.heartbeat(), host: host) { sent += 1 }
+                if self.sendGDL90OnQueue(GDL90Encoder.foreflightID(), host: host) { sent += 1 }
+                if let own = GDL90Encoder.ownship(values: values, variation: variation),
+                   self.sendGDL90OnQueue(own, host: host) { sent += 1 }
+                if let geo = GDL90Encoder.geometricAltitude(values: values),
+                   self.sendGDL90OnQueue(geo, host: host) { sent += 1 }
+                for (slot, target) in traffic {
+                    if self.sendGDL90OnQueue(GDL90Encoder.traffic(slot: slot, target: target), host: host) { sent += 1 }
+                }
             }
-            if let geo = GDL90Encoder.geometricAltitude(values: link.values) {
-                sendGDL90(geo)
-            }
-            for (slot, target) in link.traffic {
-                sendGDL90(GDL90Encoder.traffic(slot: slot, target: target))
+
+            self.pendingGDL90Packets += sent
+            let now = CFAbsoluteTimeGetCurrent()
+            if self.pendingGDL90Packets > 0 && now - self.lastGDL90PublishedAt >= 1.0 {
+                let delta = self.pendingGDL90Packets
+                self.pendingGDL90Packets = 0
+                self.lastGDL90PublishedAt = now
+                Task { @MainActor [weak self] in
+                    self?.gdl90PacketsSent += delta
+                }
             }
         }
     }
 
-    private func sendGDL90(_ framed: Data) {
-        guard gdl90Socket >= 0 else { return }
-        let host = gdl90Host.trimmingCharacters(in: .whitespaces).isEmpty ? "255.255.255.255" : gdl90Host
+    nonisolated private func sendGDL90OnQueue(_ framed: Data, host rawHost: String) -> Bool {
+        guard gdl90Socket >= 0 else { return false }
+        let host = rawHost.trimmingCharacters(in: .whitespaces).isEmpty ? "255.255.255.255" : rawHost
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(4000).bigEndian
-        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return }
-        framed.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress else { return }
-            withUnsafePointer(to: &addr) { addrPtr in
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return false }
+        let sentBytes = framed.withUnsafeBytes { raw -> ssize_t in
+            guard let ptr = raw.baseAddress else { return -1 }
+            return withUnsafePointer(to: &addr) { addrPtr in
                 addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    _ = sendto(gdl90Socket, ptr, framed.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    sendto(gdl90Socket, ptr, framed.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
-        gdl90PacketsSent += 1
+        return sentBytes >= 0
     }
 }
 

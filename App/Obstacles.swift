@@ -48,26 +48,18 @@ struct ObstacleDatabase: Sendable {
                   let agl = Double(f[2]), let msl = Double(f[3]) else { continue }
             let kind = f.count >= 5 ? String(f[4]) : "TWR"
             let obs = Obstacle(point: GeoPoint(lat: lat, lon: lon), aglFt: agl, mslFt: msl, kind: kind)
-            sq[square(Int(floor(lat)), Int(floor(lon))), default: []].append(obs)
+            sq[GeoPoint.squareKey(lat: lat, lon: lon), default: []].append(obs)
             total += 1
         }
         return ObstacleDatabase(squares: sq, count: total)
     }
 
-    private static func square(_ lat: Int, _ lon: Int) -> Int {
-        lat * 1000 + (lon + 540) % 360
-    }
-
     func nearby(_ center: GeoPoint, radiusNM: Double = 10, minAGL: Double = 200) -> [Obstacle] {
         guard count > 0 else { return [] }
-        let dLat = radiusNM / 60.0
-        let dLon = dLat / max(cos(center.lat.radians), 0.25)
         var out: [Obstacle] = []
-        for lat in Int(floor(center.lat - dLat))...Int(floor(center.lat + dLat)) {
-            for lon in Int(floor(center.lon - dLon))...Int(floor(center.lon + dLon)) {
-                for o in squares[Self.square(lat, lon)] ?? [] where o.aglFt >= minAGL {
-                    if center.distance(to: o.point) <= radiusNM { out.append(o) }
-                }
+        for key in GeoPoint.squareKeys(around: center, radiusNM: radiusNM, minCosLat: 0.25) {
+            for o in squares[key] ?? [] where o.aglFt >= minAGL {
+                if center.distance(to: o.point) <= radiusNM { out.append(o) }
             }
         }
         return out
