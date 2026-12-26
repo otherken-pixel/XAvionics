@@ -47,6 +47,58 @@ final class GarminComplianceTests: XCTestCase {
         XCTAssertEqual(GTX345Logic.onGroundState(radioAltitudeFt: 800, groundSpeedKt: 120), false)
     }
 
+    func testHoldPressLatchDoesNotSwallowNextPressAfterCancelledRelease() {
+        var latch = HoldPressLatch()
+        latch.touchBegan()
+        latch.holdCompleted()
+        latch.touchEnded() // touch lifted outside the control; button action never ran
+        XCTAssertTrue(latch.consumed)
+
+        latch.touchBegan()
+        XCTAssertFalse(latch.consumeHoldRelease())
+    }
+
+    func testHoldPressLatchIgnoresReleaseAfterHold() {
+        var latch = HoldPressLatch()
+        latch.touchBegan()
+        latch.holdCompleted()
+        XCTAssertTrue(latch.consumeHoldRelease())
+        latch.touchBegan()
+        XCTAssertFalse(latch.consumeHoldRelease())
+    }
+
+    func testEnvelopeDisconnectRetriesWhileAutopilotStaysOn() {
+        let first = XPlaneLink.envelopeDisconnect(apOn: true, pitch: 55, roll: 0, toneLatched: false)
+        XCTAssertTrue(first.commandDisconnect)
+        XCTAssertTrue(first.startTone)
+        XCTAssertTrue(first.toneLatched)
+
+        // Dropped disconnect: AP still on and still outside the envelope.
+        let retry = XPlaneLink.envelopeDisconnect(apOn: true, pitch: 55, roll: 0, toneLatched: first.toneLatched)
+        XCTAssertTrue(retry.commandDisconnect)
+        XCTAssertFalse(retry.startTone)
+
+        // Attitude recovers while AP is still on; a later excursion must disconnect again.
+        let recovered = XPlaneLink.envelopeDisconnect(apOn: true, pitch: 10, roll: 0, toneLatched: retry.toneLatched)
+        XCTAssertFalse(recovered.commandDisconnect)
+        XCTAssertFalse(recovered.toneLatched)
+
+        let again = XPlaneLink.envelopeDisconnect(apOn: true, pitch: 0, roll: 80, toneLatched: recovered.toneLatched)
+        XCTAssertTrue(again.commandDisconnect)
+        XCTAssertTrue(again.startTone)
+    }
+
+    func testPFTFailureLatchesForTheRestOfTheWindow() {
+        XCTAssertTrue(XPlaneLink.latchedPFTFailure(previouslyFailed: false, inWindow: true,
+                                                   servoFailed: true, ahrsFailed: false))
+        XCTAssertTrue(XPlaneLink.latchedPFTFailure(previouslyFailed: true, inWindow: true,
+                                                   servoFailed: false, ahrsFailed: false))
+        XCTAssertFalse(XPlaneLink.latchedPFTFailure(previouslyFailed: false, inWindow: true,
+                                                    servoFailed: false, ahrsFailed: false))
+        XCTAssertFalse(XPlaneLink.latchedPFTFailure(previouslyFailed: false, inWindow: false,
+                                                    servoFailed: true, ahrsFailed: true))
+    }
+
     func testWrapIndexNeverGoesNegative() {
         XCTAssertEqual(GTX345Logic.wrapIndex(-1, count: 5), 4)
         XCTAssertEqual(GTX345Logic.wrapIndex(-7, count: 5), 3)
@@ -56,6 +108,51 @@ final class GarminComplianceTests: XCTestCase {
     func testGFC500IASClampFloorIs77() {
         XCTAssertEqual(XPlaneLink.clampIAS(70, vne: 204), 77)
         XCTAssertEqual(XPlaneLink.clampVS(40), 0)
+    }
+
+    @MainActor
+    func testPFTFailureStaysLatchedIfFlagsRecoverInWindow() {
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        defer { link.stop() }
+        link.start(host: "")
+        link.seedOfflineValues([.failServo: 6, .failAhars: 0, .autopilot: 0])
+        link.evaluateOfflineProtections()
+        XCTAssertTrue(link.pftFailed)
+
+        link.setOfflineValue(.failServo, 0)
+        link.evaluateOfflineProtections()
+        XCTAssertTrue(link.pftFailed)
+    }
+
+    @MainActor
+    func testEnvelopeDisconnectsAgainAfterAttitudeRecoversWithAPStillOn() {
+        let d = UserDefaults.standard
+        let prevBench = d.object(forKey: "bench")
+        defer { if let prevBench { d.set(prevBench, forKey: "bench") } else { d.removeObject(forKey: "bench") } }
+        d.set(true, forKey: "bench")
+
+        let link = XPlaneLink()
+        defer { link.stop() }
+        link.start(host: "")
+        link.seedOfflineValues([.autopilot: 1, .yawDamper: 1, .pitch: 55, .roll: 0])
+        link.evaluateOfflineProtections()
+        XCTAssertEqual(link.values[.autopilot], 0)
+
+        // Simulate a dropped live disconnect: AP still engaged after attitude recovers, then exceeds again.
+        link.setOfflineValue(.autopilot, 1)
+        link.setOfflineValue(.pitch, 10)
+        link.evaluateOfflineProtections()
+        XCTAssertEqual(link.values[.autopilot], 1)
+
+        link.setOfflineValue(.pitch, 60)
+        link.evaluateOfflineProtections()
+        XCTAssertEqual(link.values[.autopilot], 0)
+        XCTAssertTrue(link.apAbnormalDisconnect)
     }
 
     @MainActor

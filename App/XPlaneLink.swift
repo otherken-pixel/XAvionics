@@ -697,7 +697,8 @@ final class XPlaneLink: ObservableObject {
         if inWindow {
             let servoFail = (values[.failServo] ?? 0) >= 6
             let ahrsFail = (values[.failAhars] ?? 0) >= 6
-            pftFailed = servoFail || ahrsFail
+            pftFailed = Self.latchedPFTFailure(previouslyFailed: pftFailed, inWindow: true,
+                                               servoFailed: servoFail, ahrsFailed: ahrsFail)
         } else if pftUntil != nil {
             pftUntil = nil
         }
@@ -768,6 +769,28 @@ final class XPlaneLink: ObservableObject {
         return min(base + 200.0, max(base - 200.0, next))
     }
 
+    /// AFMS §7 p. 7-6: AP must disconnect beyond ±50° pitch or ±75° roll.
+    nonisolated static func isOutsideEnvelope(pitch: Double, roll: Double) -> Bool {
+        abs(pitch) > 50 || abs(roll) > 75
+    }
+
+    /// Disconnect is commanded for as long as the AP still reports engaged outside the
+    /// envelope. The abnormal tone starts only once per excursion. The tone latch clears
+    /// when the AP is off or attitude is back inside the envelope.
+    nonisolated static func envelopeDisconnect(apOn: Bool, pitch: Double, roll: Double, toneLatched: Bool)
+        -> (commandDisconnect: Bool, startTone: Bool, toneLatched: Bool) {
+        if apOn && isOutsideEnvelope(pitch: pitch, roll: roll) {
+            return (true, !toneLatched, true)
+        }
+        return (false, false, false)
+    }
+
+    /// A servo or AHRS failure seen at any sample in the PFT window stays failed.
+    nonisolated static func latchedPFTFailure(previouslyFailed: Bool, inWindow: Bool,
+                                              servoFailed: Bool, ahrsFailed: Bool) -> Bool {
+        previouslyFailed || (inWindow && (servoFailed || ahrsFailed))
+    }
+
     /// The autopilot fell back to ROL or PIT because the signal it was following went away, as opposed to
     /// the pilot choosing another mode.
     private func noteModeReversions(now: Date) {
@@ -794,26 +817,27 @@ final class XPlaneLink: ObservableObject {
         let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? 204) : 204.0
 
         // 1. Engagement Envelope auto-disconnect if AP engaged beyond ±50° pitch or ±75° roll (AFMS §7 p. 7-6)
-        if apOn && (abs(pitch) > 50 || abs(roll) > 75) {
+        let envelope = Self.envelopeDisconnect(apOn: apOn, pitch: pitch, roll: roll,
+                                               toneLatched: envelopeDisconnectLatched)
+        envelopeDisconnectLatched = envelope.toneLatched
+        if envelope.commandDisconnect {
             lvlActive = false
             trackMode = false
             apDisconnected = now
             apAbnormalDisconnect = true
-            if !envelopeDisconnectLatched {
-                envelopeDisconnectLatched = true
+            if envelope.startTone {
                 CockpitAudio.shared.startAbnormalDisconnectTone()
-                if isBench {
-                    values[.autopilot] = 0
-                    values[.yawDamper] = 0
-                    ydDisconnected = now
-                    ydAbnormalDisconnect = true
-                } else {
-                    send(XCommand.apDisconnect.packet)
-                }
+            }
+            if isBench {
+                values[.autopilot] = 0
+                values[.yawDamper] = 0
+                ydDisconnected = now
+                ydAbnormalDisconnect = true
+            } else {
+                send(XCommand.apDisconnect.packet)
             }
             return
         }
-        if !apOn { envelopeDisconnectLatched = false }
 
         // 2. USP (MINSPD) / OSP (MAXSPD) with AFMS hysteresis & "AIRSPEED, AIRSPEED" voice alert!
         let spd = Self.evaluateSpeedProtection(ias: ias, vne: vne, apOn: apOn,

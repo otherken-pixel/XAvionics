@@ -71,6 +71,59 @@ enum GTX345Logic {
     }
 }
 
+/// Ignores the release that belongs to a completed long-press. A leftover hold is
+/// dropped when the next touch begins, so a cancelled gesture cannot swallow it.
+struct HoldPressLatch: Equatable {
+    private(set) var pressing = false
+    private(set) var consumed = false
+
+    mutating func touchBegan() {
+        guard !pressing else { return }
+        pressing = true
+        consumed = false
+    }
+
+    mutating func touchEnded() {
+        pressing = false
+    }
+
+    mutating func holdCompleted() {
+        consumed = true
+    }
+
+    /// True when this release belongs to a hold and the short action should be skipped.
+    mutating func consumeHoldRelease() -> Bool {
+        let skip = consumed
+        consumed = false
+        pressing = false
+        return skip
+    }
+}
+
+private struct HoldReleaseTracking: ViewModifier {
+    @Binding var latch: HoldPressLatch
+    @GestureState private var touching = false
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, state, _ in state = true }
+                    .onChanged { _ in latch.touchBegan() }
+                    .onEnded { _ in latch.touchEnded() }
+            )
+            .onChange(of: touching) { _, isTouching in
+                if !isTouching { latch.touchEnded() }
+            }
+    }
+}
+
+private extension View {
+    func trackHoldRelease(_ latch: Binding<HoldPressLatch>) -> some View {
+        modifier(HoldReleaseTracking(latch: latch))
+    }
+}
+
 enum GTXMenuGroup: String, CaseIterable {
     case xpdr = "XPDR"
     case tmr = "TMR"
@@ -104,7 +157,7 @@ struct GTX345Panel: View {
     @State private var menu: GTXMenuGroup? = nil
     @State private var pageIndex = 0
     @State private var cursorOn = false
-    @State private var clrHoldConsumed = false
+    @State private var clrHold = HoldPressLatch()
     @State private var flightID = "SR22"
     @State private var editingFlightID = false
     @State private var adsbtxOn = true
@@ -288,19 +341,7 @@ struct GTX345Panel: View {
         return VStack(spacing: 6) {
             HStack(spacing: 4) {
                 ForEach(labels, id: \.self) { label in
-                    xpdrKey(label, lit: label == "IDNT" && identLit, height: keyH) {
-                        if label == "CLR", clrHoldConsumed {
-                            clrHoldConsumed = false
-                            return
-                        }
-                        handleFunction(label)
-                    }
-                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
-                        if label == "CLR" {
-                            clrHoldConsumed = true
-                            holdClear()
-                        }
-                    })
+                    functionKey(label, height: keyH)
                 }
             }
             if tight {
@@ -322,6 +363,24 @@ struct GTX345Panel: View {
                     menu = nil
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func functionKey(_ label: String, height: CGFloat) -> some View {
+        let key = xpdrKey(label, lit: label == "IDNT" && identLit, height: height) {
+            if label == "CLR", clrHold.consumeHoldRelease() { return }
+            handleFunction(label)
+        }
+        if label == "CLR" {
+            key
+                .trackHoldRelease($clrHold)
+                .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
+                    clrHold.holdCompleted()
+                    holdClear()
+                })
+        } else {
+            key
         }
     }
 
@@ -494,7 +553,7 @@ struct GTX345RemotePad: View {
     let press: (XCommand) -> Void
     var toggleVFR: () -> Void
     @Binding var typed: String
-    @State private var clrHoldConsumed = false
+    @State private var clrHold = HoldPressLatch()
 
     private var identLit: Bool {
         (values[.transponderIdent] ?? 0) >= 1 || (identUntil.map { Date() < $0 } ?? false)
@@ -530,15 +589,13 @@ struct GTX345RemotePad: View {
             }
             HStack(spacing: 6) {
                 remoteKey("CLR") {
-                    if clrHoldConsumed {
-                        clrHoldConsumed = false
-                        return
-                    }
+                    if clrHold.consumeHoldRelease() { return }
                     let result = GTX345Logic.clearShort(typed)
                     typed = result.cancelled ? "" : result.entry
                 }
+                .trackHoldRelease($clrHold)
                 .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
-                    clrHoldConsumed = true
+                    clrHold.holdCompleted()
                     typed = GTX345Logic.clearHold()
                 })
                 remoteKey("VFR") { typed = ""; toggleVFR() }

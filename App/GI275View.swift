@@ -34,7 +34,8 @@ struct GI275View: View {
     @State private var batteryStarted: Date?
     @State private var knobTurned = 0
     @State private var knobOuter = false
-    @State private var knobHoldConsumed = false
+    @State private var knobHold = HoldPressLatch()
+    @GestureState private var knobTouching = false
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
     private let cyan = Color(red: 0, green: 0.90, blue: 1)
@@ -228,7 +229,9 @@ struct GI275View: View {
         }
         .position(x: side * 0.16, y: side * 0.92)
         .gesture(DragGesture(minimumDistance: 0)
+            .updating($knobTouching) { _, state, _ in state = true }
             .onChanged { drag in
+                knobHold.touchBegan()
                 if knobTurned == 0 {
                     let dx = drag.startLocation.x - outer / 2
                     let dy = drag.startLocation.y - outer / 2
@@ -241,8 +244,7 @@ struct GI275View: View {
                 turnKnob(clicks: clicks, outer: knobOuter)
             }
             .onEnded { drag in
-                if knobHoldConsumed {
-                    knobHoldConsumed = false
+                if knobHold.consumeHoldRelease() {
                     knobTurned = 0
                     return
                 }
@@ -252,9 +254,12 @@ struct GI275View: View {
                 knobTurned = 0
             })
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.7).onEnded { _ in
-            knobHoldConsumed = true
+            knobHold.holdCompleted()
             pushKnob(hold: true)
         })
+        .onChange(of: knobTouching) { _, touching in
+            if !touching { knobHold.touchEnded() }
+        }
         .accessibilityLabel("GI 275 dual concentric knob")
     }
 
