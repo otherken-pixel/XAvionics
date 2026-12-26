@@ -22,9 +22,10 @@ struct ControlsView: View {
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
 
-    /// Faceplate design width that keeps both rotary columns from squeezing.
-    private static let gmcFaceplateDesignWidth: CGFloat = 740
-    private static let gmcFaceplateDesignHeight: CGFloat = 108
+    /// Unscaled faceplate size that keeps both rotary columns from squeezing.
+    /// Each rotary needs four 44 pt keys, HStack spacing, and a value label.
+    private static let gmcFaceplateDesignWidth: CGFloat = 928
+    private static let gmcFaceplateDesignHeight: CGFloat = 124
 
     @State private var radioBank = 1  // 1: COM1/NAV1, 2: COM2/NAV2
     @State private var wheelClicks = 0
@@ -125,13 +126,15 @@ struct ControlsView: View {
     /// Fitted iPad / Mac Quad layouts keep the existing unscaled faceplate.
     @ViewBuilder
     private func gmcFaceplateFitting(availableWidth: CGFloat) -> some View {
-        let innerWidth = max(0, availableWidth - (availableWidth < 700 ? 44 : 52))
         if !fitted && availableWidth < 680 {
-            let scale = min(1, innerWidth / Self.gmcFaceplateDesignWidth)
-            gmcFaceplate
-                .frame(width: Self.gmcFaceplateDesignWidth, height: Self.gmcFaceplateDesignHeight)
-                .scaleEffect(scale, anchor: .top)
-                .frame(width: innerWidth, height: Self.gmcFaceplateDesignHeight * scale, alignment: .top)
+            GeometryReader { geo in
+                let scale = min(1, geo.size.width / Self.gmcFaceplateDesignWidth)
+                gmcFaceplate
+                    .frame(width: Self.gmcFaceplateDesignWidth, height: Self.gmcFaceplateDesignHeight)
+                    .scaleEffect(scale, anchor: .top)
+                    .frame(width: geo.size.width, height: Self.gmcFaceplateDesignHeight * scale, alignment: .top)
+            }
+            .frame(height: Self.gmcFaceplateDesignHeight * min(1, availableWidth / Self.gmcFaceplateDesignWidth))
         } else {
             gmcFaceplate
         }
