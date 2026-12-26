@@ -23,6 +23,10 @@ final class Cockpit: ObservableObject {
     }
 
     init() {
+        PilotProfileStore.shared.bootstrap()
+        if let profileID = PilotProfileStore.shared.activeProfileID {
+            CoachingSessionStore.shared.bootstrap(profileID: profileID)
+        }
         navigator.attach(link)
         simulator.attach(link: link, navigator: navigator)
         atc.attach(link: link, navigator: navigator, simulator: simulator)
@@ -67,6 +71,8 @@ final class Cockpit: ObservableObject {
         rsgGfc500.start(link: link, navigator: navigator)
         tracker.start(link: link, navigator: navigator)
         alerts.start(link: link, navigator: navigator)
+        atc.reloadPersistedSettings()
+        CloudProfileSyncEngine.shared.start()
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -106,6 +112,10 @@ struct AvionicsApp: App {
                     cockpit.connext.handleIncomingFile(url)
                 }
         } defaultValue: {
+            PilotProfileStore.shared.bootstrap()
+            if let screen = PilotProfileStore.shared.launchScreen() {
+                return screen
+            }
             if let saved = UserDefaults.standard.string(forKey: SettingKey.screen),
                let screen = Screen(rawValue: saved) {
                 return screen
@@ -117,6 +127,7 @@ struct AvionicsApp: App {
             switch phase {
             case .active:
                 cockpit.link.resume(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
+                Task { await CloudProfileSyncEngine.shared.sync() }
             case .background:
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }

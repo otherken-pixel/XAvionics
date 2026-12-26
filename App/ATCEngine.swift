@@ -267,7 +267,10 @@ final class ATCEngine: ObservableObject {
         didSet {
             UserDefaults.standard.set(coachMode.rawValue, forKey: "radioCoachMode")
             // Default Copy-by-Ear ON for Prompted & Checkride, OFF for Guided (user can override anytime)
-            copyByEarEnabled = (coachMode != .guided)
+            if !isReloadingProfile {
+                copyByEarEnabled = (coachMode != .guided)
+            }
+            PilotProfileStore.shared.captureActiveProfileFromRuntime()
         }
     }
 
@@ -308,7 +311,10 @@ final class ATCEngine: ObservableObject {
     @Published var tailNumber: String = {
         UserDefaults.standard.string(forKey: "practiceTailNumber") ?? "N224SR"
     }() {
-        didSet { UserDefaults.standard.set(tailNumber.uppercased(), forKey: "practiceTailNumber") }
+        didSet {
+            UserDefaults.standard.set(tailNumber.uppercased(), forKey: "practiceTailNumber")
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
 
     /// Optional custom ATC aircraft telephony (e.g. "Skyhawk", "Baron", "Mooney").
@@ -458,6 +464,94 @@ final class ATCEngine: ObservableObject {
         return ProviderKeychain.hasKey(provider.keySlot)
     }()
     @Published var hasElevenLabsKey: Bool = (ProviderKeychain.load(.elevenlabs)?.isEmpty == false)
+    /// Suppresses coach-mode side effects while a profile is applied atomically.
+    var isReloadingProfile = false
+
+    /// Re-reads UserDefaults after a profile switch or first-launch migration.
+    func reloadPersistedSettings() {
+        isReloadingProfile = true
+        defer { isReloadingProfile = false }
+        if let raw = UserDefaults.standard.string(forKey: "radioCoachMode"),
+           let mode = RadioCoachMode(rawValue: raw) {
+            coachMode = mode
+        }
+        if let raw = UserDefaults.standard.string(forKey: "atcControllerPace"),
+           let pace = ControllerPace(rawValue: raw) {
+            controllerPace = pace
+        }
+        if UserDefaults.standard.object(forKey: "atcCopyByEar") != nil {
+            copyByEarEnabled = UserDefaults.standard.bool(forKey: "atcCopyByEar")
+        }
+        tailNumber = UserDefaults.standard.string(forKey: "practiceTailNumber") ?? "N224SR"
+        customAircraftType = UserDefaults.standard.string(forKey: SettingKey.customATCAircraftType) ?? ""
+        if let raw = UserDefaults.standard.string(forKey: "atcAIProvider"),
+           let provider = AIProviderID(rawValue: raw) {
+            aiProvider = provider
+        }
+        if let raw = UserDefaults.standard.string(forKey: "atcGeminiPipelineMode"),
+           let mode = GeminiATCPipelineMode(rawValue: raw) {
+            aiPipelineMode = mode
+        }
+        if let raw = UserDefaults.standard.string(forKey: "atcVoiceEngine"),
+           let engine = ATCVoiceEngine(rawValue: raw) {
+            aiVoiceEngine = engine
+        }
+        if UserDefaults.standard.object(forKey: "atcPartyLineEnabled") != nil {
+            aiPartyLineEnabled = UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")
+        }
+        refreshOnlineAIKeyState()
+        restoreCoachingHistory()
+    }
+
+    func restoreCoachingHistory() {
+        guard let profileID = PilotProfileStore.shared.activeProfileID else { return }
+        CoachingSessionStore.shared.bootstrap(profileID: profileID)
+        let stats = CoachingSessionStore.shared.stats(for: profileID)
+        if !stats.bestGrades.isEmpty {
+            completedScenarioGrades = stats.bestGrades
+            UserDefaults.standard.set(completedScenarioGrades, forKey: "completedScenarioGrades")
+        }
+        let restored = CoachingSessionStore.shared.debriefReports(for: profileID)
+        if !restored.isEmpty {
+            debriefReports = restored
+        }
+    }
+
+    func recordCoachingSession(
+        scenarioID: String,
+        kind: CoachingSessionKind,
+        grade: String,
+        overallScore: Int? = nil,
+        categoryScores: [String: Int] = [:],
+        readbackAccuracy: Int? = nil,
+        mistakes: [String] = [],
+        title: String? = nil,
+        route: String? = nil
+    ) {
+        guard let profileID = PilotProfileStore.shared.activeProfileID else { return }
+        CoachingSessionStore.shared.bootstrap(profileID: profileID)
+        CoachingSessionStore.shared.append(
+            CoachingSessionRecord(
+                sessionID: UUID(),
+                profileID: profileID,
+                timestamp: Date(),
+                scenarioID: scenarioID,
+                kind: kind,
+                overallScore: overallScore,
+                grade: grade,
+                categoryScores: categoryScores,
+                readbackAccuracy: readbackAccuracy,
+                mistakes: mistakes,
+                deviceClass: DeviceClass.current(),
+                title: title,
+                route: route
+            )
+        )
+        let stats = CoachingSessionStore.shared.stats(for: profileID)
+        completedScenarioGrades = stats.bestGrades.isEmpty ? completedScenarioGrades : stats.bestGrades
+        UserDefaults.standard.set(completedScenarioGrades, forKey: "completedScenarioGrades")
+        Task { await CloudProfileSyncEngine.shared.sync() }
+    }
 
     let geminiClient = GeminiATCClient()
     let atcProviderRouter = ATCProviderRouter()

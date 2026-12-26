@@ -516,6 +516,7 @@ struct RootView: View {
         }
         .onChange(of: screen) { _, new in
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
+            PilotProfileStore.shared.noteLastScreen(new)
             if new == .atcCoach { showATC = false }
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
@@ -525,7 +526,7 @@ struct RootView: View {
         guard isDuo, !didApplyDefaultDuoScreen else { return }
         didApplyDefaultDuoScreen = true
         if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
-            screen = .duoStack
+            screen = PilotProfileStore.shared.launchScreen(for: .duoUnfolded) ?? .duoStack
         }
     }
 
@@ -1119,6 +1120,8 @@ struct SettingsView: View {
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var showStore = false
+    @ObservedObject private var profileStore = PilotProfileStore.shared
+    @ObservedObject private var profileSync = CloudProfileSyncEngine.shared
     @Environment(\.dismiss) private var dismiss
 
     private var activeProfile: AircraftProfile { AircraftProfile.forID(profileID) }
@@ -1137,6 +1140,14 @@ struct SettingsView: View {
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                 Form {
+                PilotProfileSettingsSections(
+                    store: profileStore,
+                    sync: profileSync,
+                    host: $host,
+                    screen: $screen,
+                    bench: $bench,
+                    deviceClass: settingsDeviceClass
+                )
                 AIATCSettingsFormSections()
                 Section("ATC Radio & Coach") {
                     LabeledContent("Tail Number") {
@@ -1505,6 +1516,7 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .toolbar {
                 Button("Done") {
+                    PilotProfileStore.shared.captureActiveProfileFromRuntime()
                     save(host, screen, bench)
                     dismiss()
                 }

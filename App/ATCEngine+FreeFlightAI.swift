@@ -323,6 +323,23 @@ extension ATCEngine {
                 deductions: ifrDirector.debriefDeductions
             )
             debriefReports.insert(report, at: 0)
+            var categoryScores: [String: Int] = [:]
+            if let value = scores.readbacksPct { categoryScores["readbacks"] = value }
+            if let value = scores.frequencyUsePct { categoryScores["frequencyUse"] = value }
+            if let value = scores.altitudeHeadingPct { categoryScores["altitudeHeading"] = value }
+            if let value = scores.airspacePct { categoryScores["airspace"] = value }
+            if let value = scores.phraseologyPct { categoryScores["phraseology"] = value }
+            recordCoachingSession(
+                scenarioID: flight.routeBadge,
+                kind: .debrief,
+                grade: grade,
+                overallScore: rbPct,
+                categoryScores: categoryScores,
+                readbackAccuracy: rbPct,
+                mistakes: ifrDirector.debriefDeductions.map(\.pilotDid),
+                title: report.scenarioTitle,
+                route: report.route
+            )
         }
         filedIFRFlight = nil
         aiStatusLine = "Idle"

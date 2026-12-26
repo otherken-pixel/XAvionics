@@ -20,15 +20,54 @@ enum ProviderKeychain {
     private static let legacyPlaintextDefaultsKey = "com.xavionics.gemini.key.fallback"
 
     private static let lock = NSLock()
-    private static var sessionKeys: [ProviderKeySlot: String] = [:]
+    /// Session fallback keyed by Keychain account so profile-scoped keys stay isolated
+    /// even when the simulator Keychain refuses writes.
+    private static var sessionKeys: [String: String] = [:]
     /// Used only when the simulator Keychain refuses writes (unsigned / missing entitlement).
     private static var legacyGeminiFallback: String?
 
     static func isSessionOnly(_ slot: ProviderKeySlot) -> Bool {
-        lock.withLock { sessionKeys[slot] != nil }
+        lock.withLock {
+            if sessionKeys[slot.rawValue] != nil { return true }
+            if let id = activeProfileID, sessionKeys[accountName(for: slot, profileID: id)] != nil {
+                return true
+            }
+            return false
+        }
     }
 
-    static func load(_ slot: ProviderKeySlot) -> String? {
+    /// Active profile used to scope keys as `"<provider>.<profileID>"`.
+    static var activeProfileID: UUID? {
+        get {
+            lock.withLock { storedActiveProfileID }
+        }
+        set {
+            lock.withLock { storedActiveProfileID = newValue }
+        }
+    }
+
+    private static var storedActiveProfileID: UUID?
+
+    static func accountName(for slot: ProviderKeySlot, profileID: UUID) -> String {
+        "\(slot.rawValue).\(profileID.uuidString)"
+    }
+
+    static func load(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> String? {
+        let resolved = profileID ?? activeProfileID
+        if let resolved {
+            let account = accountName(for: slot, profileID: resolved)
+            if let key = copyKey(service: service, account: account) {
+                return key
+            }
+            if let session = lock.withLock({ sessionKeys[account] }), !session.isEmpty {
+                return session
+            }
+        }
+        return loadUnscoped(slot)
+    }
+
+    /// Legacy / default provider key with no profile suffix. Used as a fallback so existing keys keep working.
+    static func loadUnscoped(_ slot: ProviderKeySlot) -> String? {
         if let key = copyKey(service: service, account: slot.rawValue) {
             return key
         }
@@ -40,7 +79,7 @@ enum ProviderKeychain {
             save(fallback, slot: .gemini)
             return fallback
         }
-        if let session = lock.withLock({ sessionKeys[slot] }), !session.isEmpty {
+        if let session = lock.withLock({ sessionKeys[slot.rawValue] }), !session.isEmpty {
             return session
         }
         if slot == .gemini,
@@ -56,37 +95,23 @@ enum ProviderKeychain {
     }
 
     @discardableResult
-    static func save(_ key: String, slot: ProviderKeySlot) -> Bool {
+    static func save(_ key: String, slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        delete(slot)
+        let resolved = profileID ?? activeProfileID
+        if let resolved {
+            deleteScoped(slot, profileID: resolved)
+        } else {
+            delete(slot)
+        }
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
 
-        let synced: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: slot.rawValue,
-            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        if SecItemAdd(synced as CFDictionary, nil) == errSecSuccess {
+        let account = resolved.map { accountName(for: slot, profileID: $0) } ?? slot.rawValue
+        if write(data, account: account) {
             if slot == .gemini { clearLegacyGeminiCopies() }
             return true
         }
 
-        let local: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: slot.rawValue,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        if SecItemAdd(local as CFDictionary, nil) == errSecSuccess {
-            if slot == .gemini { clearLegacyGeminiCopies() }
-            return true
-        }
-
-        lock.withLock { sessionKeys[slot] = trimmed }
+        lock.withLock { sessionKeys[account] = trimmed }
         if slot == .gemini {
             UserDefaults.standard.removeObject(forKey: legacyPlaintextDefaultsKey)
         }
@@ -94,25 +119,77 @@ enum ProviderKeychain {
     }
 
     @discardableResult
-    static func delete(_ slot: ProviderKeySlot) -> Bool {
-        lock.withLock { sessionKeys[slot] = nil }
+    static func delete(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
+        let resolved = profileID ?? activeProfileID
+        lock.withLock {
+            sessionKeys[slot.rawValue] = nil
+            if let resolved {
+                sessionKeys[accountName(for: slot, profileID: resolved)] = nil
+            }
+        }
+        var ok = true
+        if let resolved {
+            ok = deleteScoped(slot, profileID: resolved) && ok
+        }
         if slot == .gemini {
             UserDefaults.standard.removeObject(forKey: legacyPlaintextDefaultsKey)
             deleteItems(service: legacyGeminiService, account: legacyGeminiAccount)
             lock.withLock { legacyGeminiFallback = nil }
         }
-        return deleteItems(service: service, account: slot.rawValue)
+        // Clearing a key also drops the legacy unscoped item so fallback cannot revive it.
+        return deleteItems(service: service, account: slot.rawValue) && ok
     }
 
-    static func hasKey(_ slot: ProviderKeySlot) -> Bool {
-        load(slot)?.isEmpty == false
+    static func hasKey(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
+        load(slot, profileID: profileID)?.isEmpty == false
     }
 
     /// Test helper: drop session copies and Keychain items created by this process.
     static func resetForTests() {
+        let profileIDs = lock.withLock { knownProfileIDs }
         for slot in ProviderKeySlot.allCases {
             delete(slot)
+            for id in profileIDs {
+                deleteItems(service: service, account: accountName(for: slot, profileID: id))
+            }
         }
+        activeProfileID = nil
+        lock.withLock {
+            knownProfileIDs = []
+            sessionKeys = [:]
+        }
+    }
+
+    private static var knownProfileIDs: Set<UUID> = []
+
+    @discardableResult
+    private static func deleteScoped(_ slot: ProviderKeySlot, profileID: UUID) -> Bool {
+        deleteItems(service: service, account: accountName(for: slot, profileID: profileID))
+    }
+
+    private static func write(_ data: Data, account: String) -> Bool {
+        if let id = UUID(uuidString: String(account.split(separator: ".").last ?? "")) {
+            lock.withLock { knownProfileIDs.insert(id) }
+        }
+        let synced: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        if SecItemAdd(synced as CFDictionary, nil) == errSecSuccess {
+            return true
+        }
+        let local: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        return SecItemAdd(local as CFDictionary, nil) == errSecSuccess
     }
 
     private static func copyKey(service: String, account: String) -> String? {
