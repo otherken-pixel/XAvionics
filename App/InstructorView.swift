@@ -166,6 +166,23 @@ struct InstructorView: View {
                     .background(Color.red.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
                 }
 
+                if let profileID = PilotProfileStore.shared.activeProfileID {
+                    let stats = CoachingSessionStore.shared.stats(for: profileID)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Coaching Progress")
+                            .font(.headline)
+                        Text("Best-grade scenarios: \(stats.completedScenarioCount) · Drill streak: \(stats.currentDrillStreak) (best \(stats.bestDrillStreak)) · Trend: \(stats.recentTrend)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if !stats.weakSpots.isEmpty {
+                            Text("Weak spots: \(stats.weakSpots.joined(separator: ", "))")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+
                 if !atc.debriefReports.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Offline Mission & Radio Comms Scorecards")

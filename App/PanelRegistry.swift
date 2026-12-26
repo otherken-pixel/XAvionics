@@ -10,6 +10,7 @@ import UIKit
 enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
     case mac
     case iPad
+    case iPhone
     case duoFolded
     case duoUnfolded
 
@@ -25,19 +26,18 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         if isDuoUnfolded { return .duoUnfolded }
         #if canImport(UIKit)
         if UIDevice.current.userInterfaceIdiom == .phone {
-            let bounds = UIScreen.main.bounds
-            return inferred(
-                isMac: false,
-                idiomIsPhone: true,
-                screenMinSide: min(bounds.width, bounds.height),
-                screenMaxSide: max(bounds.width, bounds.height)
+            let screen = UIScreen.main
+            return phoneClass(
+                for: screen.bounds.size,
+                nativePixelSize: screen.nativeBounds.size,
+                nativeScale: screen.nativeScale
             )
         }
         #endif
         return .iPad
     }
 
-    /// Pure classifier used by tests and by `current()` when posture flags are unknown.
+    /// Pure classifier used by tests and by setup when posture flags are unknown.
     static func inferred(
         isMac: Bool,
         idiomIsPhone: Bool,
@@ -46,31 +46,23 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
     ) -> DeviceClass {
         if isMac { return .mac }
         if idiomIsPhone {
-            // Unfolded Duo inner canvas is wider than a phone and shorter than an iPad.
-            if screenMaxSide <= 1020 && screenMinSide >= 520 { return .duoUnfolded }
-            // Folded Duo cover is about 466 x 678. Ordinary iPhones are narrower than 450 pt.
-            if screenMinSide >= 450 && screenMinSide < 520 && screenMaxSide <= 720 { return .duoFolded }
-            return .iPad
+            return classifyPhoneCanvas(CGSize(width: screenMinSide, height: screenMaxSide))
         }
         return .iPad
     }
 
     static func from(metrics: CockpitLayoutMetrics) -> DeviceClass {
         if metrics.isMac { return .mac }
-        #if canImport(UIKit)
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            return inferred(
-                isMac: false,
-                idiomIsPhone: true,
-                screenMinSide: min(metrics.size.width, metrics.size.height),
-                screenMaxSide: max(metrics.size.width, metrics.size.height)
-            )
-        }
-        #endif
         switch metrics.posture {
-        case .compactCover: return .duoFolded
-        case .duoLandscape, .duoPortrait, .flexTabletop: return .duoUnfolded
-        case .tabletOrDesktop: return .iPad
+        case .compactCover:
+            return metrics.isLikelyDuoHardware ? .duoFolded : .iPhone
+        case .duoLandscape, .duoPortrait, .flexTabletop:
+            return .duoUnfolded
+        case .tabletOrDesktop:
+            #if canImport(UIKit)
+            if UIDevice.current.userInterfaceIdiom == .phone { return .iPhone }
+            #endif
+            return .iPad
         }
     }
 
@@ -80,15 +72,44 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         #if canImport(UIKit)
         if UIDevice.current.userInterfaceIdiom == .pad { return .iPad }
         if UIDevice.current.userInterfaceIdiom == .phone {
-            return inferred(
-                isMac: false,
-                idiomIsPhone: true,
-                screenMinSide: min(metrics.size.width, metrics.size.height),
-                screenMaxSide: max(metrics.size.width, metrics.size.height)
-            )
+            return phoneClass(for: metrics.size)
         }
         #endif
         return from(metrics: metrics)
+    }
+
+    /// Ordinary iPhones stay `.iPhone` in every orientation. Only Duo-sized canvases use Duo classes.
+    /// `nativePixelSize` / `nativeScale` ignore Display Zoom, which can move `bounds` off the Duo point ranges.
+    static func phoneClass(
+        for size: CGSize,
+        nativePixelSize: CGSize? = nil,
+        nativeScale: CGFloat = 0
+    ) -> DeviceClass {
+        if let nativePixelSize, nativeScale > 0 {
+            let hardwarePoints = CGSize(
+                width: nativePixelSize.width / nativeScale,
+                height: nativePixelSize.height / nativeScale
+            )
+            let nativeClass = classifyPhoneCanvas(hardwarePoints)
+            if nativeClass != .iPhone { return nativeClass }
+        }
+        return classifyPhoneCanvas(size)
+    }
+
+    /// Duo canvases are nearly square (~1.42–1.46). Ordinary iPhones are taller (~2.1).
+    static func classifyPhoneCanvas(_ size: CGSize) -> DeviceClass {
+        let maxSide = max(size.width, size.height)
+        let minSide = min(size.width, size.height)
+        guard minSide > 0 else { return .iPhone }
+        let aspect = maxSide / minSide
+        let duoAspect = aspect >= 1.30 && aspect <= 1.60
+        if duoAspect && minSide >= 380 && minSide < 560 {
+            return .duoFolded
+        }
+        if duoAspect && minSide >= 560 && minSide <= 720 {
+            return .duoUnfolded
+        }
+        return .iPhone
     }
 }
 

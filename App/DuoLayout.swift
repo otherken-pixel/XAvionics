@@ -130,6 +130,13 @@ struct CockpitLayoutMetrics: Equatable, Sendable {
         return .tabletOrDesktop
     }
 
+    /// Duo hardware is identified by a hinge or Duo-sized canvas, not by ordinary iPhone compact width.
+    var isLikelyDuoHardware: Bool {
+        if isMac { return false }
+        if hasHardwareHinge { return true }
+        return DeviceClass.classifyPhoneCanvas(size) != .iPhone
+    }
+
     /// True when the container is an iPhone Duo unfolded display (flat or flexed).
     var isDuoUnfolded: Bool {
         switch posture {

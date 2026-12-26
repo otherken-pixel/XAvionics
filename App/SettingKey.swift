@@ -35,6 +35,7 @@ enum SettingKey {
     static let cockpitLaunchCount = "cockpitLaunchCount"
     static let defaultPanelMac = "defaultPanel.mac"
     static let defaultPanelIPad = "defaultPanel.iPad"
+    static let defaultPanelIPhone = "defaultPanel.iPhone"
     static let defaultPanelDuoUnfolded = "defaultPanel.duoUnfolded"
     static let defaultPanelDuoFolded = "defaultPanel.duoFolded"
     static let coverTab = "coverTab"

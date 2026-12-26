@@ -115,6 +115,7 @@ enum FirstTimeSetupStore {
         switch device {
         case .mac: return SettingKey.defaultPanelMac
         case .iPad: return SettingKey.defaultPanelIPad
+        case .iPhone: return SettingKey.defaultPanelIPhone
         case .duoUnfolded: return SettingKey.defaultPanelDuoUnfolded
         case .duoFolded: return SettingKey.defaultPanelDuoFolded
         }
@@ -124,6 +125,7 @@ enum FirstTimeSetupStore {
         switch device {
         case .mac: return .quad
         case .iPad: return .pfd
+        case .iPhone: return .pfd
         case .duoUnfolded: return .duoStack
         case .duoFolded: return .gi275
         }
@@ -133,6 +135,7 @@ enum FirstTimeSetupStore {
         switch device {
         case .mac: return [.quad, .pfd, .pfdGtn, .pfdMfd, .panel]
         case .iPad: return [.pfd, .pfdGtn, .pfdMfd, .quad]
+        case .iPhone: return [.pfd, .pfdGtn, .gi275]
         case .duoUnfolded: return [.duoStack, .duoSplit, .pfd, .pfdGtn]
         case .duoFolded: return [.gi275]
         }
@@ -187,6 +190,7 @@ enum FirstTimeSetupStore {
             SettingKey.cockpitLaunchCount,
             SettingKey.defaultPanelMac,
             SettingKey.defaultPanelIPad,
+            SettingKey.defaultPanelIPhone,
             SettingKey.defaultPanelDuoUnfolded,
             SettingKey.defaultPanelDuoFolded,
             SettingKey.host,

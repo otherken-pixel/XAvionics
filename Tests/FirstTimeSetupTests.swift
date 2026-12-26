@@ -169,13 +169,14 @@ final class FirstTimeSetupTests: XCTestCase {
         )
         XCTAssertEqual(
             DeviceClass.inferred(isMac: false, idiomIsPhone: true, screenMinSide: 390, screenMaxSide: 844),
-            .iPad,
+            .iPhone,
             "Ordinary iPhones must not be classified as a folded Duo"
         )
         XCTAssertEqual(
             DeviceClass.inferred(isMac: false, idiomIsPhone: true, screenMinSide: 430, screenMaxSide: 932),
-            .iPad
+            .iPhone
         )
+        XCTAssertEqual(FirstTimeSetupStore.factoryDefaultPanel(for: .iPhone), .pfd)
         XCTAssertEqual(FirstTimeSetupStore.factoryDefaultPanel(for: .duoFolded), .gi275)
         XCTAssertEqual(FirstTimeSetupStore.panelChoices(for: .duoFolded), [.gi275])
 

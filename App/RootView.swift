@@ -548,6 +548,7 @@ struct RootView: View {
         }
         .onChange(of: screen) { _, new in
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
+            PilotProfileStore.shared.noteLastScreen(new)
             if new == .atcCoach { showATC = false }
         }
         .onChange(of: setup.isPresenting) { _, presenting in
@@ -569,6 +570,14 @@ struct RootView: View {
                 _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
             }
         }
+        .onChange(of: duoSplitRightPane) { _, new in
+            guard !PilotProfileStore.shared.isApplyingProfile else { return }
+            PilotProfileStore.shared.notePaneChoice("duoSplitRightPane", value: new)
+        }
+        .onChange(of: gduFullPFD) { _, full in
+            guard !PilotProfileStore.shared.isApplyingProfile else { return }
+            PilotProfileStore.shared.noteSplitOrFull(full ? "full" : "split")
+        }
         .aiATCConsentAlerts(atc: cockpit.atc)
     }
 
@@ -580,6 +589,8 @@ struct RootView: View {
         guard screen == launch || screen == .duoStack || screen == .pfd else { return }
         if FirstTimeSetupStore.storedDefaultPanel(for: .duoUnfolded) != nil {
             screen = FirstTimeSetupStore.resolvedDefaultPanel(for: .duoUnfolded)
+        } else if let profileScreen = PilotProfileStore.shared.launchScreen(for: .duoUnfolded) {
+            screen = profileScreen
         } else if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
             screen = .duoStack
         }
@@ -1222,6 +1233,8 @@ struct SettingsView: View {
     @AppStorage(SettingKey.showCockpitTips) private var showCockpitTips = true
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var showStore = false
+    @ObservedObject private var profileStore = PilotProfileStore.shared
+    @ObservedObject private var profileSync = CloudProfileSyncEngine.shared
     @Environment(\.dismiss) private var dismiss
 
     private var activeProfile: AircraftProfile { AircraftProfile.forID(profileID) }
@@ -1250,6 +1263,14 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                PilotProfileSettingsSections(
+                    store: profileStore,
+                    sync: profileSync,
+                    host: $host,
+                    screen: $screen,
+                    bench: $bench,
+                    deviceClass: settingsDeviceClass
+                )
                 AIATCSettingsFormSections()
                 Section("ATC Radio & Coach") {
                     LabeledContent("Tail Number") {
@@ -1619,6 +1640,7 @@ struct SettingsView: View {
             .toolbar {
                 Button("Done") {
                     save(host, screen, bench)
+                    PilotProfileStore.shared.captureActiveProfileFromRuntime()
                     dismiss()
                 }
             }

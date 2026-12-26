@@ -28,6 +28,11 @@ final class Cockpit: ObservableObject {
     }
 
     init() {
+        PilotProfileStore.shared.bootstrap()
+        PilotProfileStore.shared.attach(atc: atc)
+        if let profileID = PilotProfileStore.shared.activeProfileID {
+            CoachingSessionStore.shared.bootstrap(profileID: profileID)
+        }
         navigator.attach(link)
         simulator.attach(link: link, navigator: navigator)
         atc.attach(link: link, navigator: navigator, simulator: simulator)
@@ -74,6 +79,8 @@ final class Cockpit: ObservableObject {
         rsgGfc500.start(link: link, navigator: navigator)
         tracker.start(link: link, navigator: navigator)
         alerts.start(link: link, navigator: navigator)
+        atc.reloadPersistedSettings()
+        CloudProfileSyncEngine.shared.start()
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -237,14 +244,24 @@ struct AvionicsApp: App {
                     cockpit.connext.handleIncomingFile(url)
                 }
         } defaultValue: {
-            return FirstTimeSetupStore.launchScreen()
+            PilotProfileStore.shared.bootstrap()
+            let device = DeviceClass.current()
+            if let stored = FirstTimeSetupStore.storedDefaultPanel(for: device) {
+                return stored
+            }
+            if let screen = PilotProfileStore.shared.launchScreen(for: device) {
+                return screen
+            }
+            return FirstTimeSetupStore.launchScreen(device: device)
         }
         .commands { CockpitCommands(link: cockpit.link, navigator: cockpit.navigator, simulator: cockpit.simulator, atc: cockpit.atc) }
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:
                 cockpit.resumeLink(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
+                Task { await CloudProfileSyncEngine.shared.sync() }
             case .background:
+                PilotProfileStore.shared.captureActiveProfileFromRuntime()
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }
                 cockpit.navigator.release()

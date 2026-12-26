@@ -123,9 +123,30 @@ final class ApproachTracker: ObservableObject {
         isRecording = false
         guard samples.count >= 8 else { samples = []; liveSampleCount = 0; return }
 
-        reports.insert(Self.report(title: activeTitle, samples: samples), at: 0)
+        let report = Self.report(title: activeTitle, samples: samples)
+        reports.insert(report, at: 0)
         if reports.count > 10 { reports = Array(reports.prefix(10)) }
         save()
+        if let profileID = PilotProfileStore.shared.activeProfileID {
+            CoachingSessionStore.shared.bootstrap(profileID: profileID)
+            CoachingSessionStore.shared.append(
+                CoachingSessionRecord(
+                    sessionID: report.id,
+                    profileID: profileID,
+                    timestamp: report.completedAt,
+                    scenarioID: report.title,
+                    kind: .approach,
+                    overallScore: nil,
+                    grade: report.grade.rawValue,
+                    categoryScores: [:],
+                    readbackAccuracy: nil,
+                    mistakes: report.notes,
+                    deviceClass: DeviceClass.current(),
+                    title: report.title,
+                    route: nil
+                )
+            )
+        }
         samples = []
         liveSampleCount = 0
     }
