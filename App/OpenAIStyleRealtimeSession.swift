@@ -74,6 +74,7 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
 
     private var socket: RealtimeSocket
     private var receiveTask: Task<Void, Never>?
+    private var sendTail: Task<Void, Never> = Task {}
     private var generation = 0
     private var pttActive = false
     private var currentModelTranscript = ""
@@ -88,10 +89,27 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
     private var turnGeneration = 0
     private var cancelledTurns = Set<Int>()
     private var pendingResponseCreateTurns: [Int] = []
-    private var cancelledCreatesAwaitingCreated = 0
     private var awaitingUserTranscript = false
     private var activeUserItemId: String?
     private var ignoredUserItemIds = Set<String>()
+    private var lastConversationItemId: String?
+    private var pendingUserTurns: [PendingUserTurn] = []
+    private var unboundUserTranscripts: [UnboundUserTranscript] = []
+
+    private struct PendingUserTurn {
+        var turn: Int
+        var expectedItemId: String?
+        var expectedPreviousItemId: String?
+        var assignedItemId: String?
+        var abandoned: Bool
+        var isPTT: Bool
+    }
+
+    private struct UnboundUserTranscript {
+        var itemId: String
+        var text: String
+        var isFinal: Bool
+    }
 
     init(
         id: AIProviderID,
@@ -137,7 +155,9 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
             instructions: systemInstruction
         )
         try await send(OpenAIStyleRealtimeMapper.sessionUpdateEvent(config: config))
-        try await send(OpenAIStyleRealtimeMapper.silentContextEvent(snapshotJSON, updated: false))
+        let initialItemId = OpenAIStyleRealtimeMapper.makeClientItemId()
+        try await send(OpenAIStyleRealtimeMapper.silentContextEvent(snapshotJSON, updated: false, itemId: initialItemId))
+        lastConversationItemId = initialItemId
         guard attempt == generation else { throw CancellationError() }
 
         isConnected = true
@@ -151,6 +171,8 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         generation += 1
         receiveTask?.cancel()
         receiveTask = nil
+        sendTail.cancel()
+        sendTail = Task {}
         socket.close()
         pttActive = false
         resetTurnState()
@@ -158,7 +180,9 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         ignoredUserItemIds.removeAll()
         cancelledTurns.removeAll()
         pendingResponseCreateTurns.removeAll()
-        cancelledCreatesAwaitingCreated = 0
+        pendingUserTurns.removeAll()
+        unboundUserTranscripts.removeAll()
+        lastConversationItemId = nil
         activeResponseId = nil
         activeUserItemId = nil
         awaitingUserTranscript = false
@@ -171,7 +195,7 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         cancelInFlightResponse()
         beginNewTurn()
         pttActive = true
-        Task { try? await send(OpenAIStyleRealtimeMapper.audioClearEvent()) }
+        enqueueSend([OpenAIStyleRealtimeMapper.audioClearEvent()])
     }
 
     func appendPCM16k(_ pcmData: Data) {
@@ -179,7 +203,7 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         let framed = inputSampleRate == 16_000
             ? pcmData
             : ATCPCM16Resampler.resample(pcmData, fromRate: 16_000, toRate: inputSampleRate)
-        Task { try? await send(OpenAIStyleRealtimeMapper.audioAppendEvent(pcm: framed)) }
+        enqueueSend([OpenAIStyleRealtimeMapper.audioAppendEvent(pcm: framed)])
     }
 
     func endPTT() {
@@ -187,17 +211,25 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         pttActive = false
         awaitingUserTranscript = true
         let turn = turnGeneration
+        pendingUserTurns.append(
+            PendingUserTurn(
+                turn: turn,
+                expectedItemId: nil,
+                expectedPreviousItemId: lastConversationItemId,
+                assignedItemId: nil,
+                abandoned: false,
+                isPTT: true
+            )
+        )
         noteResponseCreateSent(for: turn)
-        Task {
-            for event in OpenAIStyleRealtimeMapper.pttCommitEvents(turn: turn) {
-                try? await send(event)
-            }
-        }
+        enqueueSend(OpenAIStyleRealtimeMapper.pttCommitEvents(turn: turn))
     }
 
     func sendSilentContext(_ snapshotJSON: String) {
         guard isConnected else { return }
-        Task { try? await send(OpenAIStyleRealtimeMapper.silentContextEvent(snapshotJSON, updated: true)) }
+        let itemId = OpenAIStyleRealtimeMapper.makeClientItemId()
+        lastConversationItemId = itemId
+        enqueueSend([OpenAIStyleRealtimeMapper.silentContextEvent(snapshotJSON, updated: true, itemId: itemId)])
     }
 
     func sendTextTurn(_ text: String, immediate: Bool) {
@@ -206,15 +238,27 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         beginNewTurn()
         awaitingUserTranscript = true
         let turn = turnGeneration
+        let itemId = OpenAIStyleRealtimeMapper.makeClientItemId()
+        lastConversationItemId = itemId
+        pendingUserTurns.append(
+            PendingUserTurn(
+                turn: turn,
+                expectedItemId: itemId,
+                expectedPreviousItemId: nil,
+                assignedItemId: itemId,
+                abandoned: false,
+                isPTT: false
+            )
+        )
+        activeUserItemId = itemId
         if immediate {
             noteResponseCreateSent(for: turn)
         }
-        Task {
-            try? await send(OpenAIStyleRealtimeMapper.textTurnEvent(text))
-            if immediate {
-                try? await send(OpenAIStyleRealtimeMapper.responseCreateEvent(turn: turn))
-            }
+        var events = [OpenAIStyleRealtimeMapper.textTurnEvent(text, itemId: itemId)]
+        if immediate {
+            events.append(OpenAIStyleRealtimeMapper.responseCreateEvent(turn: turn))
         }
+        enqueueSend(events)
     }
 
     /// Test hook: feed a server event without a live WebSocket.
@@ -225,6 +269,17 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
     private func send(_ event: [String: Any]) async throws {
         let text = try OpenAIStyleRealtimeMapper.encode(event)
         try await socket.send(text: text)
+    }
+
+    private func enqueueSend(_ events: [[String: Any]]) {
+        let previous = sendTail
+        sendTail = Task { @MainActor [weak self] in
+            _ = await previous.result
+            guard let self, self.isConnected, !Task.isCancelled else { return }
+            for event in events {
+                try? await self.send(event)
+            }
+        }
     }
 
     private func receiveLoop(attempt: Int) async {
@@ -272,19 +327,11 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
             }
             acceptingResponseEvents = true
         case .userAudioItem(let itemId):
-            bindUserItemIfCurrentTurn(itemId)
+            observeUserItem(itemId, previousItemId: decoded.previousItemId, isCommit: true)
+        case .userItemCreated(let itemId):
+            observeUserItem(itemId, previousItemId: decoded.previousItemId, isCommit: false)
         case .userTranscript(let text, let isFinal):
-            if let itemId = decoded.itemId {
-                bindUserItemIfCurrentTurn(itemId)
-            }
-            if isFinal {
-                currentUserTranscript = text
-                onUserTranscript?(text)
-            } else if flavor == .grok {
-                currentUserTranscript = text
-            } else {
-                currentUserTranscript += text
-            }
+            handleUserTranscript(text, isFinal: isFinal, itemId: decoded.itemId)
         case .modelTranscript(let text, let isFinal):
             turnHasSpokenOutput = true
             if isFinal {
@@ -312,20 +359,9 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
     private func shouldIgnore(_ decoded: OpenAIStyleRealtimeMapper.DecodedServerEvent) -> Bool {
         if case .sessionReady = decoded.event { return false }
         if case .error = decoded.event { return false }
-        if case .userAudioItem = decoded.event {
-            let ignore = shouldIgnoreUserItem(decoded.itemId)
-            if ignore, let itemId = decoded.itemId, !itemId.isEmpty {
-                ignoredUserItemIds.insert(itemId)
-            }
-            return ignore
-        }
-        if case .userTranscript = decoded.event {
-            let ignore = shouldIgnoreUserTranscript(decoded)
-            if ignore, let itemId = decoded.itemId, !itemId.isEmpty {
-                ignoredUserItemIds.insert(itemId)
-            }
-            return ignore
-        }
+        if case .userAudioItem = decoded.event { return false }
+        if case .userItemCreated = decoded.event { return false }
+        if case .userTranscript = decoded.event { return false }
         if case .responseCreated = decoded.event { return false }
         if let responseId = decoded.responseId, ignoredResponseIds.contains(responseId) {
             return true
@@ -339,33 +375,107 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         return false
     }
 
-    private func shouldIgnoreUserItem(_ itemId: String?) -> Bool {
-        guard let itemId, !itemId.isEmpty else { return true }
-        if ignoredUserItemIds.contains(itemId) { return true }
-        if let activeUserItemId, activeUserItemId != itemId { return true }
-        if !awaitingUserTranscript && activeUserItemId == nil { return true }
-        return false
-    }
-
-    private func shouldIgnoreUserTranscript(_ decoded: OpenAIStyleRealtimeMapper.DecodedServerEvent) -> Bool {
-        if let itemId = decoded.itemId, !itemId.isEmpty {
-            return shouldIgnoreUserItem(itemId)
-        }
-        return !awaitingUserTranscript
-    }
-
-    private func bindUserItemIfCurrentTurn(_ itemId: String) {
+    private func observeUserItem(_ itemId: String, previousItemId: String?, isCommit: Bool) {
         guard !itemId.isEmpty else { return }
+        let previousLastKnown = lastConversationItemId
+        lastConversationItemId = itemId
         if ignoredUserItemIds.contains(itemId) { return }
-        if !awaitingUserTranscript {
-            ignoredUserItemIds.insert(itemId)
+
+        if let index = pendingUserTurns.firstIndex(where: { $0.expectedItemId == itemId || $0.assignedItemId == itemId }) {
+            assignPendingUserTurn(at: index, itemId: itemId)
             return
         }
-        if activeUserItemId == nil {
-            activeUserItemId = itemId
-        } else if activeUserItemId != itemId {
-            ignoredUserItemIds.insert(itemId)
+
+        if isCommit, let index = matchingPendingPTTIndex(previousItemId: previousItemId, previousLastKnown: previousLastKnown) {
+            assignPendingUserTurn(at: index, itemId: itemId)
+            return
         }
+
+        if !isCommit {
+            // Text/context items are bound only by the client-generated ID recorded for that turn.
+            return
+        }
+
+        if let activeUserItemId, activeUserItemId == itemId { return }
+        ignoredUserItemIds.insert(itemId)
+    }
+
+    private func matchingPendingPTTIndex(previousItemId: String?, previousLastKnown: String?) -> Int? {
+        let unassigned = pendingUserTurns.indices.filter {
+            pendingUserTurns[$0].isPTT && pendingUserTurns[$0].assignedItemId == nil
+        }
+        if let previousItemId {
+            if let match = unassigned.first(where: { pendingUserTurns[$0].expectedPreviousItemId == previousItemId }) {
+                return match
+            }
+            // A later commit can point at the item created by an earlier outstanding commit.
+            if previousItemId == previousLastKnown {
+                return unassigned.first
+            }
+            return nil
+        }
+        // previous_item_id missing: FIFO among outstanding PTT commits.
+        return unassigned.first
+    }
+
+    private func assignPendingUserTurn(at index: Int, itemId: String) {
+        pendingUserTurns[index].assignedItemId = itemId
+        let pending = pendingUserTurns[index]
+        if pending.abandoned || pending.turn != turnGeneration {
+            ignoredUserItemIds.insert(itemId)
+            dropUnboundTranscripts(for: itemId)
+            return
+        }
+        activeUserItemId = itemId
+        replayUnboundTranscripts(for: itemId)
+    }
+
+    private func handleUserTranscript(_ text: String, isFinal: Bool, itemId: String?) {
+        if let itemId, !itemId.isEmpty {
+            if ignoredUserItemIds.contains(itemId) { return }
+            if activeUserItemId == itemId {
+                emitUserTranscript(text, isFinal: isFinal)
+                return
+            }
+            if pendingUserTurns.contains(where: { $0.assignedItemId == itemId && ($0.abandoned || $0.turn != turnGeneration) }) {
+                ignoredUserItemIds.insert(itemId)
+                return
+            }
+            if pendingUserTurns.contains(where: { $0.expectedItemId == itemId && $0.turn == turnGeneration && !$0.abandoned }) {
+                activeUserItemId = itemId
+                emitUserTranscript(text, isFinal: isFinal)
+                return
+            }
+            unboundUserTranscripts.append(UnboundUserTranscript(itemId: itemId, text: text, isFinal: isFinal))
+            return
+        }
+        guard awaitingUserTranscript, activeUserItemId != nil || pendingUserTurns.contains(where: {
+            $0.turn == turnGeneration && !$0.abandoned
+        }) else { return }
+        emitUserTranscript(text, isFinal: isFinal)
+    }
+
+    private func emitUserTranscript(_ text: String, isFinal: Bool) {
+        if isFinal {
+            currentUserTranscript = text
+            onUserTranscript?(text)
+        } else if flavor == .grok {
+            currentUserTranscript = text
+        } else {
+            currentUserTranscript += text
+        }
+    }
+
+    private func replayUnboundTranscripts(for itemId: String) {
+        let matched = unboundUserTranscripts.filter { $0.itemId == itemId }
+        unboundUserTranscripts.removeAll { $0.itemId == itemId }
+        for transcript in matched {
+            emitUserTranscript(transcript.text, isFinal: transcript.isFinal)
+        }
+    }
+
+    private func dropUnboundTranscripts(for itemId: String) {
+        unboundUserTranscripts.removeAll { $0.itemId == itemId }
     }
 
     private func consumeCancelledResponseCreated(_ decoded: OpenAIStyleRealtimeMapper.DecodedServerEvent) -> Bool {
@@ -377,16 +487,18 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
             }
             return false
         }
-        if let pendingTurn = pendingResponseCreateTurns.first, cancelledTurns.contains(pendingTurn) {
+        guard let pendingTurn = pendingResponseCreateTurns.first, cancelledTurns.contains(pendingTurn) else {
+            return false
+        }
+        let laterLiveCreatePending = pendingResponseCreateTurns.dropFirst().contains { !cancelledTurns.contains($0) }
+        if laterLiveCreatePending {
+            // A cancelled create may never emit response.created. Do not consume the next turn.
             pendingResponseCreateTurns.removeFirst()
-            ignoreCancelledResponse(responseId, turn: pendingTurn)
-            return true
+            return false
         }
-        if cancelledCreatesAwaitingCreated > 0 {
-            ignoreCancelledResponse(responseId, turn: nil)
-            return true
-        }
-        return false
+        pendingResponseCreateTurns.removeFirst()
+        ignoreCancelledResponse(responseId, turn: pendingTurn)
+        return true
     }
 
     private func ignoreCancelledResponse(_ responseId: String?, turn: Int?) {
@@ -396,9 +508,6 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         if let turn {
             cancelledTurns.insert(turn)
             pendingResponseCreateTurns.removeAll { $0 == turn }
-        }
-        if cancelledCreatesAwaitingCreated > 0 {
-            cancelledCreatesAwaitingCreated -= 1
         }
         if activeResponseId == responseId {
             activeResponseId = nil
@@ -415,16 +524,18 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         let shouldRequestFollowUp = !turnHasSpokenOutput
         let turn = turnGeneration
         let responseId = activeResponseId
-        Task {
-            guard isCurrentTurnActive(turn, responseId: responseId) else { return }
-            try? await send(OpenAIStyleRealtimeMapper.functionCallOutputEvent(
-                callId: callId,
-                outputJSON: "{\"status\":\"applied\"}"
-            ))
-            guard isCurrentTurnActive(turn, responseId: responseId) else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrentTurnActive(turn, responseId: responseId) else { return }
+            self.enqueueSend([
+                OpenAIStyleRealtimeMapper.functionCallOutputEvent(
+                    callId: callId,
+                    outputJSON: "{\"status\":\"applied\"}"
+                )
+            ])
+            guard self.isCurrentTurnActive(turn, responseId: responseId) else { return }
             if shouldRequestFollowUp {
-                noteResponseCreateSent(for: turn)
-                try? await send(OpenAIStyleRealtimeMapper.responseCreateEvent(turn: turn))
+                self.noteResponseCreateSent(for: turn)
+                self.enqueueSend([OpenAIStyleRealtimeMapper.responseCreateEvent(turn: turn)])
             }
         }
     }
@@ -449,17 +560,21 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         cancelledTurns.insert(turnGeneration)
         if let activeResponseId {
             ignoredResponseIds.insert(activeResponseId)
-        } else if pendingResponseCreateTurns.contains(turnGeneration) || awaitingUserTranscript {
-            cancelledCreatesAwaitingCreated += 1
         }
         acceptingResponseEvents = false
         activeResponseId = nil
-        Task { try? await send(OpenAIStyleRealtimeMapper.responseCancelEvent()) }
+        enqueueSend([OpenAIStyleRealtimeMapper.responseCancelEvent()])
     }
 
     private func beginNewTurn() {
         if let activeUserItemId {
             ignoredUserItemIds.insert(activeUserItemId)
+        }
+        for index in pendingUserTurns.indices where pendingUserTurns[index].turn == turnGeneration {
+            pendingUserTurns[index].abandoned = true
+            if let assigned = pendingUserTurns[index].assignedItemId {
+                ignoredUserItemIds.insert(assigned)
+            }
         }
         turnGeneration += 1
         resetTurnState()

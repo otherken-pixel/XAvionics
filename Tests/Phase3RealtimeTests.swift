@@ -146,7 +146,7 @@ final class Phase3RealtimeTests: XCTestCase {
         XCTAssertEqual(append["type"] as? String, "input_audio_buffer.append")
         XCTAssertEqual(append["audio"] as? String, pcm.base64EncodedString())
 
-        let commits = OpenAIStyleRealtimeMapper.pttCommitEvents()
+        let commits = OpenAIStyleRealtimeMapper.pttCommitEvents(turn: 1)
         XCTAssertEqual(commits.count, 2)
         XCTAssertEqual(commits[0]["type"] as? String, "input_audio_buffer.commit")
         XCTAssertEqual(commits[1]["type"] as? String, "response.create")
@@ -666,11 +666,73 @@ final class Phase3RealtimeTests: XCTestCase {
         session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_old","transcript":"Previous PTT call"}"#)
         XCTAssertTrue(heard.isEmpty, "Late transcript from the previous PTT must not be treated as the new call")
         session.endPTT()
-        session.ingestServerEventForTests(#"{"type":"input_audio_buffer.committed","item_id":"item_new"}"#)
+        let initialItemId = try initialClientItemId(from: socket)
+        session.ingestServerEventForTests(#"{"type":"input_audio_buffer.committed","previous_item_id":"\#(initialItemId)","item_id":"item_old"}"#)
+        session.ingestServerEventForTests(#"{"type":"input_audio_buffer.committed","previous_item_id":"item_old","item_id":"item_new"}"#)
         session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_new","transcript":"Greer Approach, Cirrus 224SR"}"#)
         XCTAssertEqual(heard, ["Greer Approach, Cirrus 224SR"])
         session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_old","transcript":"Previous PTT call"}"#)
         XCTAssertEqual(heard, ["Greer Approach, Cirrus 224SR"])
+        session.disconnect()
+    }
+
+    func testLateUnobservedPriorPTTItemDoesNotBindAfterNextCommit() async throws {
+        let socket = MockRealtimeSocket()
+        let session = GrokRealtimeATCSession(socket: socket)
+        var heard: [String] = []
+        session.onUserTranscript = { heard.append($0) }
+        try await session.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        try await waitForSentCount(socket, atLeast: 2)
+        let initialItemId = try initialClientItemId(from: socket)
+
+        session.beginPTT()
+        session.endPTT()
+        session.beginPTT()
+        session.endPTT()
+        session.ingestServerEventForTests(#"{"type":"input_audio_buffer.committed","previous_item_id":"\#(initialItemId)","item_id":"item_old"}"#)
+        session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_old","transcript":"Previous PTT call"}"#)
+        XCTAssertTrue(heard.isEmpty, "A late prior PTT item must not bind after the next commit")
+
+        session.ingestServerEventForTests(#"{"type":"input_audio_buffer.committed","previous_item_id":"item_old","item_id":"item_new"}"#)
+        session.ingestServerEventForTests(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_new","transcript":"Cirrus 224SR, request taxi"}"#)
+        XCTAssertEqual(heard, ["Cirrus 224SR, request taxi"])
+        session.disconnect()
+    }
+
+    func testCancelledCreateWithoutCreatedDoesNotDropNextResponse() async throws {
+        let socket = MockRealtimeSocket()
+        let session = OpenAIRealtimeATCSession(socket: socket)
+        var finals: [String] = []
+        session.onModelTranscript = { text, isFinal in
+            if isFinal { finals.append(text) }
+        }
+        try await session.connect(apiKey: "ok", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.beginPTT()
+        session.endPTT()
+        try await waitForSentCount(socket, atLeast: 5)
+        session.beginPTT()
+        session.endPTT()
+        try await waitForSentCount(socket, atLeast: 8)
+
+        let creates = socket.sentObjects().filter { ($0["type"] as? String) == "response.create" }
+        XCTAssertGreaterThanOrEqual(creates.count, 2)
+        for create in creates {
+            let response = try XCTUnwrap(create["response"] as? [String: Any])
+            let metadata = try XCTUnwrap(response["metadata"] as? [String: Any])
+            XCTAssertNotNil(metadata["xavionics_turn"], "Every response.create must carry a turn ID")
+        }
+
+        let types = socket.sentObjects().compactMap { $0["type"] as? String }
+        if let cancelIndex = types.firstIndex(of: "response.cancel"),
+           let secondCreateIndex = types.lastIndex(of: "response.create") {
+            XCTAssertLessThan(cancelIndex, secondCreateIndex, "Cancel must be serialized before the next response.create")
+        }
+
+        // The cancelled create never produced response.created. The next turn must still be accepted.
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_next"}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.done","response_id":"resp_next","transcript":"Cirrus 4SR, radar contact."}"#)
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_next"}}"#)
+        XCTAssertEqual(finals, ["Cirrus 4SR, radar contact."])
         session.disconnect()
     }
 
@@ -761,6 +823,12 @@ final class Phase3RealtimeTests: XCTestCase {
     }
 
     // MARK: - Fixtures
+
+    private func initialClientItemId(from socket: MockRealtimeSocket) throws -> String {
+        let create = try XCTUnwrap(socket.sentObjects().first(where: { ($0["type"] as? String) == "conversation.item.create" }))
+        let item = try XCTUnwrap(create["item"] as? [String: Any])
+        return try XCTUnwrap(item["id"] as? String)
+    }
 
     private func waitForSentCount(_ socket: MockRealtimeSocket, atLeast count: Int) async throws {
         let deadline = Date().addingTimeInterval(2)
