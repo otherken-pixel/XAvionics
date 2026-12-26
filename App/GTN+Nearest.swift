@@ -151,7 +151,7 @@ extension GTNView {
             .buttonStyle(.plain)
             if let radio {
                 key("\(radio.code) \(String(format: "%.3f", Double(radio.khz) / 1000))") {
-                    set(.com1Standby, Double(radio.khz))
+                    set(comStandbyRef, Double(radio.khz))
                 }
                 .frame(width: 118)
             }

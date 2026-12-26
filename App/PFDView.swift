@@ -52,8 +52,8 @@ struct PFDView: View {
     @ObservedObject var glide = SmartGlide.shared
     @State var runways = RunwayDatabase.empty
 
-    @State var leftSetsCourse = false
-    @State var rightMode = RightKnob.baro
+    @State var knobFunction = KnobFunction.hdg
+    @State private var showAdvisories = false
     @State var bearing = Bearing.off
     @State var bearing2 = Bearing.off
     @State var timerStart: Date?
@@ -81,7 +81,19 @@ struct PFDView: View {
     static let leftKnob = CGPoint(x: 96, y: 760)
     static let rightKnob = CGPoint(x: 1084, y: 760)
 
-    enum RightKnob: Int { case baro, altitude, minimums }
+    enum KnobFunction: Int, CaseIterable {
+        case hdg, alt, vs, baro, crs, ias
+        var label: String {
+            switch self {
+            case .hdg: return "HDG"
+            case .alt: return "ALT"
+            case .vs: return "VS"
+            case .baro: return "BARO"
+            case .crs: return "CRS"
+            case .ias: return "IAS"
+            }
+        }
+    }
     enum Bearing: Int { case off, nav1, nav2, gps }
 
     // Hit zones on the 1180x820 canvas
@@ -99,25 +111,9 @@ struct PFDView: View {
     static let bearingArea = CGRect(x: 318, y: 620, width: 100, height: 50)
     static let bearing2Area = CGRect(x: 210, y: 620, width: 100, height: 50)
     static let hsiModeArea = CGRect(x: 210, y: 556, width: 100, height: 50)
-    // Direct tap zones on knob mode labels under each knob
-    private static let leftHdgLabelArea = CGRect(x: 42, y: 794, width: 52, height: 26)
-    private static let leftCrsLabelArea = CGRect(x: 98, y: 794, width: 52, height: 26)
-    private static let rightBaroLabelArea = CGRect(x: 1012, y: 794, width: 48, height: 26)
-    private static let rightAltLabelArea = CGRect(x: 1060, y: 794, width: 48, height: 26)
-    private static let rightMinLabelArea = CGRect(x: 1108, y: 794, width: 48, height: 26)
-
-    // Bezel step buttons beside knobs (great for Mac mouse clicks & iPad taps)
-    static let leftOuterMinus = CGRect(x: 160, y: 722, width: 46, height: 34)
-    static let leftOuterPlus = CGRect(x: 212, y: 722, width: 46, height: 34)
-    static let leftInnerMinus = CGRect(x: 160, y: 764, width: 46, height: 34)
-    static let leftInnerPlus = CGRect(x: 212, y: 764, width: 46, height: 34)
-    static let leftSyncBtn = CGRect(x: 266, y: 742, width: 72, height: 38)
-
-    static let rightOuterMinus = CGRect(x: 922, y: 722, width: 46, height: 34)
-    static let rightOuterPlus = CGRect(x: 974, y: 722, width: 46, height: 34)
-    static let rightInnerMinus = CGRect(x: 922, y: 764, width: 46, height: 34)
-    static let rightInnerPlus = CGRect(x: 974, y: 764, width: 46, height: 34)
-    static let rightSyncBtn = CGRect(x: 842, y: 742, width: 72, height: 38)
+    static let advisoriesArea = CGRect(x: 1000, y: 556, width: 100, height: 50)
+    static let splitFullArea = CGRect(x: 1000, y: 620, width: 100, height: 50)
+    @AppStorage(SettingKey.gduFullPFD) var gduFullPFD = false
 
     private var svtCamera: SVTCamera? {
         guard svtEnabled, isLive, (values[.failAhars] ?? 0) < 6,
@@ -167,6 +163,7 @@ struct PFDView: View {
             }
             if reversionary { reversionaryStrip }
             if showMenu { pfdMenuOverlay }
+            if showAdvisories { advisoriesOverlay }
             if let activePad = keypad { keypadOverlay(activePad) }
         }
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
@@ -182,6 +179,33 @@ struct PFDView: View {
         .onChange(of: currentVerticalActive) { old, new in
             if new != nil && new != old { vertCaptureAt = Date() }
         }
+    }
+
+    private var advisoriesOverlay: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Advisories").font(.headline).foregroundStyle(.yellow)
+                Spacer()
+                Button("Close") { showAdvisories = false }
+                    .font(.subheadline.bold())
+            }
+            if navigator.advisories.isEmpty {
+                Text("No advisories").foregroundStyle(.gray)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(navigator.advisories, id: \.self) { msg in
+                            Text("• \(msg)").font(.subheadline).foregroundStyle(.yellow)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 420, maxHeight: 280)
+        .background(Color(white: 0.08).opacity(0.96), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.yellow.opacity(0.5), lineWidth: 1))
+        .padding()
     }
 
     private func pfdViewport(size: CGSize) -> some View {
@@ -217,7 +241,7 @@ struct PFDView: View {
                 if turned == 0 {
                     let dLeft = hypot(start.x - Self.leftKnob.x, start.y - Self.leftKnob.y)
                     let dRight = hypot(start.x - Self.rightKnob.x, start.y - Self.rightKnob.y)
-                    dragOuter = (dLeft > 24 && dLeft < 64) || (dRight > 24 && dRight < 64)
+                    dragOuter = (dLeft > 22 && dLeft < 64) || (dRight > 22 && dRight < 64)
                 }
                 turn(start: start, travel: drag.translation.height / scale, outer: dragOuter)
             }
@@ -304,35 +328,52 @@ struct PFDView: View {
         }
     }
 
-    private func stepLeft(_ amount: Double) {
-        if leftSetsCourse {
+    private func cycleKnobFunction(_ clicks: Int) {
+        let all = KnobFunction.allCases
+        let next = (knobFunction.rawValue + clicks % all.count + all.count) % all.count
+        knobFunction = KnobFunction(rawValue: next) ?? .hdg
+    }
+
+    private func adjustActiveReference(_ clicks: Double) {
+        switch knobFunction {
+        case .hdg:
+            if let val = values[.headingBug] { set(.headingBug, wrapped(val.rounded() + clicks)) }
+        case .crs:
             if Int(values[.source] ?? 2) == 2 {
-                if navigator.obsCourse != nil {
-                    navigator.turnOBS(amount)
-                }
-                // In GPS non-OBS mode, real G500 TXi auto-slews DTK and ignores CRS turns.
+                if navigator.obsCourse != nil { navigator.turnOBS(clicks) }
             } else if let val = values[.course] {
-                set(.course, wrapped(val.rounded() + amount))
+                set(.course, wrapped(val.rounded() + clicks))
             }
-        } else if let val = values[.headingBug] {
-            set(.headingBug, wrapped(val.rounded() + amount))
+        case .alt:
+            guard let val = values[.selectedAltitude] else { return }
+            set(.selectedAltitude, max(0, (val / 100).rounded() * 100 + clicks * 100))
+        case .vs:
+            let cur = values[.selectedVerticalSpeed] ?? 0
+            set(.selectedVerticalSpeed, XPlaneLink.clampVS(cur + clicks * 100))
+        case .baro:
+            guard let val = values[.baro] else { return }
+            set(.baro, max(28.00, min(31.00, ((val * 100).rounded() + clicks) / 100)))
+        case .ias:
+            let vne = values[.vne] ?? 204
+            let cur = values[.selectedAirspeed] ?? values[.airspeed] ?? 100
+            set(.selectedAirspeed, XPlaneLink.clampIAS(cur + clicks, vne: vne))
         }
     }
 
-    private func stepRight(_ clicks: Double, coarse: Bool) {
-        switch rightMode {
-        case .minimums:
-            let step = coarse ? 100 : 10
-            let base = minimums == 0 ? Int((values[.altitude] ?? 0) / 10) * 10 : minimums
-            minimums = max(0, base + Int(clicks) * step)
-        case .altitude:
-            guard let val = values[.selectedAltitude] else { return }
-            let step = coarse ? 1000.0 : 100.0
-            set(.selectedAltitude, max(0, (val / 100).rounded() * 100 + clicks * step))
+    private func syncActiveReference() {
+        switch knobFunction {
+        case .hdg:
+            if let hdg = values[.heading] { set(.headingBug, hdg.rounded()) }
+        case .crs:
+            centerCourseToStation()
+        case .alt:
+            if let alt = values[.altitude] { set(.selectedAltitude, (alt / 100).rounded() * 100) }
+        case .vs:
+            if let vs = values[.verticalSpeed] { set(.selectedVerticalSpeed, XPlaneLink.clampVS((vs / 100).rounded() * 100)) }
         case .baro:
-            guard let val = values[.baro] else { return }
-            let step = coarse ? 10.0 : 1.0
-            set(.baro, max(28.00, min(31.00, ((val * 100).rounded() + clicks * step) / 100)))
+            toggleStdBaro()
+        case .ias:
+            if let ias = values[.airspeed] { set(.selectedAirspeed, XPlaneLink.clampIAS(ias.rounded(), vne: values[.vne] ?? 204)) }
         }
     }
 
@@ -344,69 +385,27 @@ struct PFDView: View {
         turned = total
         let amount = Double(clicks)
 
-        if hit(start, Self.leftKnob) {
-            stepLeft(amount * (outer ? 10 : 1))
-            CockpitHaptics.knobDetent(coarse: outer)
-        } else if hit(start, Self.rightKnob) {
-            stepRight(amount, coarse: outer)
+        if hit(start, Self.leftKnob) || hit(start, Self.rightKnob) {
+            if outer {
+                cycleKnobFunction(Int(amount))
+            } else {
+                adjustActiveReference(amount)
+            }
             CockpitHaptics.knobDetent(coarse: outer)
         }
     }
 
     func tap(_ point: CGPoint, scale: Double = 1.0) {
-        if hitZone(Self.leftHdgLabelArea, scale: scale, maxPadX: 2, maxPadY: 14).contains(point) {
-            leftSetsCourse = false
-            CockpitHaptics.softkeyTap()
-        } else if hitZone(Self.leftCrsLabelArea, scale: scale, maxPadX: 2, maxPadY: 14).contains(point) {
-            leftSetsCourse = true
-            CockpitHaptics.softkeyTap()
-        } else if hitZone(Self.rightBaroLabelArea, scale: scale, maxPadX: 1, maxPadY: 14).contains(point) {
-            rightMode = .baro
-            CockpitHaptics.softkeyTap()
-        } else if hitZone(Self.rightAltLabelArea, scale: scale, maxPadX: 1, maxPadY: 14).contains(point) {
-            rightMode = .altitude
-            CockpitHaptics.softkeyTap()
-        } else if hitZone(Self.rightMinLabelArea, scale: scale, maxPadX: 1, maxPadY: 14).contains(point) {
-            rightMode = .minimums
-            CockpitHaptics.softkeyTap()
-        } else if hit(point, Self.leftKnob) {
-            leftSetsCourse.toggle()
-            CockpitHaptics.softkeyTap()
-        } else if hit(point, Self.rightKnob) {
-            rightMode = RightKnob(rawValue: (rightMode.rawValue + 1) % 3) ?? .baro
-            CockpitHaptics.softkeyTap()
-        } else if hitZone(Self.leftOuterMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepLeft(-10); CockpitHaptics.knobDetent(coarse: true)
-        } else if hitZone(Self.leftOuterPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepLeft(10); CockpitHaptics.knobDetent(coarse: true)
-        } else if hitZone(Self.leftInnerMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepLeft(-1); CockpitHaptics.knobDetent(coarse: false)
-        } else if hitZone(Self.leftInnerPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepLeft(1); CockpitHaptics.knobDetent(coarse: false)
-        } else if hitZone(Self.leftSyncBtn, scale: scale, maxPadX: 6, maxPadY: 10).contains(point) {
-            if leftSetsCourse {
-                centerCourseToStation()
-            } else if let hdg = values[.heading] {
-                set(.headingBug, hdg.rounded())
-            }
+        if hit(point, Self.leftKnob) || hit(point, Self.rightKnob) {
+            syncActiveReference()
             CockpitHaptics.modeEngage()
-        } else if hitZone(Self.rightOuterMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepRight(-1, coarse: true); CockpitHaptics.knobDetent(coarse: true)
-        } else if hitZone(Self.rightOuterPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepRight(1, coarse: true); CockpitHaptics.knobDetent(coarse: true)
-        } else if hitZone(Self.rightInnerMinus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepRight(-1, coarse: false); CockpitHaptics.knobDetent(coarse: false)
-        } else if hitZone(Self.rightInnerPlus, scale: scale, maxPadX: 3, maxPadY: 4).contains(point) {
-            stepRight(1, coarse: false); CockpitHaptics.knobDetent(coarse: false)
-        } else if hitZone(Self.rightSyncBtn, scale: scale, maxPadX: 6, maxPadY: 10).contains(point) {
-            switch rightMode {
-            case .baro: set(.baro, 29.92)
-            case .altitude:
-                if let alt = values[.altitude] { set(.selectedAltitude, (alt / 100).rounded() * 100) }
-            case .minimums:
-                minimums = 0
-            }
-            CockpitHaptics.modeEngage()
+        } else if hitZone(Self.advisoriesArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
+            showAdvisories.toggle()
+            navigator.unread = false
+            CockpitHaptics.softkeyTap()
+        } else if hitZone(Self.splitFullArea, scale: scale, maxPadX: 4, maxPadY: 6).contains(point) {
+            gduFullPFD.toggle()
+            CockpitHaptics.softkeyTap()
         } else if hitZone(Self.hdgBoxArea, scale: scale).contains(point) {
             openKeypad(.hdg); CockpitHaptics.softkeyTap()
         } else if hitZone(Self.crsBoxArea, scale: scale).contains(point) {

@@ -20,8 +20,8 @@ Garmin-faithful iPadOS & Apple Silicon Mac IFR avionics suite for X-Plane 12, mo
   - Reverse **Panel → ForeFlight** QR code (`foreflightmobile://maps/search?q=...`) + optional **GDL90 + ForeFlight AHRS/Traffic** UDP `:4000` broadcaster
   - FastFind autocomplete, Direct-To, airways, wind-compensated holds with entry preview, HILPT prompts, OBS, parallel track, US SIDs/STARs/approaches, Visual approaches, angular LPV/LP scaling, VNAV/ALTV/VNAV Direct, Cold Temp Comp, auto VLOC→GPS missed approach, Radial/Distance user waypoints
 - **GFC 500, PMA1000BT, GTX 345 & GI 275 Standby**:
-  - Authentic GFC 500 layout with blue `LVL`, draggable vertical pitch wheel, yoke `AP DISC` (procedural **Cavalry Charge** audio), `TO/GA`, `CWS`
-  - PMA1000BT audio panel with live O/M/I marker lights, GTX 345 (`OFF`/`STBY`/`GND`/`ON`/`ALT` + 18s `IDENT`), and GI 275 round standby ADI/HSI with battery mode
+  - Authentic GFC 500 layout with blue `LVL` (wings level + 0 FPM), draggable vertical pitch wheel, yoke `AP DISC` (procedural **Cavalry Charge** audio), and yoke `GA`
+  - PMA1000BT audio panel with live O/M/I marker lights, GTX 345 (`OFF`/`SBY`/`ON`/`ALT` + 18s `IDENT`, VFR toggle, FUNC menus), and GI 275 round standby ADI/HSI with dual-concentric knob, corner touch buttons, and 60-minute battery countdown
 - **Cockpit Ergonomics & IFR Training**:
   - Default **2×2 Quad Cockpit** on Mac (PFD top-left, MFD top-right, Controls bottom-left, GTN 650Xi bottom-right) plus standalone & multi-window layouts
   - **Mac ↔ iPad Live Panel Sync** (`_xavionics._tcp` Master/Companion over Wi-Fi, encrypted and paired with a code) so an iPad can run as a synced touchscreen GTN 650Xi alongside a Mac PFD+MFD

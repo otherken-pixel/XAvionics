@@ -108,6 +108,7 @@ enum PanelSyncMessage: Codable, Equatable {
     case nudge(Double)
     case toggleTrackMode
     case toggleESP
+    case toggleVFR
     case ping
 }
 
@@ -264,6 +265,7 @@ final class PanelSync: ObservableObject {
             link.onCompanionNudge = { [weak self] dir in self?.sendToMaster(.nudge(dir)) }
             link.onCompanionToggleTrack = { [weak self] in self?.sendToMaster(.toggleTrackMode) }
             link.onCompanionToggleESP = { [weak self] in self?.sendToMaster(.toggleESP) }
+            link.onCompanionToggleVFR = { [weak self] in self?.sendToMaster(.toggleVFR) }
             link.start(host: "")
         } else {
             link.onCompanionPress = nil
@@ -272,6 +274,7 @@ final class PanelSync: ObservableObject {
             link.onCompanionNudge = nil
             link.onCompanionToggleTrack = nil
             link.onCompanionToggleESP = nil
+            link.onCompanionToggleVFR = nil
             if wasRelayed {
                 link.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
             }
@@ -603,6 +606,11 @@ final class PanelSync: ObservableObject {
         case .toggleESP:
             guard role == .master else { return }
             link?.toggleESP()
+            broadcastTelemetryNow()
+
+        case .toggleVFR:
+            guard role == .master else { return }
+            link?.toggleVFRSquawk()
             broadcastTelemetryNow()
 
         case .atc(let snap):

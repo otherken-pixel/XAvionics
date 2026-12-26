@@ -156,6 +156,13 @@ extension PFDView {
             fill(context, pftRect, .black)
             context.stroke(Path(pftRect), with: .color(.white), lineWidth: 1.5)
             text(context, "PFT", at: CGPoint(x: pftRect.midX, y: pftRect.midY), size: 18, color: .white)
+        } else if gfc.pftFailed {
+            // AFMS §7: failed PFT shows yellow AP with a red X
+            let apRect = CGRect(x: 535, y: 10, width: 44, height: 28)
+            fill(context, apRect, amber)
+            text(context, "AP", at: CGPoint(x: apRect.midX, y: apRect.midY), size: 20, color: .black)
+            line(context, CGPoint(x: apRect.minX, y: apRect.minY), CGPoint(x: apRect.maxX, y: apRect.maxY), width: 2.5, color: .red)
+            line(context, CGPoint(x: apRect.minX, y: apRect.maxY), CGPoint(x: apRect.maxX, y: apRect.minY), width: 2.5, color: .red)
         } else {
             let apDisc = gfc.apDisconnected ?? apDisconnected
             if let off = apDisc, now.timeIntervalSince(off) < 5 {

@@ -5,7 +5,7 @@ extension GTNView {
 
     func frequencyPad(com: Bool) -> some View {
         let places = com ? 6 : 5
-        let standby: DataRef = com ? .com1Standby : .nav1Standby
+        let standby: DataRef = com ? comStandbyRef : navStandbyRef
         let range = com ? 118000...136995 : 10800...11795
         let value = Int(typed + String(repeating: "0", count: max(0, places - typed.count)))
         let valid = value.flatMap { range.contains($0) && !typed.isEmpty ? $0 : nil }
@@ -15,7 +15,7 @@ extension GTNView {
 
         func enter(transfer: Bool) {
             if let valid { set(standby, Double(valid)) }
-            if transfer { press(com ? .swapCom1 : .swapNav1) }
+            if transfer { press(com ? swapComCommand : swapNavCommand) }
             back()
         }
 
@@ -61,7 +61,7 @@ extension GTNView {
                     VStack(spacing: 4) {
                         if findFreqTab == "Emergency" {
                             key("GUARD  121.500") {
-                                set(.com1Standby, 121500)
+                                set(comStandbyRef, 121500)
                                 dismissFreqFind()
                             }
                         } else {
@@ -74,7 +74,7 @@ extension GTNView {
                                     ForEach(entry.radios.filter(\.isVhfCom), id: \.self) { radio in
                                         Button {
                                             knobOnNav = false
-                                            set(.com1Standby, Double(radio.khz))
+                                            set(comStandbyRef, Double(radio.khz))
                                             dismissFreqFind()
                                         } label: {
                                             HStack(spacing: 8) {
@@ -105,7 +105,7 @@ extension GTNView {
                     VStack(spacing: 5) {
                         if let loc = navigator.loadedLocalizer {
                             key(String(format: "LOC %@  %.2f MHz", loc.ident ?? "", Double(loc.frequency) / 100)) {
-                                set(.nav1Standby, Double(loc.frequency))
+                                set(navStandbyRef, Double(loc.frequency))
                                 dismissFreqFind()
                             }
                         }
@@ -115,7 +115,7 @@ extension GTNView {
                                 if let freq = vor.runway {
                                     let dist = ship.distance(to: vor.point)
                                     Button {
-                                        set(.nav1Standby, Double(freq))
+                                        set(navStandbyRef, Double(freq))
                                         dismissFreqFind()
                                     } label: {
                                         HStack {

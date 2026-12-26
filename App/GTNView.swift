@@ -16,6 +16,15 @@ struct GTNView: View {
     var topPadding: CGFloat = 44
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
+    var toggleVFR: () -> Void = {}
+
+    /// GTN #1 binds COM1/NAV1; GTN #2 binds COM2/NAV2 (Pilot's Guide dual-unit radio control).
+    var comActiveRef: DataRef { unit == 2 ? .com2Active : .com1Active }
+    var comStandbyRef: DataRef { unit == 2 ? .com2Standby : .com1Standby }
+    var navActiveRef: DataRef { unit == 2 ? .nav2Active : .nav1Active }
+    var navStandbyRef: DataRef { unit == 2 ? .nav2Standby : .nav1Standby }
+    var swapComCommand: XCommand { unit == 2 ? .swapCom2 : .swapCom1 }
+    var swapNavCommand: XCommand { unit == 2 ? .swapNav2 : .swapNav1 }
 
     enum Page: Equatable {
         case home, flightPlan, catalog, nearest, messages
@@ -40,6 +49,7 @@ struct GTNView: View {
         case utilities, timers, winds, userPoints, createUserPoint, checklists, weather, system, selfTest
         case connextSetup, connextPreview(UUID), sendToForeFlight
         case emergency, smartGlideAlternates
+        case databaseStartup
     }
 
     enum KnobFocus: Equatable {
@@ -95,7 +105,7 @@ struct GTNView: View {
     enum FplField: String, CaseIterable { case dtk = "DTK", dis = "DIS", cum = "CUM", ete = "ETE", eta = "ETA" }
 
     /// Pages opened so far; Back returns through them.
-    @State var stack: [Page] = [.flightPlan]
+    @State var stack: [Page] = [.databaseStartup]
     @State var header: ProcedureKind?
     @State var airwayMenuName: String?
     @State var collapsedAirways: Set<String> = []
@@ -268,8 +278,8 @@ struct GTNView: View {
             .onTapGesture {
                 toggleVolKnobPush()
             }
-            .onLongPressGesture(minimumDuration: 1.5) {
-                set(.com1Active, 121500)
+            .onLongPressGesture(minimumDuration: 2.0) {
+                set(comActiveRef, 121500)
             }
             HStack(spacing: 2) {
                 Button { radioVolume = max(0, radioVolume - 10) } label: {
@@ -536,7 +546,7 @@ struct GTNView: View {
             return
         }
         let onNav = knobFocus == .nav
-        let ref: DataRef = onNav ? .nav1Standby : .com1Standby
+        let ref: DataRef = onNav ? navStandbyRef : comStandbyRef
         guard let now = values[ref].map({ Int($0.rounded()) }) else { return }
         let step = onNav ? 5 : (com833 ? 5 : 25)
         let unitDiv = onNav ? 100 : 1000
@@ -560,7 +570,7 @@ struct GTNView: View {
                 .multilineTextAlignment(.center)
                 .frame(height: 36)
                 .onTapGesture { toggleVolKnobPush() }
-                .onLongPressGesture(minimumDuration: 1.5) { set(.com1Active, 121500) }
+                .onLongPressGesture(minimumDuration: 2.0) { set(comActiveRef, 121500) }
             if page == .flightPlan {
                 side("Menu", "list.bullet.rectangle") { show(.flightPlanMenu) }
             } else if page == .map {
@@ -626,8 +636,8 @@ struct GTNView: View {
         let airports = nearbyAirports
         let onNav = showNavRadio
         let name = onNav ? "VLOC\(unit)" : "COM\(unit)"
-        let active: DataRef = onNav ? .nav1Active : .com1Active
-        let standby: DataRef = onNav ? .nav1Standby : .com1Standby
+        let active: DataRef = onNav ? navActiveRef : comActiveRef
+        let standby: DataRef = onNav ? navStandbyRef : comStandbyRef
         let radioFailed = onNav
             ? ((values[unit == 2 ? .failNav2 : .failNav1] ?? 0) >= 6)
             : ((values[unit == 2 ? .failCom2 : .failCom1] ?? 0) >= 6)
@@ -650,9 +660,9 @@ struct GTNView: View {
         let activeBadge: String? = onNav ? (navIdentOn ? "ID" : nil) : (comSquelchOpen ? "SQ" : nil)
         let stbyLabel = (!onNav && monitorStandby) ? "STBY MON" : "STBY"
         let loadedLoc = navigator.loadedLocalizer
-        let nav1ActiveInt = Int((values[.nav1Active] ?? 0).rounded())
-        let nav1StbyInt = Int((values[.nav1Standby] ?? 0).rounded())
-        let needsLocActive = loadedLoc.map { $0.frequency != nav1ActiveInt } ?? false
+        let navActiveInt = Int((values[navActiveRef] ?? 0).rounded())
+        let navStbyInt = Int((values[navStandbyRef] ?? 0).rounded())
+        let needsLocActive = loadedLoc.map { $0.frequency != navActiveInt } ?? false
 
         return VStack(spacing: 3) {
             // Direct COM / VLOC selector bar so pilots can 1-tap switch to NAV/ILS tuning & flip-flop
@@ -687,7 +697,7 @@ struct GTNView: View {
 
             // Unified GTN 650Xi Active/STBY radio box with cyan STBY digits and cyan knob-focus border.
             VStack(spacing: 0) {
-                Button { press(onNav ? .swapNav1 : .swapCom1) } label: {
+                Button { press(onNav ? swapNavCommand : swapComCommand) } label: {
                     VStack(spacing: -2) {
                         HStack(spacing: 4) {
                             Text(name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
@@ -738,9 +748,9 @@ struct GTNView: View {
                 }
                 .buttonStyle(.plain)
 
-                if onNav, let loc = loadedLoc, loc.frequency != nav1ActiveInt, loc.frequency != nav1StbyInt {
+                if onNav, let loc = loadedLoc, loc.frequency != navActiveInt, loc.frequency != navStbyInt {
                     Button {
-                        set(.nav1Standby, Double(loc.frequency))
+                        set(navStandbyRef, Double(loc.frequency))
                     } label: {
                         Text(String(format: "Load LOC %.2f", Double(loc.frequency) / 100.0))
                             .font(.system(size: 10, weight: .bold).monospacedDigit())
@@ -834,7 +844,7 @@ struct GTNView: View {
         if (values[.failXpndr] ?? 0) >= 6 { return "FAIL" }
         switch Int(values[.transponderMode] ?? -1) {
         case 0: return "OFF"
-        case 1: return "STBY"
+        case 1: return "SBY"
         case 2: return "ON"
         case 3: return "ALT"
         case 4: return "TEST"
@@ -879,41 +889,8 @@ struct GTNView: View {
     }
 
     private var transponderPage: some View {
-        let pAlt: String = {
-            guard let alt = values[.altitude], let baro = values[.baro] else { return "----" }
-            let pa = ((alt + (29.92 - baro) * 1000) / 100).rounded() * 100
-            return pa >= 18000 ? String(format: "FL%03.0f", pa / 100) : String(format: "%.0f ft", pa)
-        }()
-        return VStack(spacing: 6) {
-            HStack {
-                Text(typed.isEmpty ? squawk : typed + String(repeating: "_", count: 4 - typed.count))
-                    .font(.system(size: 32, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
-                Spacer()
-                Text("P-ALT \(pAlt)").font(.system(size: 16).monospacedDigit()).foregroundStyle(.gray)
-            }
-            .padding(.horizontal, 8)
-            HStack(spacing: 6) {
-                ForEach(0..<8, id: \.self) { digit in
-                    key("\(digit)") { if typed.count < 4 { typed += "\(digit)" } }
-                }
-            }
-            HStack(spacing: 6) {
-                key("Backspace") { if !typed.isEmpty { typed.removeLast() } }
-                key("VFR") { typed = "1200" }
-                key("Enter", enabled: typed.count == 4) {
-                    if let code = Double(typed) { set(.squawk, code) }
-                    back()
-                }
-            }
-            HStack(spacing: 6) {
-                key("OFF", lit: transponderMode == "OFF") { set(.transponderMode, 0) }
-                key("STBY", lit: transponderMode == "STBY") { set(.transponderMode, 1) }
-                key("GND", lit: transponderMode == "GND") { set(.transponderMode, 5) }
-                key("ON", lit: transponderMode == "ON") { set(.transponderMode, 2) }
-                key("ALT", lit: transponderMode == "ALT") { set(.transponderMode, 3) }
-                key("IDENT", lit: isIdentActive) { press(.ident) }
-            }
-        }
+        GTX345RemotePad(values: values, isLive: isLive, identUntil: identUntil,
+                        set: set, press: press, toggleVFR: toggleVFR, typed: $typed)
     }
 
     // MARK: - Annunciator bar
@@ -1113,6 +1090,7 @@ struct GTNView: View {
         case .com: return "COM\(unit) Standby"
         case .nav: return "NAV\(unit) Standby"
         case .transponder: return "Transponder"
+        case .databaseStartup: return "Database"
         }
     }
 
@@ -1179,6 +1157,7 @@ struct GTNView: View {
         case .sendToForeFlight: return AnyView(sendToForeFlightPage)
         case .emergency: return AnyView(emergencyPage)
         case .smartGlideAlternates: return AnyView(smartGlideAlternatesPage)
+        case .databaseStartup: return AnyView(databaseStartupPage)
         }
     }
 

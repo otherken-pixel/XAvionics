@@ -17,18 +17,24 @@ extension XPlaneLink {
         trackMode = false
         if !isOn(.autopilot) { press(.autopilot) }
         if !isOn(.rollMode, 2) { press(.level) }
+        // AFMS §7 p. 7-5–7-6: LVL is Wings Level + Zero Vertical Speed, not ALT hold.
         if isBench {
-            set(.vsMode, to: 0)
             set(.speedMode, to: 0)
             set(.glideslopeMode, to: 0)
-            set(.altitudeMode, to: 2)
-            let held = ((values[.altitude] ?? 0) / 10).rounded() * 10
-            set(.altitudeHoldFt, to: held)
-            altHoldBaseFt = held
-        } else if !isOn(.altitudeMode, 2) {
-            press(.altitude)
+            set(.altitudeMode, to: 0)
+            set(.vsMode, to: 2)
+            set(.selectedVerticalSpeed, to: 0)
+        } else {
+            // vertical_speed is a toggle: only press it when VS is not already active.
+            if !isOn(.vsMode, 2) { press(.verticalSpeed) }
+            set(.selectedVerticalSpeed, to: 0)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 75_000_000)
+                guard let self, self.lvlActive else { return }
+                self.set(.selectedVerticalSpeed, to: 0)
+            }
         }
-        // Re-assert LVL because press(.level/.altitude) clears lvlActive for normal button presses.
+        // Re-assert LVL because press(.level/.verticalSpeed) clears lvlActive for normal button presses.
         lvlActive = true
     }
 
@@ -78,24 +84,15 @@ extension XPlaneLink {
         set(.baro, to: max(28.0, min(31.0, ((value * 100).rounded() + clicks) / 100)))
     }
 
-    /// Engages VS mode and automatically dials ±500 fpm if currently level with ALT SEL > 150 ft away
-    /// (works in both Live X-Plane 12 and Offline Bench Mode; writes VS after command so X-Plane doesn't zero it).
-    func engageVSWithSmartRate() {
+    /// Engages VS mode at the current vertical speed (0 FPM if level) per AFMS §7 p. 7-5.
+    func engageVSAtCurrentRate() {
         let wasVS = isOn(.vsMode, 2)
         press(.verticalSpeed)
         guard !wasVS else { return }
         let curVS = ((values[.verticalSpeed] ?? 0) / 100).rounded() * 100
-        let alt = values[.altitude] ?? 0
-        let altSel = values[.selectedAltitude] ?? alt
-        let targetVS: Double
-        if abs(curVS) < 120 && abs(altSel - alt) > 150 {
-            targetVS = altSel > alt ? 500 : -500
-        } else {
-            targetVS = Self.clampVS(curVS)
-        }
+        let targetVS = Self.clampVS(curVS)
         set(.selectedVerticalSpeed, to: targetVS)
-        // On Live X-Plane 12 G1000/SR22, CMND vertical_speed can reset vvi_dial_fpm to 0 on the same frame;
-        // re-assert targetVS after 75 ms so the climb/descent rate sticks reliably.
+        // On Live X-Plane 12, CMND vertical_speed can reset vvi_dial_fpm on the same frame.
         if !isBench {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 75_000_000)
@@ -103,6 +100,9 @@ extension XPlaneLink {
             }
         }
     }
+
+    /// Kept so existing shortcut wiring continues to compile; behavior is current-VS, not ±500.
+    func engageVSWithSmartRate() { engageVSAtCurrentRate() }
 
     /// Engages IAS (FLC) mode synced to current airspeed.
     func engageIASMode() {
@@ -210,14 +210,11 @@ struct CockpitCommands: Commands {
             Shortcut(menu: "Autopilot", title: "APR", key: "p", keyLabel: "p", shift: false) { link.press(.approach) },
             Shortcut(menu: "Autopilot", title: "ALT", key: "t", keyLabel: "t", shift: false) { link.press(.altitude) },
             Shortcut(menu: "Autopilot", title: "VS", key: "v", keyLabel: "v", shift: false) {
-                if !link.isOn(.vsMode, 2), let vs = link.values[.verticalSpeed] {
-                    link.set(.selectedVerticalSpeed, to: (vs / 100).rounded() * 100)
-                }
-                link.press(.verticalSpeed)
+                link.engageVSAtCurrentRate()
             },
             Shortcut(menu: "Autopilot", title: "IAS", key: "i", keyLabel: "i", shift: false) {
                 if !link.isOn(.speedMode, 2), let ias = link.values[.airspeed], ias > 40 {
-                    link.set(.selectedAirspeed, to: ias.rounded())
+                    link.set(.selectedAirspeed, to: XPlaneLink.clampIAS(ias.rounded(), vne: link.values[.vne] ?? 204))
                 }
                 link.press(.indicatedAirspeed)
             },

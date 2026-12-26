@@ -349,6 +349,38 @@ extension GTNView {
         }
     }
 
+    // MARK: - Database Start-up (Pilot's Guide §2 p. 2-2 to 2-6)
+
+    var databaseStartupPage: some View {
+        let cycle = navigator.database.cycle
+        let dates = airacDates(cycle)
+        let expired = dates.map { Date() >= $0.expires } ?? true
+        let style = Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt)
+        let profile = AircraftProfile.current
+        return VStack(spacing: 8) {
+            Text("GTN 650Xi  ·  Software v21.02")
+                .font(.system(size: 16, weight: .bold)).foregroundStyle(.cyan)
+            line("Navigation database", cycle.isEmpty ? (navigator.isLoading ? "Loading…" : "Not installed") : cycle)
+            line("Effective", dates?.effective.formatted(style) ?? "___")
+            line("Expires", dates?.expires.formatted(style) ?? "___")
+            line("Fuel full / tabs", String(format: "%.0f / %.0f gal", profile.fuelFullGal, profile.fuelTabsGal))
+            if expired {
+                Text("Database out of date or missing — confirm before flight.")
+                    .font(.system(size: 13)).foregroundStyle(.yellow)
+                    .multilineTextAlignment(.center)
+            } else {
+                Text("Confirm database currency and fuel capacity.")
+                    .font(.system(size: 13)).foregroundStyle(.gray)
+            }
+            HStack(spacing: 8) {
+                key("Databases") { show(.system) }
+                key("Fuel Setup") { show(.system) }
+                key("Continue") { stack = [.flightPlan] }
+            }
+        }
+        .padding(6)
+    }
+
     // MARK: - System
 
     var systemPage: some View {

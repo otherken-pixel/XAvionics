@@ -30,11 +30,13 @@ final class VHFRadioAudioDSP {
 
     var isPlaying: Bool { activePlaybackCount > 0 || voicePlayer.isPlaying }
 
-    init() {
-        configureGraph()
-    }
+    init() {}
+
+    private var graphConfigured = false
 
     private func configureGraph() {
+        guard !graphConfigured else { return }
+        graphConfigured = true
         engine.attach(voicePlayer)
         engine.attach(staticPlayer)
         engine.attach(eq)
@@ -77,12 +79,15 @@ final class VHFRadioAudioDSP {
     }
 
     private func applyFilterParameters() {
+        guard graphConfigured else { return }
         eq.bypass = !vhfFilterEnabled
         distortion.bypass = !vhfFilterEnabled
         distortion.wetDryMix = vhfFilterEnabled ? 16.0 : 0.0
     }
 
     private func ensureRunning() -> Bool {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return false }
+        configureGraph()
         if !engine.isRunning {
             ready = (try? engine.start()) != nil
         }
@@ -92,6 +97,7 @@ final class VHFRadioAudioDSP {
     func stop() {
         playbackGeneration &+= 1
         activePlaybackCount = 0
+        guard graphConfigured else { return }
         voicePlayer.stop()
         staticPlayer.stop()
     }

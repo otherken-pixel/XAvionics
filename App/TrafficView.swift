@@ -123,7 +123,7 @@ struct TrafficView: View {
         .onChange(of: hasAlert) { _, active in
             if active && Date().timeIntervalSince(lastAlert) > 10 {
                 lastAlert = Date()
-                if let position {
+                if GTX345Logic.trafficAuralAllowed(radioAltitudeFt: values[.radioAltitude]), let position {
                     let ownAlt = values[.altitude] ?? 0
                     let hdg = values[.trueHeading] ?? 0
                     if let (slot, t) = traffic.first(where: { position.distance(to: $0.value.point) < 1.2 && abs($0.value.elevation * 3.28084 - ownAlt) < 800 }) {
