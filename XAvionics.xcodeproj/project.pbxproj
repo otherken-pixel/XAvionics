@@ -34,6 +34,11 @@
 			path = Tests;
 			sourceTree = "<group>";
 		};
+		A1000000000000000000001C /* manual */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = docs/manual;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXGroup section */
@@ -43,6 +48,7 @@
 				A1000000000000000000000F /* Config.xcconfig */,
 				A1000000000000000000001B /* XAvionics.storekit */,
 				A10000000000000000000002 /* App */,
+				A1000000000000000000001C /* manual */,
 				A10000000000000000000012 /* Tests */,
 				A10000000000000000000004 /* Products */,
 			);
@@ -73,6 +79,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000002 /* App */,
+				A1000000000000000000001C /* manual */,
 			);
 			name = XAvionics;
 			productName = XAvionics;
