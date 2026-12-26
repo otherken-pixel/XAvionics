@@ -384,7 +384,12 @@ final class ATCEngine: ObservableObject {
            let mode = GeminiATCPipelineMode(rawValue: raw) { return mode }
         return .structured
     }() {
-        didSet { UserDefaults.standard.set(aiPipelineMode.rawValue, forKey: "atcGeminiPipelineMode") }
+        didSet {
+            UserDefaults.standard.set(aiPipelineMode.rawValue, forKey: "atcGeminiPipelineMode")
+            if aiPipelineMode != .liveRealtime {
+                disconnectAllRealtimeSessions()
+            }
+        }
     }
     @Published var aiTTSQuality: GeminiTTSQuality = {
         if let raw = UserDefaults.standard.string(forKey: "atcGeminiTTSQuality"),
@@ -402,8 +407,9 @@ final class ATCEngine: ObservableObject {
             UserDefaults.standard.set(aiProvider.rawValue, forKey: "atcAIProvider")
             refreshOnlineAIKeyState()
             aiUsingOfflineFallback = !hasActiveProviderKey
-            if aiProvider != .gemini {
-                liveSession.disconnect()
+            disconnectAllRealtimeSessions()
+            if usesRealtimeVoice, filedIFRFlight != nil, ProviderKeychain.hasKey(aiProvider.keySlot) {
+                Task { await connectRealtimeSession() }
             }
         }
     }
@@ -463,6 +469,63 @@ final class ATCEngine: ObservableObject {
     let atcProviderRouter = ATCProviderRouter()
     let atcTTSRouter = ATCTTSRouter()
     let liveSession = GeminiLiveATCSession()
+    let grokRealtimeSession = GrokRealtimeATCSession()
+    let openaiRealtimeSession = OpenAIRealtimeATCSession()
+    @Published var openaiRealtimeModel: OpenAIRealtimeModel = {
+        if let raw = UserDefaults.standard.string(forKey: "atcOpenAIRealtimeModel"),
+           let model = OpenAIRealtimeModel(rawValue: raw) { return model }
+        return .standard
+    }() {
+        didSet {
+            UserDefaults.standard.set(openaiRealtimeModel.rawValue, forKey: "atcOpenAIRealtimeModel")
+            openaiRealtimeSession.selectModel(openaiRealtimeModel)
+            openaiRealtimeSession.disconnect()
+            if aiProvider == .openai,
+               usesRealtimeVoice,
+               filedIFRFlight != nil,
+               ProviderKeychain.hasKey(.openai) {
+                Task { await connectRealtimeSession() }
+            }
+        }
+    }
+    var realtimeReplyBuffer = ATCRealtimeReplyBuffer()
+    var realtimeTurnFinalized = false
+    var realtimeTurnAccepted = false
+
+    var usesRealtimeVoice: Bool {
+        aiPipelineMode == .liveRealtime && ATCRealtimeCapability.supportsRealtimeVoice(aiProvider)
+    }
+
+    var activeRealtimeProvider: (any ATCRealtimeProvider)? {
+        switch aiProvider {
+        case .gemini: return liveSession
+        case .grok: return grokRealtimeSession
+        case .openai: return openaiRealtimeSession
+        case .claude: return nil
+        }
+    }
+
+    var isRealtimeSessionConnected: Bool {
+        activeRealtimeProvider?.isConnected == true
+    }
+
+    func disconnectAllRealtimeSessions() {
+        liveSession.disconnect()
+        grokRealtimeSession.disconnect()
+        openaiRealtimeSession.disconnect()
+        realtimeReplyBuffer.reset()
+        livePendingPCMChunks.removeAll(keepingCapacity: true)
+        livePendingDelta = nil
+        realtimeTurnFinalized = false
+        realtimeTurnAccepted = false
+    }
+
+    func revokeProviderConsent(_ provider: AIProviderID) {
+        AIThirdPartyConsent.revoke(provider)
+        if aiProvider == provider {
+            disconnectAllRealtimeSessions()
+        }
+    }
     let ifrDirector = IFRControllerDirector()
     var aiLastAudioData: Data? = nil
     var freeFlightPCM16Buffer = Data()
