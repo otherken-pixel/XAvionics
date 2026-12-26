@@ -23,13 +23,7 @@ struct AIATCSettingsFormSections: View {
                 providerKeyBlock(provider)
             }
 
-            if atc.aiProvider == .gemini {
-                Picker("Gemini Pipeline", selection: $atc.aiPipelineMode) {
-                    ForEach(GeminiATCPipelineMode.allCases) { mode in
-                        Text(mode.shortLabel).tag(mode)
-                    }
-                }
-            }
+            pipelineTransportBlock
 
             Picker("Hybrid Voice / TTS", selection: $atc.aiVoiceEngine) {
                 ForEach(ATCVoiceEngine.allCases) { engine in
@@ -67,6 +61,41 @@ struct AIATCSettingsFormSections: View {
 
             Text("Saved keys sync automatically across your Mac, iPad, and Duo via iCloud Keychain (same Apple ID). Keys stay in the Keychain and are never stored in UserDefaults.")
                 .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var pipelineTransportBlock: some View {
+        if ATCRealtimeCapability.supportsRealtimeVoice(atc.aiProvider) {
+            Picker("Voice Transport", selection: $atc.aiPipelineMode) {
+                ForEach(GeminiATCPipelineMode.allCases) { mode in
+                    Text(mode.transportLabel).tag(mode)
+                }
+            }
+            .onChange(of: atc.aiPipelineMode) { _, mode in
+                if mode == .liveRealtime,
+                   ATCRealtimeCapability.supportsRealtimeVoice(atc.aiProvider),
+                   ProviderKeychain.hasKey(atc.aiProvider.keySlot),
+                   atc.filedIFRFlight != nil {
+                    Task { await atc.connectRealtimeSession() }
+                } else {
+                    atc.disconnectAllRealtimeSessions()
+                }
+            }
+            if atc.aiProvider == .openai && atc.aiPipelineMode == .liveRealtime {
+                Picker("OpenAI Realtime Model", selection: $atc.openaiRealtimeModel) {
+                    ForEach(OpenAIRealtimeModel.allCases) { model in
+                        Text(model.displayName).tag(model)
+                    }
+                }
+            }
+            Text("Realtime Voice streams PTT audio to \(atc.aiProvider.displayName). Hybrid PTT uses local or provider STT, text ATC, then optional TTS.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if let explanation = ATCRealtimeCapability.hybridOnlyExplanation(for: atc.aiProvider) {
+            Text(explanation)
+                .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
@@ -203,6 +232,9 @@ struct AIATCConsentAlerts: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .onChange(of: atc.aiProvider) { _, _ in
+                atc.disconnectAllRealtimeSessions()
+            }
             .alert(
                 "Third-Party AI Consent",
                 isPresented: Binding(
