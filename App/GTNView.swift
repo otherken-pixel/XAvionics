@@ -149,6 +149,7 @@ struct GTNView: View {
     @State var procTransition: String?
     @State var procRunway: String?
     @State var procOpen: Field?
+    @State var chosenAirport: AirportProcedures?
 
     /// 3-way GTN 650Xi Dual Concentric Knob focus: Page Nav -> COM STBY -> NAV STBY.
     @State var knobFocus: KnobFocus = .com
@@ -209,7 +210,7 @@ struct GTNView: View {
         }
         .padding(.top, topPadding)
         .foregroundStyle(.white)
-        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .overlay { Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false) }
         .task {
             async let b = NavLibrary.airports()
             async let r = NavLibrary.runways()
@@ -272,7 +273,7 @@ struct GTNView: View {
             Spacer().frame(height: 30)
             ZStack {
                 Circle().fill(Color(white: 0.22)).frame(width: 44, height: 44)
-                    .overlay(Circle().stroke(Color.gray, lineWidth: 2))
+                    .overlay { Circle().stroke(Color.gray, lineWidth: 2) }
                 Text("VOL\nSQ").font(.system(size: 9, weight: .bold)).multilineTextAlignment(.center)
             }
             .onTapGesture {
@@ -296,7 +297,7 @@ struct GTNView: View {
             // Authentic GTN 650Xi left-bezel SD card slot cover
             RoundedRectangle(cornerRadius: 2)
                 .fill(Color(white: 0.08))
-                .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color(white: 0.26), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 2).stroke(Color(white: 0.26), lineWidth: 1) }
                 .frame(width: 10, height: 120)
             Spacer()
         }
@@ -374,7 +375,7 @@ struct GTNView: View {
                 Spacer()
                 // Photocell sensor (top-right bezel)
                 Circle().fill(Color(white: 0.06)).frame(width: 8, height: 8)
-                    .overlay(Circle().stroke(Color(white: 0.3), lineWidth: 1))
+                    .overlay { Circle().stroke(Color(white: 0.3), lineWidth: 1) }
                     .padding(.trailing, 8).padding(.top, 14)
             }
             Spacer().frame(height: 26)
@@ -482,7 +483,7 @@ struct GTNView: View {
                 }
                 .frame(width: 56, height: 56)
                 .background(Color(white: 0.24), in: Circle())
-                .overlay(Circle().stroke(Color.gray, lineWidth: 2))
+                .overlay { Circle().stroke(Color.gray, lineWidth: 2) }
             }
             .buttonStyle(.plain)
         }
@@ -548,13 +549,23 @@ struct GTNView: View {
         let onNav = knobFocus == .nav
         let ref: DataRef = onNav ? navStandbyRef : comStandbyRef
         guard let now = values[ref].map({ Int($0.rounded()) }) else { return }
-        let step = onNav ? 5 : (com833 ? 5 : 25)
-        let unitDiv = onNav ? 100 : 1000
-        let low = onNav ? 108 : 118, high = onNav ? 117 : 136
-        var whole = now / unitDiv + outer
-        whole = whole > high ? low : whole < low ? high : whole
-        let part = ((now % unitDiv) / step * step + inner * step + unitDiv) % unitDiv
-        set(ref, Double(whole * unitDiv + part))
+        if onNav {
+            var whole = now / 100 + outer
+            whole = whole > 117 ? 108 : whole < 108 ? 117 : whole
+            let part = ((now % 100) / 5 * 5 + inner * 5 + 100) % 100
+            set(ref, Double(whole * 100 + part))
+        } else {
+            var khz = now
+            if outer != 0 {
+                var whole = khz / 1000 + outer
+                whole = whole > 136 ? 118 : whole < 118 ? 136 : whole
+                khz = ComChannel.step(khz: whole * 1000 + (khz % 1000), by: 0, is833: com833)
+            }
+            if inner != 0 {
+                khz = ComChannel.step(khz: khz, by: inner, is833: com833)
+            }
+            set(ref, Double(khz))
+        }
     }
 
     // MARK: - Left column
@@ -594,7 +605,7 @@ struct GTNView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 79)
                     .background(Color.yellow, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white, lineWidth: 1.5))
+                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color.white, lineWidth: 1.5) }
                 }
                 .buttonStyle(.plain)
             } else {
@@ -615,7 +626,7 @@ struct GTNView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 79)
             .background(Color(white: 0.06), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
@@ -744,7 +755,7 @@ struct GTNView: View {
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .background(Color.black)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(stbyFocused ? Color.cyan : Color.clear, lineWidth: 2))
+                    .overlay { RoundedRectangle(cornerRadius: 4).stroke(stbyFocused ? Color.cyan : Color.clear, lineWidth: 2) }
                 }
                 .buttonStyle(.plain)
 
@@ -762,7 +773,7 @@ struct GTNView: View {
                 }
             }
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
 
             transponder
             if let course = navigator.obsCourse {
@@ -825,7 +836,7 @@ struct GTNView: View {
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, minHeight: 62)
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -835,7 +846,7 @@ struct GTNView: View {
             Text(title).font(.system(size: 13, weight: .semibold))
                 .frame(maxWidth: .infinity, minHeight: 26)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.4), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -883,7 +894,7 @@ struct GTNView: View {
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, minHeight: 60)
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -936,6 +947,7 @@ struct GTNView: View {
         let isGPS = Int(values[.source] ?? 2) == 2
         let vlocLabel = unit == 2 ? "VLOC2" : "VLOC"
         let procBadge: (String, Color) = {
+            if navigator.obsCourse != nil { return ("OBS", .green) }
             if navigator.suspended { return ("SUSP", .yellow) }
             if navigator.isVectored { return ("vtf", magenta) }
             if navigator.guidance?.glide != nil { return ("GP", magenta) }
@@ -984,8 +996,10 @@ struct GTNView: View {
                 }
             }
             .frame(width: 158)
-            .overlay(Rectangle().stroke(knobFocus == .pageNav ? Color.cyan : Color(white: 0.35),
-                                        lineWidth: knobFocus == .pageNav ? 1.8 : 1))
+            .overlay {
+                Rectangle().stroke(knobFocus == .pageNav ? Color.cyan : Color(white: 0.35),
+                                   lineWidth: knobFocus == .pageNav ? 1.8 : 1)
+            }
             HStack(spacing: 3) {
                 Image(systemName: knobFocus == .pageNav ? (page == .map ? "plus.magnifyingglass" : "arrow.up.arrow.down") : "dial.medium")
                     .font(.system(size: 11)).foregroundStyle(.cyan)
@@ -1212,7 +1226,7 @@ struct GTNView: View {
         .padding(4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(white: 0.4), lineWidth: 1))
+        .overlay { RoundedRectangle(cornerRadius: 8).stroke(Color(white: 0.4), lineWidth: 1) }
     }
 
     // MARK: - Keys
@@ -1223,7 +1237,7 @@ struct GTNView: View {
             Text(title).font(.system(size: 17)).lineLimit(1).minimumScaleFactor(0.5)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
                 .overlay(alignment: .bottom) {
                     if lit { Capsule().fill(.green).frame(height: 3).padding(.horizontal, 10).padding(.bottom, 3) }
                 }

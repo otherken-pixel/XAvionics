@@ -68,6 +68,7 @@ struct TelemetrySyncSnapshot: Codable, Equatable {
     let traffic: [Int: Target]
     let gfc: GFC500Status
     let endpoint: String
+    var identUntil: Date? = nil
 }
 
 /// Compact transcript item relayed over `_xavionics._tcp` for iPad Companion ATC sync.
@@ -110,6 +111,7 @@ enum PanelSyncMessage: Codable, Equatable {
     case nudge(Double)
     case toggleTrackMode
     case toggleESP
+    case setESPInterrupted(Bool)
     case toggleVFR
     case ping
 }
@@ -129,6 +131,7 @@ final class PanelSync: ObservableObject {
 
     static let defaultPort: UInt16 = 49100
     private static let bonjourType = "_xavionics._tcp"
+    private static let maxConnections = 4
 
     @Published var role: Role {
         didSet {
@@ -144,7 +147,7 @@ final class PanelSync: ObservableObject {
         }
     }
     /// The Mac's own code, for other devices to enter.
-    @Published private(set) var masterCode = PairingCode.stored(under: "panelSyncMasterCode")
+    @Published private(set) var masterCode = PairingCode.storedKeychain(key: "panelSyncMasterCode")
     /// The code of the Mac this companion connects to.
     @Published var companionCode: String {
         didSet {
@@ -161,6 +164,7 @@ final class PanelSync: ObservableObject {
     private weak var link: XPlaneLink?
     private weak var atc: ATCEngine?
     private let queue = DispatchQueue(label: "com.xavionics.panelsync", qos: .userInitiated)
+    private nonisolated(unsafe) let encoder = JSONEncoder()
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var connections: [NWConnection] = []
@@ -201,7 +205,7 @@ final class PanelSync: ObservableObject {
     /// Makes a new code, which disconnects every device paired with the old one.
     func renewMasterCode() {
         masterCode = PairingCode.generate()
-        UserDefaults.standard.set(masterCode, forKey: "panelSyncMasterCode")
+        PairingCode.saveKeychain(masterCode, key: "panelSyncMasterCode")
         if role == .master { restart() }
     }
 
@@ -267,6 +271,7 @@ final class PanelSync: ObservableObject {
             link.onCompanionNudge = { [weak self] dir in self?.sendToMaster(.nudge(dir)) }
             link.onCompanionToggleTrack = { [weak self] in self?.sendToMaster(.toggleTrackMode) }
             link.onCompanionToggleESP = { [weak self] in self?.sendToMaster(.toggleESP) }
+            link.onCompanionSetESPInterrupted = { [weak self] interrupted in self?.sendToMaster(.setESPInterrupted(interrupted)) }
             link.onCompanionToggleVFR = { [weak self] in self?.sendToMaster(.toggleVFR) }
             link.start(host: "")
         } else {
@@ -276,6 +281,7 @@ final class PanelSync: ObservableObject {
             link.onCompanionNudge = nil
             link.onCompanionToggleTrack = nil
             link.onCompanionToggleESP = nil
+            link.onCompanionSetESPInterrupted = nil
             link.onCompanionToggleVFR = nil
             if wasRelayed {
                 link.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
@@ -318,7 +324,10 @@ final class PanelSync: ObservableObject {
         }
         l.newConnectionHandler = { [weak self] conn in
             Task { @MainActor [weak self] in
-                guard let self, self.listener === l else { return conn.cancel() }
+                guard let self, self.listener === l, self.connections.count < Self.maxConnections else {
+                    conn.cancel()
+                    return
+                }
                 self.attachConnection(conn, sendInitial: true)
             }
         }
@@ -577,7 +586,8 @@ final class PanelSync: ObservableObject {
                 isLive: tel.isLive,
                 traffic: tel.traffic,
                 gfc: tel.gfc,
-                endpoint: tel.endpoint.isEmpty ? "Synced via Mac Master" : "Mac Master → \(tel.endpoint)"
+                endpoint: tel.endpoint.isEmpty ? "Synced via Mac Master" : "Mac Master → \(tel.endpoint)",
+                identUntil: tel.identUntil
             )
 
         case .command(let cmd):
@@ -608,6 +618,11 @@ final class PanelSync: ObservableObject {
         case .toggleESP:
             guard role == .master else { return }
             link?.toggleESP()
+            broadcastTelemetryNow()
+
+        case .setESPInterrupted(let interrupted):
+            guard role == .master else { return }
+            link?.setESPInterrupted(interrupted)
             broadcastTelemetryNow()
 
         case .toggleVFR:
@@ -696,7 +711,8 @@ final class PanelSync: ObservableObject {
             values: link.values,
             traffic: link.traffic,
             gfc: link.gfcStatus,
-            endpoint: link.session.connectedEndpoint
+            endpoint: link.session.connectedEndpoint,
+            identUntil: link.identUntil
         )
     }
 
@@ -720,11 +736,6 @@ final class PanelSync: ObservableObject {
         send(message, to: connections)
     }
 
-    /// Sends the saved Gemini API key to the paired devices, over the encrypted connection.
-    func shareGeminiAPIKeyWithPeers() -> Bool {
-        shareActiveProviderKeysWithPeers()
-    }
-
     /// Sends the active provider key, and the ElevenLabs key when present, over the encrypted pairing session.
     func shareActiveProviderKeysWithPeers() -> Bool {
         guard !paired.isEmpty else { return false }
@@ -739,7 +750,8 @@ final class PanelSync: ObservableObject {
     }
 
     private func send(_ message: PanelSyncMessage, to targets: [NWConnection]) {
-        guard let data = Self.encodeMessage(message) else { return }
+        guard !targets.isEmpty else { return }
+        var eligible: [(NWConnection, ObjectIdentifier)] = []
         for conn in targets {
             let id = ObjectIdentifier(conn)
             // Telemetry is only worth having fresh: on slow Wi-Fi, skip it instead of queueing it up.
@@ -747,13 +759,28 @@ final class PanelSync: ObservableObject {
                 lastTelemetrySnapshot = nil
                 continue
             }
-            unsent[id, default: 0] += data.count
-            conn.send(content: data, completion: .contentProcessed { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, let bytes = self.unsent[id] else { return }
-                    self.unsent[id] = max(0, bytes - data.count)
+            eligible.append((conn, id))
+        }
+        guard !eligible.isEmpty else { return }
+        let enc = self.encoder
+        queue.async { [weak self] in
+            guard var data = try? enc.encode(message) else { return }
+            data.append(0x0A)
+            let byteCount = data.count
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for (_, id) in eligible {
+                    self.unsent[id, default: 0] += byteCount
                 }
-            })
+            }
+            for (conn, id) in eligible {
+                conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, let bytes = self.unsent[id] else { return }
+                        self.unsent[id] = max(0, bytes - byteCount)
+                    }
+                })
+            }
         }
     }
 }

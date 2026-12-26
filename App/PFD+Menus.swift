@@ -24,7 +24,7 @@ extension PFDView {
             .padding(8)
             .frame(width: 120)
             .background(Color.black.opacity(0.9))
-            .overlay(Rectangle().stroke(Color.gray, lineWidth: 1))
+            .overlay { Rectangle().stroke(Color.gray, lineWidth: 1) }
             Spacer()
         }
         .padding(.vertical, 60)
@@ -114,7 +114,7 @@ extension PFDView {
             .frame(maxWidth: 310, maxHeight: 380)
             .foregroundStyle(.white)
             .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(cyan.opacity(0.6), lineWidth: 1.5))
+            .overlay { RoundedRectangle(cornerRadius: 14).stroke(cyan.opacity(0.6), lineWidth: 1.5) }
         }
     }
 
@@ -217,7 +217,7 @@ extension PFDView {
                 }
                 .frame(width: 300)
                 .background(Color(white: 0.11))
-                .overlay(Rectangle().stroke(Color.gray.opacity(0.5), lineWidth: 1))
+                .overlay { Rectangle().stroke(Color.gray.opacity(0.5), lineWidth: 1) }
             }
         }
         .foregroundStyle(.white)

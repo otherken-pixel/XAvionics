@@ -297,7 +297,6 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
     private var camera: SVTCamera?
     private var tawsEnabled = true
     private var aglFeet: Double = 500
-    private var latestRevision = 0
 
     override init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -351,7 +350,6 @@ final class SVTRenderer: NSObject, MTKViewDelegate {
         self.camera = camera
         self.tawsEnabled = tawsEnabled
         self.aglFeet = aglFeet
-        self.latestRevision = revision
 
         TerrainStore.shared.ensureRegion(around: camera.position, radiusNM: 30)
 

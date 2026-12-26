@@ -11,6 +11,7 @@ private let pAmber = Color(red: 1.0, green: 0.78, blue: 0.0)
 struct PortraitPFDView: View {
     @ObservedObject var navigator: Navigator
     var gfc: GFC500Status = GFC500Status()
+    var toggleESP: (() -> Void)? = nil
     let apDisconnected: Date?
     let values: [DataRef: Double]
     let isLive: Bool
@@ -29,6 +30,7 @@ struct PortraitPFDView: View {
     @AppStorage(SettingKey.pfdHsiArc) private var hsiArc = false
     @AppStorage(SettingKey.pfdBaroHpa) private var baroHpa = false
     @AppStorage(SettingKey.pfdBaroPreset) private var baroPreset = 29.92
+    @AppStorage("pfdReversionary") private var reversionary = false
     @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
     @AppStorage(SettingKey.pfdSvtEnabled) private var svtEnabled = true
     @AppStorage(SettingKey.pfdSvtRunways) private var svtRunways = true
@@ -40,9 +42,10 @@ struct PortraitPFDView: View {
     @State private var runways = RunwayDatabase.empty
     @EnvironmentObject private var alerts: AuralAlerts
 
-    private enum PadKind: Equatable { case hdg, crs, alt, baro }
+    private enum PadKind: Equatable { case hdg, crs, alt, baro, min }
     @State private var keypad: PadKind?
     @State private var keypadText = ""
+    @State private var showMenu = false
 
     private static let canvasSize = CGSize(width: 620, height: 772)
     private static let attHeight: Double = 468
@@ -92,8 +95,18 @@ struct PortraitPFDView: View {
     }
 
     private var sourceIndex: Int { Int(values[.source] ?? 2) }
+    private var gpsLOI: Bool { sourceIndex == 2 && (values[.gpsFailure] ?? 0) >= 6 }
     private var sourceColor: Color { sourceIndex == 2 ? pMagenta : pGreen }
     private var sourceName: String { sourceIndex == 2 ? "GPS" : (sourceIndex == 1 ? "NAV2" : "NAV1") }
+    private var effectiveMinimums: Int { AuralAlerts.effectiveMinimums(navigator) }
+    private var isMinimumsTempComped: Bool {
+        minimums > 0 && !minimumsRA && navigator.tempCompEnabled && (navigator.destTempC ?? 15) < 0
+    }
+    private var localizerTuned: Bool {
+        guard let source = values[.source], Int(source) != 2,
+              let khz = values[Int(source) == 1 ? .nav2Active : .nav1Active] else { return false }
+        return khz < 11200 && (Int(khz) / 10) % 2 == 1
+    }
 
     private var displayedCourse: Double? {
         if sourceIndex == 2 {
@@ -143,11 +156,19 @@ struct PortraitPFDView: View {
                 softkeyDock
             }
 
+            if reversionary {
+                reversionaryStrip
+            }
+
+            if showMenu {
+                pfdMenuOverlay
+            }
+
             if let activePad = keypad {
                 keypadOverlay(activePad)
             }
         }
-        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .overlay { Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false) }
         .defersSystemGestures(on: .bottom)
         .onAppear { alerts.visiblePFDs += 1 }
         .onDisappear { alerts.visiblePFDs -= 1 }
@@ -199,6 +220,10 @@ struct PortraitPFDView: View {
                 hsiArc.toggle()
                 CockpitHaptics.softkeyTap()
             }
+            dockKey("PFD", "MENU", accent: showMenu ? pCyan : .white) {
+                showMenu.toggle()
+                CockpitHaptics.softkeyTap()
+            }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 5)
@@ -211,11 +236,11 @@ struct PortraitPFDView: View {
         VStack(spacing: 1) {
             Text(title).font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
             Text(value).font(.system(size: 12, weight: .bold).monospacedDigit())
-                .foregroundStyle(accent).lineLimit(1).minimumScaleFactor(0.6)
+                .foregroundStyle(accent).lineLimit(1).minimumScaleFactor(0.55)
         }
         .frame(maxWidth: .infinity, minHeight: 44)
         .background(Color(white: 0.17), in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.32), lineWidth: 1))
+        .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.32), lineWidth: 1) }
         .contentShape(Rectangle())
         .onTapGesture {
             CockpitHaptics.softkeyTap()
@@ -251,6 +276,8 @@ struct PortraitPFDView: View {
             openPad(.alt); CockpitHaptics.softkeyTap()
         } else if CGRect(x: 492, y: 400, width: 122, height: 40).contains(pt) {
             openPad(.baro); CockpitHaptics.softkeyTap()
+        } else if CGRect(x: 8, y: 426, width: 92, height: 36).contains(pt) {
+            openPad(.min); CockpitHaptics.softkeyTap()
         } else if CGRect(x: 16, y: 482, width: 112, height: 48).contains(pt) {
             openPad(.hdg); CockpitHaptics.softkeyTap()
         } else if CGRect(x: 492, y: 482, width: 112, height: 48).contains(pt) {
@@ -285,6 +312,7 @@ struct PortraitPFDView: View {
         drawFMA(attCtx, now: now)
         drawAirspeedTape(attCtx)
         drawAltitudeTape(attCtx)
+        drawMinimums(attCtx)
         drawActiveLegBanner(attCtx)
 
         // Divider line between attitude and HSI
@@ -421,47 +449,145 @@ struct PortraitPFDView: View {
     }
 
     private func drawFMA(_ ctx: GraphicsContext, now: Date) {
-        fill(ctx, CGRect(x: 0, y: 0, width: Self.canvasSize.width, height: 42), .black.opacity(0.9))
-        line(ctx, CGPoint(x: 0, y: 42), CGPoint(x: Self.canvasSize.width, y: 42), width: 1, color: Color(white: 0.3))
+        fill(ctx, CGRect(x: 0, y: 0, width: Self.canvasSize.width, height: 46), .black.opacity(0.9))
+        line(ctx, CGPoint(x: 0, y: 46), CGPoint(x: Self.canvasSize.width, y: 46), width: 1, color: Color(white: 0.3))
 
-        let apOn = (values[.autopilot] ?? 0) >= 1
-        let ydOn = (values[.yawDamper] ?? 0) >= 1
-        let flashDisc = apDisconnected.map { now.timeIntervalSince($0) < 5 } ?? false
+        let flashPhase = Int(now.timeIntervalSinceReferenceDate * 4) % 2 == 0
+        let gps = sourceIndex == 2
+        let radio = localizerTuned ? "LOC" : "VOR"
+        let togaLabel = (values[.groundSpeed] ?? 0) < 35 ? "TO" : "GA"
+        let latChoices: [(DataRef, String)] = [
+            (.togaStatus, togaLabel),
+            (.backCourseMode, "BC"),
+            (.approachMode, gps ? "GPS" : localizerTuned ? "LOC" : "VAPP"),
+            (.gpsMode, "GPS"),
+            (.navMode, gps ? "GPS" : radio),
+            (.headingMode, gfc.trackMode ? "TRK" : "HDG"),
+            (.rollMode, "ROL"),
+        ]
 
         // Lateral active
-        let lat: String = {
-            if (values[.approachMode] ?? 0) == 2 { return sourceIndex == 2 ? "GPS" : "LOC" }
-            if (values[.navMode] ?? 0) == 2 || (values[.gpsMode] ?? 0) == 2 { return sourceIndex == 2 ? "GPS" : "VOR" }
-            if (values[.headingMode] ?? 0) == 2 { return "HDG" }
-            if (values[.rollMode] ?? 0) == 2 { return "ROL" }
-            return ""
+        let lat: String? = {
+            if gfc.lvlActive { return "LVL" }
+            if Int(values[.togaStatus] ?? 0) == 2 { return togaLabel }
+            if gfc.trackMode && Int(values[.headingMode] ?? 0) == 2 { return "TRK" }
+            return latChoices.first { Int(values[$0.0] ?? 0) == 2 }?.1
         }()
-        drawText(ctx, lat, at: CGPoint(x: 86, y: 21), size: 20, color: pGreen)
+        if let lat {
+            drawText(ctx, lat, at: CGPoint(x: 82, y: 15), size: 19, color: pGreen)
+        }
+        if let armedLat = latChoices.first(where: { Int(values[$0.0] ?? 0) == 1 })?.1 {
+            drawText(ctx, armedLat, at: CGPoint(x: 82, y: 35), size: 12, color: .white)
+        }
 
-        // AP / YD center badge
-        if flashDisc {
-            badge(ctx, "AP", at: CGPoint(x: 244, y: 21), bg: .red, fg: .white, size: 19)
-        } else if apOn {
-            drawText(ctx, "AP", at: CGPoint(x: 244, y: 21), size: 20, color: pGreen)
+        // Center AP / YD / FD / PFT / PFT FAIL scoreboard
+        let apOn = (values[.autopilot] ?? 0) >= 1
+        let ydOn = (values[.yawDamper] ?? 0) >= 1
+        let servoFail = (values[.failServo] ?? 0) >= 6
+        if servoFail {
+            if (values[.director] ?? 0) >= 1 {
+                let apRect = CGRect(x: 218, y: 8, width: 42, height: 28)
+                fill(ctx, apRect, pAmber)
+                drawText(ctx, "AP", at: CGPoint(x: apRect.midX, y: apRect.midY), size: 18, color: .black)
+                line(ctx, CGPoint(x: apRect.minX, y: apRect.minY), CGPoint(x: apRect.maxX, y: apRect.maxY), width: 2.5, color: .red)
+                line(ctx, CGPoint(x: apRect.minX, y: apRect.maxY), CGPoint(x: apRect.maxX, y: apRect.minY), width: 2.5, color: .red)
+            } else {
+                badge(ctx, "AFCS", at: CGPoint(x: 254, y: 22), bg: .red, fg: .white, size: 16)
+            }
+        } else if gfc.pftActive {
+            let pftRect = CGRect(x: 224, y: 8, width: 60, height: 28)
+            fill(ctx, pftRect, .black)
+            ctx.stroke(Path(pftRect), with: .color(.white), lineWidth: 1.5)
+            drawText(ctx, "PFT", at: CGPoint(x: pftRect.midX, y: pftRect.midY), size: 17, color: .white)
+        } else if gfc.pftFailed {
+            let apRect = CGRect(x: 218, y: 8, width: 42, height: 28)
+            fill(ctx, apRect, pAmber)
+            drawText(ctx, "AP", at: CGPoint(x: apRect.midX, y: apRect.midY), size: 18, color: .black)
+            line(ctx, CGPoint(x: apRect.minX, y: apRect.minY), CGPoint(x: apRect.maxX, y: apRect.maxY), width: 2.5, color: .red)
+            line(ctx, CGPoint(x: apRect.minX, y: apRect.maxY), CGPoint(x: apRect.maxX, y: apRect.minY), width: 2.5, color: .red)
+        } else {
+            let apDisc = gfc.apDisconnected ?? apDisconnected
+            if let off = apDisc, now.timeIntervalSince(off) < 5 {
+                if flashPhase {
+                    badge(ctx, "AP", at: CGPoint(x: 238, y: 22),
+                          bg: gfc.apAbnormalDisconnect ? .red : .yellow,
+                          fg: gfc.apAbnormalDisconnect ? .white : .black, size: 18)
+                }
+            } else if apOn {
+                drawText(ctx, "AP", at: CGPoint(x: 238, y: 22), size: 19, color: pGreen)
+            } else if (values[.director] ?? 0) >= 1 {
+                drawText(ctx, "FD", at: CGPoint(x: 238, y: 22), size: 19, color: pGreen)
+            }
+
+            if let ydOff = gfc.ydDisconnected, now.timeIntervalSince(ydOff) < 5 {
+                if flashPhase {
+                    badge(ctx, "YD", at: CGPoint(x: 288, y: 22),
+                          bg: gfc.ydAbnormalDisconnect ? .red : .yellow,
+                          fg: gfc.ydAbnormalDisconnect ? .white : .black, size: 17)
+                }
+            } else if ydOn {
+                drawText(ctx, "YD", at: CGPoint(x: 288, y: 22), size: 18, color: pGreen)
+            }
         }
-        if ydOn {
-            drawText(ctx, "YD", at: CGPoint(x: 294, y: 21), size: 18, color: pGreen)
-        }
-        if gfc.espActiveReason != nil {
-            badge(ctx, "ESP", at: CGPoint(x: 344, y: 21), bg: pAmber, fg: .black, size: 14)
+
+        if apOn && gfc.minSpdActive {
+            badge(ctx, "MINSPD", at: CGPoint(x: 356, y: 22), bg: .yellow, fg: .black, size: 12)
+        } else if apOn && gfc.maxSpdActive {
+            badge(ctx, "MAXSPD", at: CGPoint(x: 356, y: 22), bg: .yellow, fg: .black, size: 12)
+        } else if gfc.espActiveReason != nil {
+            badge(ctx, "ESP", at: CGPoint(x: 352, y: 22), bg: pAmber, fg: .black, size: 14)
         }
 
         // Vertical active
-        let vert: String = {
-            if (values[.glideslopeMode] ?? 0) == 2 { return sourceIndex == 2 ? "GP" : "GS" }
+        let activeVert: String? = {
+            if gfc.lvlActive { return "LVL" }
+            if Int(values[.togaStatus] ?? 0) == 2 { return togaLabel }
             if navigator.vnavAltCaptured != nil { return "ALTV" }
             if navigator.vnavCoupled { return "VNAV" }
-            if (values[.altitudeMode] ?? 0) == 2 { return "ALT" }
-            if (values[.vsMode] ?? 0) == 2 { return String(format: "VS %+.0f", values[.selectedVerticalSpeed] ?? 0) }
-            if (values[.speedMode] ?? 0) == 2 { return String(format: "IAS %.0f", values[.selectedAirspeed] ?? 0) }
-            return ""
+            if Int(values[.glideslopeMode] ?? 0) == 2 { return gps ? "GP" : "GS" }
+            if Int(values[.altitudeMode] ?? 0) == 2 { return "ALT" }
+            if Int(values[.vsMode] ?? 0) == 2 { return "VS" }
+            if Int(values[.speedMode] ?? 0) == 2 { return "IAS" }
+            if Int(values[.pitchMode] ?? 0) == 2 { return "PIT" }
+            return nil
         }()
-        drawText(ctx, vert, at: CGPoint(x: 495, y: 21), size: 18, color: pGreen)
+        if let activeVert {
+            let vertLabel: String = {
+                switch activeVert {
+                case "ALT":
+                    let held = values[.altitudeHoldFt] ?? values[.altitude] ?? values[.selectedAltitude] ?? 0
+                    return "ALT \(Int((held / 10).rounded() * 10))"
+                case "ALTV":
+                    return "ALTV \(Int(navigator.vnavAltCaptured ?? 0))"
+                case "VS":
+                    return String(format: "VS %+.0f", values[.selectedVerticalSpeed] ?? 0)
+                case "IAS":
+                    return "IAS \(Int(values[.selectedAirspeed] ?? 0))KT"
+                case "VNAV":
+                    return String(format: "VNAV %+.0f", values[.selectedVerticalSpeed] ?? 0)
+                default:
+                    return activeVert
+                }
+            }()
+            drawText(ctx, vertLabel, at: CGPoint(x: 506, y: 15), size: 16, color: pGreen)
+        }
+
+        // Vertical armed modes (ALTS, ALTV, VNAV, GS/GP)
+        var armedVert: [String] = []
+        let onGlide = activeVert == "GP" || activeVert == "GS"
+        if !onGlide {
+            let climbing = ["VS", "IAS", "TO", "GA", "TO/GA", "PIT", "VNAV"].contains(activeVert ?? "")
+            if Int(values[.altitudeMode] ?? 0) == 1 || climbing { armedVert.append("ALTS") }
+            if navigator.vnavCoupled, let path = navigator.vertical,
+               let sel = values[.selectedAltitude], path.altitude > sel + 50 {
+                armedVert.append("ALTV")
+            }
+            if navigator.vnavArmed && !navigator.vnavCoupled { armedVert.append("VNAV") }
+        }
+        if Int(values[.glideslopeMode] ?? 0) == 1 { armedVert.append(gps ? "GP" : "GS") }
+        if !armedVert.isEmpty {
+            drawText(ctx, armedVert.joined(separator: " "), at: CGPoint(x: 506, y: 35), size: 11, color: .white)
+        }
     }
 
     private func drawAirspeedTape(_ ctx: GraphicsContext) {
@@ -481,16 +607,18 @@ struct PortraitPFDView: View {
         var clip = ctx
         clip.clip(to: Path(tape))
 
-        // SR22 speed color strip
+        // Aircraft profile speed color strip
         func band(_ lo: Double, _ hi: Double, _ col: Color, width: Double = 6) {
+            guard hi > lo else { return }
             let yTop = midY - (hi - ias) * pxPerKt
             let yBot = midY - (lo - ias) * pxPerKt
             fill(clip, CGRect(x: tape.maxX - width, y: yTop, width: width, height: max(0, yBot - yTop)), col)
         }
-        band(58, 104, .white, width: 4)
-        band(65, 178, pGreen, width: 6)
-        band(178, 201, .yellow, width: 6)
-        band(201, 260, .red, width: 7)
+        let profile = AircraftProfile.current
+        band(profile.vso, profile.vfe, .white, width: 4)
+        band(profile.vs1, profile.vno, pGreen, width: 6)
+        band(profile.vno, profile.vne, .yellow, width: 6)
+        band(profile.vne, profile.vne + 60, .red, width: 7)
 
         let base = Int(ias / 10) * 10
         for spd in stride(from: max(20, base - 50), through: base + 50, by: 5) {
@@ -569,6 +697,17 @@ struct PortraitPFDView: View {
             fill(clip, CGRect(x: tape.minX, y: y - 10, width: 10, height: 20), pCyan)
         }
 
+        // Minimums bug on altitude tape
+        let effMin = effectiveMinimums
+        if effMin > 0 && !minimumsRA {
+            let minAlt = Double(effMin)
+            let my = midY - (minAlt - alt) * pxPerFt
+            if my >= tape.minY - 12 && my <= tape.maxY + 12 {
+                let bugColor: Color = alt <= minAlt + 5 ? pAmber : (alt <= minAlt + 100 ? .white : (isMinimumsTempComped ? pMagenta : pCyan))
+                line(clip, CGPoint(x: tape.minX, y: my), CGPoint(x: tape.minX + 18, y: my), width: 2.5, color: bugColor)
+            }
+        }
+
         // Altitude readout box
         let box = CGRect(x: tape.minX + 8, y: midY - 22, width: 92, height: 44)
         fill(ctx, box, .black)
@@ -588,7 +727,12 @@ struct PortraitPFDView: View {
         line(ctx, CGPoint(x: vsi.minX, y: vsi.midY), CGPoint(x: vsi.maxX, y: vsi.midY), width: 1.5, color: .white)
 
         // Vertical deviation (GS / GP) column on inner left of altitude tape
-        if let vdev = activeVerticalDeviation {
+        if gpsLOI {
+            let loiRect = CGRect(x: 452, y: 112, width: 38, height: 22)
+            fill(ctx, loiRect, .black.opacity(0.9))
+            ctx.stroke(Path(loiRect), with: .color(pAmber), lineWidth: 1.5)
+            drawText(ctx, "LOI", at: CGPoint(x: loiRect.midX, y: loiRect.midY), size: 12, color: pAmber)
+        } else if let vdev = activeVerticalDeviation {
             let col = CGRect(x: 472, y: 136, width: 18, height: 208)
             fill(ctx, col, .black.opacity(0.75))
             ctx.stroke(Path(col), with: .color(Color(white: 0.4)), lineWidth: 1)
@@ -607,7 +751,29 @@ struct PortraitPFDView: View {
         }
     }
 
+    private func drawMinimums(_ ctx: GraphicsContext) {
+        let rect = CGRect(x: 8, y: 428, width: 92, height: 32)
+        let effMin = effectiveMinimums
+        guard effMin > 0, let altitude = values[.altitude] else {
+            fill(ctx, rect, .black.opacity(0.75))
+            ctx.stroke(Path(rect), with: .color(Color(white: 0.35)), lineWidth: 1)
+            drawText(ctx, "MIN OFF", at: CGPoint(x: rect.midX, y: rect.midY), size: 12, color: .gray)
+            return
+        }
+        let refAlt = minimumsRA ? (values[.radioAltitude] ?? altitude) : altitude
+        let above = refAlt - Double(effMin)
+        let color: Color = above <= 0 ? .yellow : (above <= 100 ? .white : (isMinimumsTempComped ? pMagenta : pCyan))
+        fill(ctx, rect, .black.opacity(0.85))
+        ctx.stroke(Path(rect), with: .color(color), lineWidth: 1)
+        let prefix = isMinimumsTempComped ? "❄" : (minimumsRA ? "RA" : "BARO")
+        drawText(ctx, "\(prefix) \(effMin)", at: CGPoint(x: rect.midX, y: rect.midY), size: 12, color: color)
+        if above <= 0 && (values[.groundSpeed] ?? 0) > 30 {
+            badge(ctx, "MINIMUMS", at: CGPoint(x: Self.attCenter.x, y: 74), bg: .yellow, fg: .black, size: 17)
+        }
+    }
+
     private var activeVerticalDeviation: Double? {
+        if gpsLOI { return nil }
         if sourceIndex == 2 { return navigator.guidance?.glide }
         guard (values[.hasVertical] ?? 0) >= 1 else { return nil }
         return values[.verticalDots]
@@ -615,7 +781,7 @@ struct PortraitPFDView: View {
 
     private func drawActiveLegBanner(_ ctx: GraphicsContext) {
         guard let g = navigator.guidance else { return }
-        let bar = CGRect(x: 92, y: 428, width: 412, height: 32)
+        let bar = CGRect(x: 106, y: 428, width: 382, height: 32)
         fill(ctx, bar, .black.opacity(0.84))
         ctx.stroke(Path(bar), with: .color(pMagenta.opacity(0.65)), lineWidth: 1)
         let gs = values[.groundSpeed]
@@ -628,7 +794,6 @@ struct PortraitPFDView: View {
     }
 
     private func drawHSI(_ ctx: GraphicsContext) {
-        let heading = values[.heading] ?? 0
         let center = hsiArc ? CGPoint(x: 310, y: 742) : CGPoint(x: 310, y: 626)
         let radius: Double = hsiArc ? 204 : 118
 
@@ -636,10 +801,24 @@ struct PortraitPFDView: View {
         hsi.clip(to: Path(CGRect(x: 0, y: Self.attHeight, width: Self.canvasSize.width,
                                  height: Self.canvasSize.height - Self.attHeight)))
 
-        // Compass rose circle & ticks
+        // Compass rose circle
         hsi.stroke(Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
                                           width: radius * 2, height: radius * 2)),
                    with: .color(Color(white: 0.45)), lineWidth: 1.5)
+
+        let hdgFailed = (values[.failHeading] ?? 0) >= 6
+        guard !hdgFailed, let heading = values[.heading] else {
+            let xR = radius * 0.72
+            line(hsi, CGPoint(x: center.x - xR, y: center.y - xR), CGPoint(x: center.x + xR, y: center.y + xR), width: 3.5, color: .red)
+            line(hsi, CGPoint(x: center.x - xR, y: center.y + xR), CGPoint(x: center.x + xR, y: center.y - xR), width: 3.5, color: .red)
+            badge(ctx, "HDG FAIL", at: CGPoint(x: 310, y: 620), bg: .red, fg: .white, size: 18)
+            let hdgBox = CGRect(x: 268, y: 478, width: 84, height: 30)
+            fill(ctx, hdgBox, .black)
+            ctx.stroke(Path(hdgBox), with: .color(.yellow), lineWidth: 1.5)
+            line(ctx, CGPoint(x: hdgBox.minX, y: hdgBox.minY), CGPoint(x: hdgBox.maxX, y: hdgBox.maxY), width: 2, color: .yellow)
+            line(ctx, CGPoint(x: hdgBox.minX, y: hdgBox.maxY), CGPoint(x: hdgBox.maxX, y: hdgBox.minY), width: 2, color: .yellow)
+            return
+        }
 
         for deg in stride(from: 0, to: 360, by: 5) {
             let rel = Double(deg) - heading
@@ -670,8 +849,13 @@ struct PortraitPFDView: View {
             fill(b, CGRect(x: -10, y: -radius - 3, width: 20, height: 10), pCyan)
         }
 
-        // Course needle + CDI bar
-        if let crs = displayedCourse {
+        // Course needle + CDI bar (suppressed on GPS LOI)
+        if gpsLOI {
+            let loiRect = CGRect(x: center.x - 28, y: center.y + 32, width: 56, height: 24)
+            fill(hsi, loiRect, .black.opacity(0.9))
+            hsi.stroke(Path(loiRect), with: .color(pAmber), lineWidth: 1.5)
+            drawText(hsi, "LOI", at: CGPoint(x: loiRect.midX, y: loiRect.midY), size: 15, color: pAmber)
+        } else if let crs = displayedCourse {
             var c = hsi
             c.translateBy(x: center.x, y: center.y)
             c.rotate(by: .degrees(crs - heading))
@@ -714,18 +898,113 @@ struct PortraitPFDView: View {
             drawCornerBox(ctx, label: "WIND", value: String(format: "%03.0f/%02.0f", normalized(wDir), wSpd),
                           rect: CGRect(x: 16, y: 714, width: 112, height: 44), color: .white)
         }
-        let navModeStr = sourceIndex == 2 ? (navigator.guidance?.phase ?? "ENR") : sourceName
+        let navModeStr = gpsLOI ? "LOI" : (sourceIndex == 2 ? (navigator.guidance?.phase ?? "ENR") : sourceName)
         drawCornerBox(ctx, label: "NAV", value: navModeStr,
-                      rect: CGRect(x: 492, y: 714, width: 112, height: 44), color: sourceColor)
+                      rect: CGRect(x: 492, y: 714, width: 112, height: 44), color: gpsLOI ? pAmber : sourceColor)
     }
 
     private var activeLateralDeviation: Double {
         if sourceIndex == 2 {
-            guard let g = navigator.guidance else { return 0 }
-            let scale = max(0.3, g.fullScale)
-            return (-g.cross / scale) * 2.0
+            guard !gpsLOI, let g = navigator.guidance, g.fullScale > 0 else { return 0 }
+            let perDot = g.fullScale / 2.5
+            return min(max(-g.cross / perDot, -2.5), 2.5)
         }
         return values[.lateralDots] ?? 0
+    }
+
+    // MARK: - Reversionary EIS Strip & PFD Menu
+
+    private var reversionaryStrip: some View {
+        let tankMax = max(10.0, AircraftProfile.current.fuelFullGal / 2.0)
+        return HStack {
+            VStack(spacing: 5) {
+                Text("DISPLAY BACKUP").font(.system(size: 9, weight: .heavy)).foregroundStyle(.white)
+                    .padding(.horizontal, 4).padding(.vertical, 2)
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 3))
+                GaugeBar(name: "RPM", value: isLive ? values[.rpm] : nil, range: 0...2700, limit: 2710)
+                GaugeBar(name: "MAN", value: isLive ? values[.manifold] : nil, format: "%.1f", range: 10...31)
+                GaugeBar(name: "GPH", value: isLive ? EngineComputer.gph(values) : nil, format: "%.1f", range: 0...30)
+                GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil, range: 0...250, limit: 240)
+                GaugeBar(name: "OIL PSI", value: isLive ? values[.oilPressure] : nil, range: 0...100)
+                GaugeBar(name: "CHT", value: isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil,
+                         range: 0...500, caution: 420, limit: 460)
+                GaugeBar(name: "FUEL L", value: isLive ? values[.fuelLeft].map(EngineComputer.tankGallons) : nil, format: "%.1f", range: 0...tankMax)
+                GaugeBar(name: "FUEL R", value: isLive ? values[.fuelRight].map(EngineComputer.tankGallons) : nil, format: "%.1f", range: 0...tankMax)
+                GaugeBar(name: "VOLTS", value: isLive ? values[.volts] : nil, format: "%.1f", range: 0...32, limit: 30)
+            }
+            .padding(6)
+            .frame(width: 108)
+            .background(Color.black.opacity(0.92))
+            .overlay { Rectangle().stroke(Color.gray, lineWidth: 1) }
+            Spacer()
+        }
+        .padding(.vertical, 52)
+    }
+
+    private var pfdMenuOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { showMenu = false }
+            HStack {
+                Spacer()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("PFD Menu").font(.headline).foregroundStyle(pCyan)
+                            Spacer()
+                            Button("Done") { showMenu = false }.foregroundStyle(.white)
+                        }
+                        menuToggle("Baro Units: \(baroHpa ? "hPa" : "inHg")", lit: baroHpa) { baroHpa.toggle() }
+                        menuToggle("Minimums: \(minimums > 0 ? "\(minimumsRA ? "RA" : "BARO") \(minimums) ft" : "OFF")",
+                                   lit: minimums > 0) {
+                            showMenu = false
+                            openPad(.min)
+                        }
+                        menuToggle("Minimums Ref: \(minimumsRA ? "Radio (RA)" : "Baro")", lit: minimumsRA) {
+                            minimumsRA.toggle()
+                        }
+                        menuToggle("Reversionary EIS Strip", lit: reversionary) { reversionary.toggle() }
+                        menuToggle("GFC 500 ESP: \(gfc.espEnabled ? "Enabled" : "Disabled")", lit: gfc.espEnabled) {
+                            toggleESP?()
+                        }
+                        menuToggle("Bank Pointer: \(skyPointer ? "Sky" : "Ground")", lit: skyPointer) { skyPointer.toggle() }
+                        menuToggle("Flight Director: \(twoCueFD ? "2-Cue" : "1-Cue")", lit: twoCueFD) { twoCueFD.toggle() }
+                        Divider()
+                        Text("Synthetic Vision (SVT)").font(.subheadline).foregroundStyle(pCyan)
+                        menuToggle("SVT Terrain", lit: svtEnabled) { svtEnabled.toggle() }
+                        if svtEnabled {
+                            menuToggle("3D Runways", lit: svtRunways) { svtRunways.toggle() }
+                            menuToggle("TAWS Terrain Shading", lit: svtTaws) { svtTaws.toggle() }
+                            menuToggle("Flight Path Marker", lit: svtFpm) { svtFpm.toggle() }
+                            menuToggle("ProMotion 60 FPS SVT", lit: svt60Fps) { svt60Fps.toggle() }
+                        }
+                        Divider()
+                        Text("Display Backlight: \(Int(brightness * 100))%").font(.subheadline).foregroundStyle(.gray)
+                        Slider(value: $brightness, in: 0.25...1.0)
+                    }
+                    .padding(14)
+                }
+                .frame(width: 270)
+                .background(Color(white: 0.11))
+                .overlay { Rectangle().stroke(Color.gray.opacity(0.5), lineWidth: 1) }
+            }
+        }
+        .foregroundStyle(.white)
+    }
+
+    private func menuToggle(_ title: String, lit: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            CockpitHaptics.softkeyTap()
+            action()
+        } label: {
+            HStack {
+                Text(title).font(.subheadline.bold())
+                Spacer()
+                Capsule().fill(lit ? pGreen : Color(white: 0.3)).frame(width: 22, height: 6)
+            }
+            .padding(9)
+            .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Inline Numeric Keypad Overlay
@@ -737,6 +1016,7 @@ struct PortraitPFDView: View {
             case .crs: return "Selected Course / OBS"
             case .alt: return "Selected Altitude (ft)"
             case .baro: return baroHpa ? "Baro (hPa)" : "Baro (inHg)"
+            case .min: return minimumsRA ? "RA Minimums (ft)" : "BARO Minimums (ft)"
             }
         }()
         return ZStack {
@@ -766,6 +1046,12 @@ struct PortraitPFDView: View {
                         }
                     }
                 }
+                if kind == .min {
+                    HStack(spacing: 6) {
+                        padBtn(minimumsRA ? "Switch BARO" : "Switch RA") { minimumsRA.toggle() }
+                        padBtn("MIN Off") { minimums = 0; keypad = nil }
+                    }
+                }
                 HStack(spacing: 6) {
                     if kind == .hdg {
                         padBtn("Sync HDG") {
@@ -787,7 +1073,7 @@ struct PortraitPFDView: View {
             .padding(14)
             .frame(maxWidth: 290)
             .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(pCyan.opacity(0.6), lineWidth: 1.5))
+            .overlay { RoundedRectangle(cornerRadius: 14).stroke(pCyan.opacity(0.6), lineWidth: 1.5) }
             .foregroundStyle(.white)
         }
     }
@@ -828,32 +1114,31 @@ struct PortraitPFDView: View {
                 let norm = val > 100 ? val / 100.0 : val
                 if norm >= 27.5 && norm <= 31.5 { set(.baro, norm) }
             }
+        case .min:
+            minimums = max(0, Int(val))
         }
     }
 
     // MARK: - Canvas Helpers
 
     private func degStr(_ d: Double) -> String {
-        let i = Int(normalized(d).rounded()) % 360
-        return String(format: "%03d°", i == 0 ? 360 : i)
+        PFDCanvas.degrees(d)
     }
 
     private func fill(_ ctx: GraphicsContext, _ rect: CGRect, _ color: Color) {
-        ctx.fill(Path(rect), with: .color(color))
+        PFDCanvas.fill(ctx, rect, color)
     }
 
     private func line(_ ctx: GraphicsContext, _ a: CGPoint, _ b: CGPoint, width: CGFloat = 1.5, color: Color = .white) {
-        var p = Path(); p.move(to: a); p.addLine(to: b)
-        ctx.stroke(p, with: .color(color), lineWidth: width)
+        PFDCanvas.line(ctx, a, b, width: Double(width), color: color)
     }
 
     private func tri(_ ctx: GraphicsContext, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ color: Color) {
-        var p = Path(); p.addLines([a, b, c]); p.closeSubpath()
-        ctx.fill(p, with: .color(color))
+        PFDCanvas.triangle(ctx, a, b, c, color)
     }
 
     private func drawText(_ ctx: GraphicsContext, _ str: String, at pt: CGPoint, size: CGFloat, color: Color = .white) {
-        ctx.draw(Text(str).font(.system(size: size, weight: .bold, design: .monospaced)).foregroundColor(color), at: pt)
+        PFDCanvas.text(ctx, str, at: pt, size: Double(size), weight: .bold, color: color)
     }
 
     private func badge(_ ctx: GraphicsContext, _ str: String, at pt: CGPoint, bg: Color, fg: Color, size: CGFloat) {
@@ -864,9 +1149,8 @@ struct PortraitPFDView: View {
     }
 
     private func drawCornerBox(_ ctx: GraphicsContext, label: String, value: String, rect: CGRect, color: Color) {
-        fill(ctx, rect, .black.opacity(0.85))
-        ctx.stroke(Path(rect), with: .color(Color(white: 0.4)), lineWidth: 1)
-        drawText(ctx, label, at: CGPoint(x: rect.midX, y: rect.minY + 12), size: 11, color: .gray)
-        drawText(ctx, value, at: CGPoint(x: rect.midX, y: rect.maxY - 14), size: 17, color: color)
+        PFDCanvas.box(ctx, label: label, value: value, in: rect, color: color,
+                      fillColor: .black.opacity(0.85), borderColor: Color(white: 0.4),
+                      labelColor: .gray, labelSize: 11, valueSize: 17, weight: .bold)
     }
 }

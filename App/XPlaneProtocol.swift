@@ -418,6 +418,8 @@ struct Target: Equatable, Codable {
     var verticalSpeed = 0.0     // fpm (estimated from elevation delta)
     var track: Double?          // degrees true (estimated from position delta)
     var lastTime: TimeInterval = 0
+    var prevLat: Double? = nil
+    var prevLon: Double? = nil
 
     var isThere: Bool { lat != 0 || lon != 0 }
     var point: GeoPoint { GeoPoint(lat: lat, lon: lon) }
@@ -435,7 +437,6 @@ struct Target: Equatable, Codable {
     static func store(_ value: Double, index: Int32, in targets: inout [Int: Target], now: TimeInterval) {
         let slot = Int(index - base) / 3, field = Int(index - base) % 3
         var target = targets[slot] ?? Target()
-        let prevPoint = target.point
         let prevEle = target.elevation
         let prevTime = target.lastTime
         switch field {
@@ -449,11 +450,20 @@ struct Target: Equatable, Codable {
                 if abs(fpm) < 12000 {
                     target.verticalSpeed = target.verticalSpeed * 0.6 + fpm * 0.4
                 }
-                if prevPoint.distance(to: target.point) > 0.005 {
-                    target.track = prevPoint.bearing(to: target.point)
+                if let pLat = target.prevLat, let pLon = target.prevLon {
+                    let prevPoint = GeoPoint(lat: pLat, lon: pLon)
+                    if prevPoint.distance(to: target.point) > 0.005 {
+                        target.track = prevPoint.bearing(to: target.point)
+                    }
                 }
+                target.prevLat = target.lat
+                target.prevLon = target.lon
                 target.lastTime = now
             } else if prevTime == 0 {
+                if target.isThere {
+                    target.prevLat = target.lat
+                    target.prevLon = target.lon
+                }
                 target.lastTime = now
             }
         }

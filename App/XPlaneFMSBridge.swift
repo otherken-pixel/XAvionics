@@ -16,6 +16,22 @@ struct XPlaneFMSPacket: Codable, Equatable {
     let op: String
     let active: Int?
     let waypoints: [XPlaneFMSWaypoint]
+    let token: String?
+
+    init(op: String, active: Int?, waypoints: [XPlaneFMSWaypoint], token: String? = nil) {
+        self.op = op
+        self.active = active
+        self.waypoints = waypoints
+        self.token = token
+    }
+
+    var hasValidWaypoints: Bool {
+        waypoints.count <= XPlaneFMSBridge.maxWaypoints && waypoints.allSatisfy { wp in
+            wp.lat.isFinite && (-90.0...90.0).contains(wp.lat)
+                && wp.lon.isFinite && (-180.0...180.0).contains(wp.lon)
+                && wp.alt.isFinite
+        }
+    }
 }
 
 /// What to do with a plan that arrives from X-Plane. The pilot's own plan is never cleared or
@@ -63,10 +79,13 @@ extension XPlaneFMSWaypoint {
 final class XPlaneFMSBridge: ObservableObject {
     static let listenPort: UInt16 = 49105
     static let xplaneBridgePort: UInt16 = 49106
+    static let maxWaypoints = 200
 
     @Published private(set) var isBridgeConnected = false
     @Published private(set) var status = "Waiting for X-Plane FMS Bridge (optional)"
     @Published private(set) var lastSyncAt: Date?
+    /// Optional shared token matching `AUTH_TOKEN` in `XAvionics_FMS_Bridge.lua`.
+    @Published var authToken: String = ""
 
     private weak var navigator: Navigator?
     private weak var link: XPlaneLink?
@@ -90,7 +109,10 @@ final class XPlaneFMSBridge: ObservableObject {
         stop()
 
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            status = "FMS Bridge socket failed (port \(Self.listenPort))"
+            return
+        }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -108,10 +130,12 @@ final class XPlaneFMSBridge: ObservableObject {
         }
         guard bound == 0 else {
             close(fd)
+            status = "FMS Bridge bind failed (port \(Self.listenPort))"
             return
         }
 
         socketFD = fd
+        status = "Waiting for X-Plane FMS Bridge (optional)"
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated { self?.receive() }
@@ -132,15 +156,25 @@ final class XPlaneFMSBridge: ObservableObject {
         isBridgeConnected = false
     }
 
+    func restart() {
+        guard let navigator, let link else { return }
+        start(navigator: navigator, link: link)
+    }
+
     /// Manually pushes the active XAvionics flight plan to X-Plane's G1000 now.
     func pushActivePlanNow() {
         guard let navigator, !navigator.isCompanionSlave else { return }
-        let pkt = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active)
+        let pkt = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active, token: outboundToken)
         lastSyncedSignature = Self.signature(of: pkt)
         hasComparedPlans = true
         inSync = true
         sendPacket(pkt)
         lastSyncAt = Date()
+    }
+
+    private var outboundToken: String? {
+        let trimmed = authToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     /// Exports the active XAvionics flight plan as an X-Plane v1100 `.fms` file into Documents.
@@ -164,8 +198,8 @@ final class XPlaneFMSBridge: ObservableObject {
 
     // MARK: - Wire Encoding / Signature
 
-    nonisolated static func makeOutboundPacket(plan: [Waypoint], active: Int?) -> XPlaneFMSPacket {
-        let wpts: [XPlaneFMSWaypoint] = plan.filter { $0.leg?.missed != true }.map { wp in
+    nonisolated static func makeOutboundPacket(plan: [Waypoint], active: Int?, token: String? = nil) -> XPlaneFMSPacket {
+        let wpts: [XPlaneFMSWaypoint] = plan.filter { $0.leg?.missed != true }.prefix(maxWaypoints).map { wp in
             let xpType: Int = switch wp.type {
             case "A": 1
             case "N": 2
@@ -186,7 +220,7 @@ final class XPlaneFMSBridge: ObservableObject {
             guard !wpts.isEmpty else { return nil }
             return min(plan.prefix(index).filter { $0.leg?.missed != true }.count, wpts.count - 1)
         }
-        return XPlaneFMSPacket(op: "set_plan", active: index, waypoints: wpts)
+        return XPlaneFMSPacket(op: "set_plan", active: index, waypoints: wpts, token: token)
     }
 
     nonisolated static func signature(of pkt: XPlaneFMSPacket) -> String {
@@ -218,6 +252,14 @@ final class XPlaneFMSBridge: ObservableObject {
             }
             let data = Data(buffer[0..<count])
             guard let pkt = try? JSONDecoder().decode(XPlaneFMSPacket.self, from: data) else { continue }
+            guard pkt.hasValidWaypoints else { continue }
+            if let expectedToken = outboundToken {
+                guard let receivedToken = pkt.token,
+                      PairingCode.constantTimeEqual(receivedToken, expectedToken) else {
+                    if !isBridgeConnected { status = "Ignored FMS packet: invalid auth token" }
+                    continue
+                }
+            }
 
             lastHeard = Date()
             var replyAddr = sender
@@ -282,7 +324,7 @@ final class XPlaneFMSBridge: ObservableObject {
 
     /// Asks the script for X-Plane's plan, so the two can be compared before either is changed.
     private func requestPlan() {
-        sendPacket(XPlaneFMSPacket(op: "get_plan", active: nil, waypoints: []))
+        sendPacket(XPlaneFMSPacket(op: "get_plan", active: nil, waypoints: [], token: outboundToken))
     }
 
     private func tick() {
@@ -306,7 +348,7 @@ final class XPlaneFMSBridge: ObservableObject {
         guard alive, let navigator, !navigator.isCompanionSlave,
               !(link?.isBench ?? false), now > suppressOutboundUntil else { return }
 
-        let pkt = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active)
+        let pkt = Self.makeOutboundPacket(plan: navigator.plan, active: navigator.active, token: outboundToken)
         if !hasComparedPlans {
             // Scripts from before "get_plan" never answer; after a while, send ours if there is one.
             guard now.timeIntervalSince(connectedAt) > 6, !pkt.waypoints.isEmpty else { return }

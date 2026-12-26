@@ -63,6 +63,65 @@ struct MapData: Sendable {
 
     var airways: [Airway] = []
     var airspaces: [Airspace] = []
+    private var airspacesByCell: [Int: [Int]] = [:]
+    private var airwaysByCell: [Int: [Int]] = [:]
+
+    func airspaces(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) -> [Airspace] {
+        guard !airspaces.isEmpty else { return [] }
+        if airspacesByCell.isEmpty {
+            return airspaces.filter { !($0.south > maxLat || $0.north < minLat || $0.west > maxLon || $0.east < minLon) }
+        }
+        let latMin = Int(floor(minLat)), latMax = Int(floor(maxLat))
+        let lonMin = Int(floor(minLon)), lonMax = Int(floor(maxLon))
+        guard latMin <= latMax, lonMin <= lonMax else { return [] }
+        var seen = Set<Int>()
+        var result: [Airspace] = []
+        for lat in latMin...latMax {
+            for lon in lonMin...lonMax {
+                guard let indices = airspacesByCell[GeoPoint.squareKey(lat: lat, lon: lon)] else { continue }
+                for idx in indices where seen.insert(idx).inserted {
+                    let space = airspaces[idx]
+                    if space.south > maxLat || space.north < minLat
+                        || space.west > maxLon || space.east < minLon { continue }
+                    result.append(space)
+                }
+            }
+        }
+        return result
+    }
+
+    func airways(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) -> [Airway] {
+        guard !airways.isEmpty else { return [] }
+        if airwaysByCell.isEmpty {
+            return airways.filter { airway in
+                let south = min(airway.from.lat, airway.to.lat)
+                let north = max(airway.from.lat, airway.to.lat)
+                let west = min(airway.from.lon, airway.to.lon)
+                let east = max(airway.from.lon, airway.to.lon)
+                return !(south > maxLat || north < minLat || west > maxLon || east < minLon)
+            }
+        }
+        let latMin = Int(floor(minLat)), latMax = Int(floor(maxLat))
+        let lonMin = Int(floor(minLon)), lonMax = Int(floor(maxLon))
+        guard latMin <= latMax, lonMin <= lonMax else { return [] }
+        var seen = Set<Int>()
+        var result: [Airway] = []
+        for lat in latMin...latMax {
+            for lon in lonMin...lonMax {
+                guard let indices = airwaysByCell[GeoPoint.squareKey(lat: lat, lon: lon)] else { continue }
+                for idx in indices where seen.insert(idx).inserted {
+                    let airway = airways[idx]
+                    let south = min(airway.from.lat, airway.to.lat)
+                    let north = max(airway.from.lat, airway.to.lat)
+                    let west = min(airway.from.lon, airway.to.lon)
+                    let east = max(airway.from.lon, airway.to.lon)
+                    if south > maxLat || north < minLat || west > maxLon || east < minLon { continue }
+                    result.append(airway)
+                }
+            }
+        }
+        return result
+    }
 
     static func load() -> MapData {
         func lines(_ name: String) -> [Substring] {
@@ -75,8 +134,19 @@ struct MapData: Sendable {
             let f = line.split(separator: ",")
             guard f.count == 6, let a = Double(f[1]), let b = Double(f[2]),
                   let c = Double(f[3]), let d = Double(f[4]) else { continue }
-            data.airways.append(Airway(high: f[0] == "2", from: GeoPoint(lat: a, lon: b),
-                                       to: GeoPoint(lat: c, lon: d), name: String(f[5])))
+            let idx = data.airways.count
+            let airway = Airway(high: f[0] == "2", from: GeoPoint(lat: a, lon: b),
+                                to: GeoPoint(lat: c, lon: d), name: String(f[5]))
+            data.airways.append(airway)
+            let south = min(a, c), north = max(a, c)
+            let west = min(b, d), east = max(b, d)
+            if east - west <= 180 {
+                for lat in Int(floor(south))...Int(floor(north)) {
+                    for lon in Int(floor(west))...Int(floor(east)) {
+                        data.airwaysByCell[GeoPoint.squareKey(lat: lat, lon: lon), default: []].append(idx)
+                    }
+                }
+            }
         }
         for line in lines("airspaces") {
             // Backwards-compatible with both 3-field (kind,name,pts) and 5-field (kind,name,floor,ceiling,pts).
@@ -98,9 +168,18 @@ struct MapData: Sendable {
             }
             guard let first = corners.first else { continue }
             let lats = corners.map(\.lat), lons = corners.map(\.lon)
+            let south = lats.min() ?? first.lat, north = lats.max() ?? first.lat
+            let west = lons.min() ?? first.lon, east = lons.max() ?? first.lon
+            let idx = data.airspaces.count
             data.airspaces.append(Airspace(kind: kind, name: name, floor: floor, ceiling: ceiling, corners: corners,
-                                           south: lats.min() ?? first.lat, north: lats.max() ?? first.lat,
-                                           west: lons.min() ?? first.lon, east: lons.max() ?? first.lon))
+                                           south: south, north: north, west: west, east: east))
+            if east - west <= 180 {
+                for lat in Int(Foundation.floor(south))...Int(Foundation.floor(north)) {
+                    for lon in Int(Foundation.floor(west))...Int(Foundation.floor(east)) {
+                        data.airspacesByCell[GeoPoint.squareKey(lat: lat, lon: lon), default: []].append(idx)
+                    }
+                }
+            }
         }
         return data
     }
@@ -311,7 +390,7 @@ struct MFDMap: View {
                 }
                 .padding(.horizontal, 7).padding(.vertical, 4)
                 .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1) }
             } else if isGTN {
                 tappableGTNCorner($cornerTL, align: .leading)
             }
@@ -328,6 +407,28 @@ struct MFDMap: View {
                 }
                 .padding(.horizontal, 6).padding(.vertical, 4)
                 .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
+            }
+            if let weatherErr = (nexradShown ? weather.radarError : nil) ?? (metarsShown ? weather.metarError : nil) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.yellow)
+                    Text(weatherErr)
+                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(.yellow)
+                        .lineLimit(1)
+                    Button("Retry") {
+                        if let center = panned ?? navigator.position {
+                            weather.retryWeather(around: center, rangeNM: activeRange)
+                        }
+                    }
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.yellow, in: RoundedRectangle(cornerRadius: 4))
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 4))
+                .overlay { RoundedRectangle(cornerRadius: 4).stroke(Color.yellow.opacity(0.6), lineWidth: 1) }
             }
             if glide.isActive {
                 smartGlideBanner
@@ -368,7 +469,7 @@ struct MFDMap: View {
                 }
                 .padding(.horizontal, 7).padding(.vertical, 4)
                 .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.7), lineWidth: 1) }
             } else if isGTN {
                 tappableGTNCorner($cornerTR, align: .trailing)
             }
@@ -416,7 +517,7 @@ struct MFDMap: View {
                 }
                 .padding(.horizontal, 7).padding(.vertical, 3)
                 .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.35), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 5).stroke(Color(white: 0.35), lineWidth: 1) }
             }
         }
         .buttonStyle(.plain)
@@ -519,15 +620,6 @@ struct MFDMap: View {
         }
         tapped = found.sorted { here.distance(to: $0.point) < here.distance(to: $1.point) }
         choice = 0
-    }
-
-    private func gtnCornerField(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(label).font(.system(size: 9, weight: .bold)).foregroundStyle(.gray)
-            Text(value).font(.system(size: 13, weight: .bold).monospacedDigit()).foregroundStyle(magenta)
-        }
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
     }
 
     private func step(_ direction: Int) {
@@ -754,15 +846,18 @@ struct MFDMap: View {
                     let boxRect = CGRect(x: bp.x + 16, y: bp.y - 11, width: 82, height: 20)
                     context.fill(Path(roundedRect: boxRect, cornerRadius: 4), with: .color(.black.opacity(0.88)))
                     context.stroke(Path(roundedRect: boxRect, cornerRadius: 4), with: .color(ringColor), lineWidth: 1)
-                    context.draw(Text(aglLabel).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(ringColor),
+                    context.draw(Text(aglLabel).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(ringColor),
                                  at: CGPoint(x: boxRect.midX, y: boxRect.midY))
                 }
             }
 
+            let minLat = map.middle.lat - dLat, maxLat = map.middle.lat + dLat
+            let minLon = map.middle.lon - dLon, maxLon = map.middle.lon + dLon
+
             if airspacesShown && curRange <= 80 {
-                for space in data.airspaces {
-                    if space.south > map.middle.lat + dLat || space.north < map.middle.lat - dLat
-                        || space.west > map.middle.lon + dLon || space.east < map.middle.lon - dLon { continue }
+                for space in data.airspaces(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon) {
+                    if space.south > maxLat || space.north < minLat
+                        || space.west > maxLon || space.east < minLon { continue }
                     var path = Path()
                     path.addLines(space.corners.map(map.screen))
                     path.closeSubpath()
@@ -774,7 +869,7 @@ struct MFDMap: View {
                         let mid = map.screen(GeoPoint(lat: (space.north + space.south) / 2,
                                                       lon: (space.east + space.west) / 2))
                         if visible.contains(mid) {
-                            context.draw(Text(space.altitudeSummary).font(.system(size: 10)).foregroundColor(color),
+                            context.draw(Text(space.altitudeSummary).font(.system(size: 10)).foregroundStyle(color),
                                          at: mid)
                         }
                     }
@@ -782,8 +877,10 @@ struct MFDMap: View {
             }
 
             if airwaysShown != .off && curRange <= 160 {
-                for airway in data.airways {
+                for airway in data.airways(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon) {
                     if airwaysShown == .low && airway.high || airwaysShown == .high && !airway.high { continue }
+                    if max(airway.from.lat, airway.to.lat) < minLat || min(airway.from.lat, airway.to.lat) > maxLat
+                        || max(airway.from.lon, airway.to.lon) < minLon || min(airway.from.lon, airway.to.lon) > maxLon { continue }
                     let a = map.screen(airway.from), b = map.screen(airway.to)
                     if !visible.intersects(CGRect(x: min(a.x, b.x), y: min(a.y, b.y),
                                                   width: abs(a.x - b.x) + 1, height: abs(a.y - b.y) + 1)) { continue }
@@ -793,7 +890,7 @@ struct MFDMap: View {
                     let color: Color = airway.high ? .green : .gray
                     context.stroke(path, with: .color(color.opacity(0.7)), lineWidth: 1)
                     if curRange <= 40 {
-                        context.draw(Text(airway.name).font(.caption2).foregroundColor(color),
+                        context.draw(Text(airway.name).font(.caption2).foregroundStyle(color),
                                      at: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2))
                     }
                 }
@@ -813,7 +910,7 @@ struct MFDMap: View {
                 let color: Color = isAirport ? .cyan : .green
                 let box = CGRect(x: at.x - 5, y: at.y - 5, width: 10, height: 10)
                 context.stroke(isAirport ? Path(ellipseIn: box) : Path(box), with: .color(color), lineWidth: 2)
-                context.draw(Text(waypoint.ident).font(.caption2).foregroundColor(color),
+                context.draw(Text(waypoint.ident).font(.caption2).foregroundStyle(color),
                              at: CGPoint(x: at.x, y: at.y + 14))
             }
 
@@ -883,7 +980,7 @@ struct MFDMap: View {
             context.stroke(shape, with: .color(color), lineWidth: 1.5)
             let arrow = target.verticalSpeed >= 500 ? "↑" : target.verticalSpeed <= -500 ? "↓" : ""
             context.draw(Text(String(format: "%+03.0f%@", feet / 100, arrow))
-                .font(.system(size: 10, weight: .bold)).foregroundColor(color),
+                .font(.system(size: 10, weight: .bold)).foregroundStyle(color),
                          at: CGPoint(x: at.x, y: at.y + (feet < 0 ? 13 : -13)))
         }
     }
@@ -957,7 +1054,7 @@ struct MFDMap: View {
                          with: .color(color))
             var label = waypoint.ident
             if constraints, let c = navigator.shownConstraint(waypoint) { label += " \(Int(c.altitude))" }
-            context.draw(Text(label).font(.caption.bold()).foregroundColor(color),
+            context.draw(Text(label).font(.caption.bold()).foregroundStyle(color),
                          at: CGPoint(x: at.x, y: at.y - 14))
         }
 
@@ -969,7 +1066,7 @@ struct MFDMap: View {
                              with: .color(.white))
                 context.stroke(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)),
                                with: .color(magenta), lineWidth: 2)
-                context.draw(Text("TOD").font(.caption2.bold()).foregroundColor(.white),
+                context.draw(Text("TOD").font(.caption2.bold()).foregroundStyle(.white),
                              at: CGPoint(x: p.x + 22, y: p.y))
             }
             if let bod = vpath.bodPoint {
@@ -987,9 +1084,9 @@ struct MFDMap: View {
         let ring = curRange / 2 * map.scale
         context.stroke(circle(ring), with: .color(.gray.opacity(0.6)), lineWidth: 1)
         let north = (-map.rotation).radians
-        context.draw(Text("N").font(.headline).foregroundColor(.white),
+        context.draw(Text("N").font(.headline).foregroundStyle(.white),
                      at: CGPoint(x: own.x + sin(north) * ring, y: own.y - cos(north) * ring))
-        context.draw(Text(String(format: "%g nm", curRange / 2)).font(.caption.bold()).foregroundColor(.cyan),
+        context.draw(Text(String(format: "%g nm", curRange / 2)).font(.caption.bold()).foregroundStyle(.cyan),
                      at: CGPoint(x: own.x - ring * 0.707, y: own.y - ring * 0.707))
 
         let speed = values[.groundSpeed] ?? 0

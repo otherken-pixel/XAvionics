@@ -18,28 +18,43 @@ struct Airways: Sendable {
     /// Airway name, then each fix and where it leads.
     let links: [String: [Fix: [Fix]]]
 
-    static func through(_ waypoint: Waypoint) -> Airways {
+    /// Cached parsed adjacency index from `airways.txt`, built once on first use.
+    private static let cachedIndex: (links: [String: [Fix: [Fix]]], byFix: [Fix: [String]]) = {
         guard let url = Bundle.main.url(forResource: "airways", withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return Airways(links: [:]) }
-        let start = Fix(ident: waypoint.ident, region: waypoint.region)
-        let marker = ",\(start.ident),\(start.region),"
-        var lines: [Substring] = []
-        var names = Set<Substring>()
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return ([:], [:]) }
+        var allLinks: [String: [Fix: [Fix]]] = [:]
+        var fixToNames: [Fix: Set<String>] = [:]
         for line in text.split(separator: "\n") {
-            lines.append(line)
-            if (line + ",").contains(marker), let name = line.split(separator: ",").first { names.insert(name) }
-        }
-        var links: [String: [Fix: [Fix]]] = [:]
-        for line in lines {
             let f = line.split(separator: ",")
-            guard f.count == 7, names.contains(f[0]) else { continue }
+            guard f.count == 7 else { continue }
+            let name = String(f[0])
             let a = Fix(ident: String(f[1]), region: String(f[2]))
             let b = Fix(ident: String(f[3]), region: String(f[4]))
             // N both ways, F forward only, B backward only.
-            if f[5] != "B" { links[String(f[0]), default: [:]][a, default: []].append(b) }
-            if f[5] != "F" { links[String(f[0]), default: [:]][b, default: []].append(a) }
+            if f[5] != "B" {
+                allLinks[name, default: [:]][a, default: []].append(b)
+                fixToNames[a, default: []].insert(name)
+            }
+            if f[5] != "F" {
+                allLinks[name, default: [:]][b, default: []].append(a)
+                fixToNames[b, default: []].insert(name)
+            }
         }
-        return Airways(links: links.filter { $0.value[start] != nil })
+        return (allLinks, fixToNames.mapValues(Array.init))
+    }()
+
+    static func through(_ waypoint: Waypoint) -> Airways {
+        let start = Fix(ident: waypoint.ident, region: waypoint.region)
+        let index = cachedIndex
+        guard let names = index.byFix[start] else { return Airways(links: [:]) }
+        var result: [String: [Fix: [Fix]]] = [:]
+        result.reserveCapacity(names.count)
+        for name in names {
+            if let graph = index.links[name], graph[start] != nil {
+                result[name] = graph
+            }
+        }
+        return Airways(links: result)
     }
 
     /// Every exit that can be reached, with the fixes flown to get there.
@@ -97,6 +112,39 @@ struct Waypoint: Codable, Equatable {
 
 /// The waypoint list made by tools/build_navdata.py.
 struct NavDatabase: Sendable {
+    /// Thread-safe bounded LRU cache for decoded `AirportProcedures`.
+    private final class ProcedureCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: AirportProcedures] = [:]
+        private var order: [String] = []
+        private let capacity = 64
+
+        func get(_ ident: String) -> AirportProcedures? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let value = entries[ident] else { return nil }
+            if let idx = order.firstIndex(of: ident) {
+                order.remove(at: idx)
+                order.append(ident)
+            }
+            return value
+        }
+
+        func set(_ ident: String, _ value: AirportProcedures) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries[ident] = value
+            if let idx = order.firstIndex(of: ident) {
+                order.remove(at: idx)
+            }
+            order.append(ident)
+            while order.count > capacity {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+    }
+
     private let byIdent: [String: [Waypoint]]
     /// All idents in order, to find those with a prefix without looking at each.
     private let sortedIdents: [String]
@@ -106,6 +154,11 @@ struct NavDatabase: Sendable {
     private let fixSquares: [Int: [Waypoint]]
     /// Localizers indexed by frequency (tens of kHz, e.g. 11090) for O(1) offline ILS simulation.
     private let localizersByFreq: [Int: [Waypoint]]
+    /// VORs indexed by frequency (tens of kHz, e.g. 11500) for O(1) frequency lookup.
+    private let vorsByFreq: [Int: [Waypoint]]
+    /// Pre-parsed `procindex.txt` mapping airport ICAO ident -> byte offset & length in `procedures.txt`.
+    private let procIndex: [String: (offset: UInt64, length: Int)]
+    private let procCache = ProcedureCache()
     /// "KUZA,R02" to "LPV" or "LP".
     private var sbas: [String: String] = [:]
     /// The AIRAC cycle of the data, such as "2406".
@@ -124,11 +177,14 @@ struct NavDatabase: Sendable {
     var isEmpty: Bool { byIdent.isEmpty }
 
     init(byIdent: [String: [Waypoint]], squares: [Int: [Waypoint]], fixSquares: [Int: [Waypoint]],
-         localizersByFreq: [Int: [Waypoint]]) {
+         localizersByFreq: [Int: [Waypoint]], vorsByFreq: [Int: [Waypoint]] = [:],
+         procIndex: [String: (offset: UInt64, length: Int)] = [:]) {
         self.byIdent = byIdent
         self.squares = squares
         self.fixSquares = fixSquares
         self.localizersByFreq = localizersByFreq
+        self.vorsByFreq = vorsByFreq
+        self.procIndex = procIndex
         // By bytes, which is much faster than Unicode order for these many idents.
         sortedIdents = byIdent.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
     }
@@ -151,6 +207,7 @@ struct NavDatabase: Sendable {
         var squares: [Int: [Waypoint]] = [:]
         var fixSquares: [Int: [Waypoint]] = [:]
         var locByFreq: [Int: [Waypoint]] = [:]
+        var vorByFreq: [Int: [Waypoint]] = [:]
         for line in text.split(separator: "\n") {
             let f = line.split(separator: ",", omittingEmptySubsequences: false)
             guard f.count >= 5, let lat = Double(f[2]), let lon = Double(f[3]) else { continue }
@@ -159,14 +216,26 @@ struct NavDatabase: Sendable {
                                     region: String(f[4]), runway: f.count > 5 ? Int(f[5]) : nil)
             index[ident, default: []].append(waypoint)
             if waypoint.type != "F" && waypoint.type != "L" {
-                squares[square(Int(floor(lat)), Int(floor(lon))), default: []].append(waypoint)
+                squares[GeoPoint.squareKey(lat: lat, lon: lon), default: []].append(waypoint)
+                if waypoint.type == "V", let freq = waypoint.runway {
+                    vorByFreq[freq, default: []].append(waypoint)
+                }
             } else if waypoint.type == "F" {
-                fixSquares[square(Int(floor(lat)), Int(floor(lon))), default: []].append(waypoint)
+                fixSquares[GeoPoint.squareKey(lat: lat, lon: lon), default: []].append(waypoint)
             } else if waypoint.type == "L", let freq = waypoint.runway {
                 locByFreq[freq, default: []].append(waypoint)
             }
         }
-        var database = NavDatabase(byIdent: index, squares: squares, fixSquares: fixSquares, localizersByFreq: locByFreq)
+        var parsedProcIndex: [String: (offset: UInt64, length: Int)] = [:]
+        for line in lines("procindex") {
+            let f = line.split(separator: ",")
+            if f.count == 3, let offset = UInt64(f[1]), let length = Int(f[2]) {
+                parsedProcIndex[String(f[0])] = (offset, length)
+            }
+        }
+        var database = NavDatabase(byIdent: index, squares: squares, fixSquares: fixSquares,
+                                   localizersByFreq: locByFreq, vorsByFreq: vorByFreq,
+                                   procIndex: parsedProcIndex)
         for line in lines("sbas") {
             let f = line.split(separator: ",")
             if f.count == 3 { database.sbas["\(f[0]),\(f[1])"] = String(f[2]) }
@@ -175,23 +244,18 @@ struct NavDatabase: Sendable {
         return database
     }
 
-    private static func square(_ lat: Int, _ lon: Int) -> Int {
-        lat * 1000 + (lon + 540) % 360
-    }
-
-    /// An airport's procedures, read from the big file only when asked for.
+    /// An airport's procedures, read from the big file on cache miss using the pre-parsed index.
     func procedures(for airport: Waypoint) -> AirportProcedures? {
-        guard let index = Bundle.main.url(forResource: "procindex", withExtension: "txt"),
-              let list = try? String(contentsOf: index, encoding: .utf8),
-              let line = list.split(separator: "\n").first(where: { $0.hasPrefix(airport.ident + ",") }),
+        if let cached = procCache.get(airport.ident) { return cached }
+        guard let entry = procIndex[airport.ident],
               let url = Bundle.main.url(forResource: "procedures", withExtension: "txt"),
               let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
-        let f = line.split(separator: ",")
-        guard f.count == 3, let offset = UInt64(f[1]), let length = Int(f[2]),
-              (try? file.seek(toOffset: offset)) != nil,
-              let data = try? file.read(upToCount: length) else { return nil }
-        return AirportProcedures(airport: airport, text: String(decoding: data, as: UTF8.self))
+        guard (try? file.seek(toOffset: entry.offset)) != nil,
+              let data = try? file.read(upToCount: entry.length) else { return nil }
+        let decoded = AirportProcedures(airport: airport, text: String(decoding: data, as: UTF8.self))
+        procCache.set(airport.ident, decoded)
+        return decoded
     }
 
     /// The fix a procedure names: same region, nearest to the airport.
@@ -212,28 +276,23 @@ struct NavDatabase: Sendable {
             .min { near.distance(to: $0.point) < near.distance(to: $1.point) }
     }
 
+    /// Nearest VOR matching a tuned NAV frequency (in tens of kHz, e.g. 11500) within `radius` NM.
+    func nearestVOR(frequency: Int, near position: GeoPoint, radius: Double = 130) -> Waypoint? {
+        (vorsByFreq[frequency] ?? [])
+            .filter { position.distance(to: $0.point) <= radius }
+            .min { position.distance(to: $0.point) < position.distance(to: $1.point) }
+    }
+
     /// Nearest Localizer or VOR matching a tuned NAV frequency (in tens of kHz, e.g. 11090 = 110.90 MHz).
     func navaidIdent(frequency: Int, near: GeoPoint?) -> String? {
         guard let near else { return nil }
         if let loc = nearestLocalizer(frequency: frequency, near: near, radius: 35.0) {
             return "\(loc.ident) LOC"
         }
-        let candidates = (nearby(near, radius: 130).filter { $0.type == "V" && $0.runway == frequency })
-        if let vor = candidates.min(by: { near.distance(to: $0.point) < near.distance(to: $1.point) }) {
+        if let vor = nearestVOR(frequency: frequency, near: near, radius: 130) {
             return vor.ident
         }
         return nil
-    }
-
-    /// Nearest localizers with a published frequency, sorted by distance.
-    func nearestLocalizers(near: GeoPoint, radius: Double = 60, limit: Int = 12) -> [Waypoint] {
-        var found: [Waypoint] = []
-        for (_, list) in localizersByFreq {
-            for loc in list where near.distance(to: loc.point) <= radius {
-                found.append(loc)
-            }
-        }
-        return Array(found.sorted { near.distance(to: $0.point) < near.distance(to: $1.point) }.prefix(limit))
     }
 
     /// Nearest VORs that have a published frequency, sorted by distance (for GTN NAV Find).
@@ -254,13 +313,9 @@ struct NavDatabase: Sendable {
     }
 
     private func search(_ squares: [Int: [Waypoint]], _ center: GeoPoint, _ radius: Double) -> [Waypoint] {
-        let dLat = radius / 60
-        let dLon = dLat / max(cos(center.lat.radians), 0.2)
         var found: [Waypoint] = []
-        for lat in Int(floor(center.lat - dLat))...Int(floor(center.lat + dLat)) {
-            for lon in Int(floor(center.lon - dLon))...Int(floor(center.lon + dLon)) {
-                found += squares[Self.square(lat, lon)] ?? []
-            }
+        for key in GeoPoint.squareKeys(around: center, radiusNM: radius) {
+            found += squares[key] ?? []
         }
         return found
     }

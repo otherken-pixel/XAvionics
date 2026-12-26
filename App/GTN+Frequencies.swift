@@ -6,9 +6,15 @@ extension GTNView {
     func frequencyPad(com: Bool) -> some View {
         let places = com ? 6 : 5
         let standby: DataRef = com ? comStandbyRef : navStandbyRef
-        let range = com ? 118000...136995 : 10800...11795
         let value = Int(typed + String(repeating: "0", count: max(0, places - typed.count)))
-        let valid = value.flatMap { range.contains($0) && !typed.isEmpty ? $0 : nil }
+        let valid: Int? = value.flatMap { v in
+            guard !typed.isEmpty else { return nil }
+            if com {
+                return ComChannel.isValid(khz: v, is833: com833) ? v : nil
+            } else {
+                return (10800...11795).contains(v) && v % 5 == 0 ? v : nil
+            }
+        }
         let current = values[standby].map { String(format: com ? "%.3f" : "%.2f", $0 / (com ? 1000 : 100)) }
         var entryStr = typed
         if entryStr.count > 3 { entryStr.insert(".", at: entryStr.index(entryStr.startIndex, offsetBy: 3)) }

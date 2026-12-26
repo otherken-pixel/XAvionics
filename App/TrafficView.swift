@@ -44,12 +44,12 @@ struct TrafficView: View {
                                                           width: radius * 2, height: radius * 2)),
                                    with: .color(.white.opacity(0.6)),
                                    style: StrokeStyle(lineWidth: 1, dash: miles == innerRange ? [4, 4] : []))
-                    context.draw(Text("\(Int(miles)) NM").font(.caption).foregroundColor(.cyan),
+                    context.draw(Text("\(Int(miles)) NM").font(.caption).foregroundStyle(.cyan),
                                  at: CGPoint(x: center.x + radius - 18, y: center.y + 12))
                 }
-                context.draw(Text(Image(systemName: "airplane")).font(.title).foregroundColor(.white), at: center)
+                context.draw(Text(Image(systemName: "airplane")).font(.title).foregroundStyle(.white), at: center)
                 guard let position else {
-                    context.draw(Text("No position from X-Plane").foregroundColor(.gray),
+                    context.draw(Text("No position from X-Plane").foregroundStyle(.gray),
                                  at: CGPoint(x: size.width / 2, y: 24))
                     return
                 }
@@ -91,11 +91,11 @@ struct TrafficView: View {
                     }
                     let arrow = target.verticalSpeed >= 500 ? "↑" : target.verticalSpeed <= -500 ? "↓" : ""
                     context.draw(Text(String(format: "%+03.0f%@", feet / 100, arrow))
-                        .font(.caption.bold()).foregroundColor(color),
+                        .font(.caption.bold()).foregroundStyle(color),
                                  at: CGPoint(x: at.x, y: at.y + (feet < 0 ? 18 : -18)))
                 }
                 if alert {
-                    context.draw(Text("TRAFFIC").font(.title2.bold()).foregroundColor(.yellow),
+                    context.draw(Text("TRAFFIC").font(.title2.bold()).foregroundStyle(.yellow),
                                  at: CGPoint(x: size.width / 2, y: 24))
                 }
             }

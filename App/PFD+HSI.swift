@@ -3,6 +3,10 @@ import SwiftUI
 extension PFDView {
     // MARK: - Navigation & HSI
 
+    var gpsLOI: Bool {
+        Int(values[.source] ?? 2) == 2 && (values[.gpsFailure] ?? 0) >= 6
+    }
+
     var sourceColor: Color {
         Int(values[.source] ?? 2) == 2 ? magenta : green
     }
@@ -34,14 +38,15 @@ extension PFDView {
         text(context, sourceName, at: CGPoint(x: 500, y: 332), size: 15, color: sourceColor)
         // Pilot's Guide §2.11 (p. 2-43): Right side of LDI shows GPS phase (ENR/TERM/LPV) or VOR/LOC ident.
         let rightLabel: String = {
+            if gpsLOI { return "LOI" }
             if Int(values[.source] ?? 2) == 2 { return navigator.guidance?.phase ?? "" }
             return activeNavStationIdent ?? ([1: "TO", 2: "FR"][Int(values[.fromTo] ?? 0)] ?? "")
         }()
-        text(context, rightLabel, at: CGPoint(x: 700, y: 332), size: 14, color: sourceColor)
+        text(context, rightLabel, at: CGPoint(x: 700, y: 332), size: 14, color: gpsLOI ? amber : sourceColor)
         for x in [545.0, 572, 628, 655] {
             circle(context, CGPoint(x: x, y: 332), radius: 4)
         }
-        if (values[.hasLateral] ?? 0) >= 1, let dots = values[.lateralDots] {
+        if !gpsLOI, (values[.hasLateral] ?? 0) >= 1, let dots = values[.lateralDots] {
             let x = 600 + max(-2.5, min(2.5, dots)) * 27.5
             triangle(context, CGPoint(x: x, y: 321), CGPoint(x: x + 9, y: 343), CGPoint(x: x - 9, y: 343), sourceColor)
         }
@@ -216,7 +221,7 @@ extension PFDView {
         let displayedCourse = (Int(values[.source] ?? 2) == 2 && navigator.obsCourse == nil)
             ? (navigator.guidance?.course ?? values[.course])
             : (Int(values[.source] ?? 2) == 2 ? (navigator.obsCourse ?? values[.course]) : values[.course])
-        if let course = displayedCourse {
+        if !gpsLOI, let course = displayedCourse {
             var needle = card
             needle.rotate(by: .degrees(course))
             let outerLen = radius * 0.75
@@ -282,9 +287,14 @@ extension PFDView {
             }
         }
 
-        // HSI internal annunciations (phase, OBS/SUSP, XTK when off-scale, VOR/LOC ident, BC)
+        // HSI internal annunciations (phase, LOI, OBS/SUSP, XTK when off-scale, VOR/LOC ident, BC)
         if Int(values[.source] ?? 2) == 2 {
-            if let g = navigator.guidance {
+            if gpsLOI {
+                let loiRect = CGRect(x: 512, y: center.y - 48, width: 48, height: 24)
+                fill(hsiCtx, loiRect, .black.opacity(0.9))
+                hsiCtx.stroke(Path(loiRect), with: .color(amber), lineWidth: 1.5)
+                text(hsiCtx, "LOI", at: CGPoint(x: loiRect.midX, y: loiRect.midY), size: 15, color: amber)
+            } else if let g = navigator.guidance {
                 text(hsiCtx, g.phase, at: CGPoint(x: 536, y: center.y - 36), size: 16, color: magenta)
                 // Pilot's Guide §2.10 (p. 2-38): Display numeric XTK when cross-track exceeds full scale.
                 if abs(g.cross) > g.fullScale {

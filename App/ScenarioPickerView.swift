@@ -3,7 +3,6 @@ import SwiftUI
 /// Filterable browser for the 22 curated offline flight scenarios plus a Free Flight / Custom Route builder.
 struct ScenarioPickerView: View {
     @EnvironmentObject private var navigator: Navigator
-    @EnvironmentObject private var simulator: FlightSimulator
     @EnvironmentObject private var atc: ATCEngine
     @Environment(\.dismiss) private var dismiss
 
@@ -27,7 +26,6 @@ struct ScenarioPickerView: View {
     @State private var customError: String? = nil
 
     @State private var runways = RunwayDatabase.empty
-    @State private var book = AirportBook()
 
     private var filtered: [FlightScenario] {
         FlightScenario.all.filter { s in
@@ -71,10 +69,7 @@ struct ScenarioPickerView: View {
             }
             .searchable(text: $searchText, prompt: "Search airport, approach, or skill (e.g. ILS, HILPT, KCLT)")
             .task {
-                async let r = NavLibrary.runways()
-                async let b = NavLibrary.airports()
-                runways = await r
-                book = await b
+                runways = await NavLibrary.runways()
             }
         }
     }

@@ -32,10 +32,36 @@ enum ChartLibrary {
         return url
     }
 
+    static func isValidChartFile(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        guard !lower.isEmpty,
+              lower.hasSuffix(".pdf"),
+              !lower.contains(".."),
+              !lower.contains("/"),
+              !lower.contains("\\"),
+              !lower.contains("?"),
+              !lower.contains("#") else { return false }
+        return lower.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || v == 0x2E || v == 0x5F || v == 0x2D
+        }
+    }
+
     private static func fetch(_ path: String) async throws -> URL {
+        guard !path.contains(".."), !path.contains("\\"), !path.contains("?"), !path.contains("#") else {
+            throw URLError(.badURL)
+        }
         let local = folder.appendingPathComponent(path.replacingOccurrences(of: "/", with: "-"))
+        let basePath = folder.standardizedFileURL.path
+        let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        guard local.standardizedFileURL.path.hasPrefix(basePrefix) else {
+            throw URLError(.badURL)
+        }
         if FileManager.default.fileExists(atPath: local.path) { return local }
-        guard let remote = URL(string: "https://aeronav.faa.gov/d-tpp/" + path) else { throw URLError(.badURL) }
+        guard let remote = URL(string: "https://aeronav.faa.gov/d-tpp/" + path),
+              remote.standardized.path.hasPrefix("/d-tpp/") else { throw URLError(.badURL) }
         let (temporary, response) = try await URLSession.shared.download(from: remote)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.fileDoesNotExist) }
         try? FileManager.default.removeItem(at: local)
@@ -58,7 +84,8 @@ enum ChartLibrary {
     }
 
     static func pdf(_ chart: Chart, cycle: String) async throws -> URL {
-        try await fetch("\(cycle)/\(chart.file.lowercased())")
+        guard isValidChartFile(chart.file) else { throw URLError(.badURL) }
+        return try await fetch("\(cycle)/\(chart.file.lowercased())")
     }
 }
 
@@ -103,8 +130,9 @@ private final class MetafileReader: NSObject, XMLParserDelegate {
             func value(_ key: String) -> String {
                 (fields[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if value("useraction") != "D", !value("pdf_name").isEmpty {
-                charts.append(Chart(code: value("chart_code"), name: value("chart_name"), file: value("pdf_name")))
+            let pdfName = value("pdf_name")
+            if value("useraction") != "D", ChartLibrary.isValidChartFile(pdfName) {
+                charts.append(Chart(code: value("chart_code"), name: value("chart_name"), file: pdfName))
             }
         }
     }
@@ -283,6 +311,7 @@ struct ChartsView: View {
     @State private var document: PDFDocument?
     @State private var geoRef: ChartGeoReference?
     @State private var status = ""
+    @State private var hasError = false
     @AppStorage("chartsNightMode") private var nightMode = false
     @AppStorage("chartsShowOwnship") private var showOwnship = true
 
@@ -314,6 +343,8 @@ struct ChartsView: View {
                         chosen = nil
                         document = nil
                         geoRef = nil
+                        hasError = false
+                        status = ""
                     }
                     Text("\(airport)  \(chosen?.name ?? "")").lineLimit(1).minimumScaleFactor(0.6)
                     Spacer()
@@ -361,7 +392,20 @@ struct ChartsView: View {
             }
 
             if !status.isEmpty {
-                Text(status).foregroundStyle(.yellow).multilineTextAlignment(.center)
+                HStack(spacing: 10) {
+                    Text(status).foregroundStyle(.yellow).multilineTextAlignment(.center)
+                    if hasError {
+                        Button("Retry") {
+                            if let chosen {
+                                open(chosen)
+                            } else {
+                                Task { await load() }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
             }
             if let document {
                 ChartPage(document: document,
@@ -397,6 +441,7 @@ struct ChartsView: View {
         charts = []
         chosen = nil
         document = nil
+        hasError = false
         guard !airport.isEmpty else {
             status = "Choose an airport"
             return
@@ -408,12 +453,16 @@ struct ChartsView: View {
             charts = found.charts
             status = found.charts.isEmpty ? "No FAA charts for \(airport)" : ""
         } catch {
-            if !Task.isCancelled { status = "Could not get charts. Check the internet connection." }
+            if !Task.isCancelled {
+                hasError = true
+                status = "Could not get charts. Check the internet connection."
+            }
         }
     }
 
     private func open(_ chart: Chart) {
         chosen = chart
+        hasError = false
         status = "Downloading…"
         Task {
             do {
@@ -426,8 +475,15 @@ struct ChartsView: View {
                 } else {
                     geoRef = nil
                 }
-                status = doc == nil ? "Could not read the chart" : ""
+                if doc == nil {
+                    hasError = true
+                    status = "Could not read the chart"
+                } else {
+                    status = ""
+                }
             } catch {
+                guard chosen == chart else { return }
+                hasError = true
                 status = "Could not download the chart"
             }
         }

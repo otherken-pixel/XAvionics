@@ -390,7 +390,7 @@ final class Phase2BYOKTests: XCTestCase {
         let turn = Task { await atc.sendFreeFlightTurn(pilotText: "Greer Approach, Cirrus 224SR, level 5500", triggerReason: "pilot_transmission") }
         let deadline = Date().addingTimeInterval(2)
         while atc.pendingAIConsentProvider != .openai && Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(atc.pendingAIConsentProvider, .openai, "AI turn must wait for provider consent")
         atc.resolveAIConsent(granted: false)
@@ -461,7 +461,7 @@ final class Phase2BYOKTests: XCTestCase {
     private func waitForPendingConsent(_ atc: ATCEngine, provider: AIProviderID) async throws {
         let deadline = Date().addingTimeInterval(2)
         while atc.pendingAIConsentProvider != provider && Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(for: .milliseconds(20))
         }
     }
 

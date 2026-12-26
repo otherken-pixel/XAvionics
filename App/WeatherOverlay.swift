@@ -37,6 +37,8 @@ final class WeatherOverlayStore: ObservableObject {
     @Published private(set) var radarRevision = 0
     @Published private(set) var lastRadarUpdate: Date?
     @Published private(set) var metars: [MetarStation] = []
+    @Published private(set) var radarError: String?
+    @Published private(set) var metarError: String?
 
     private let radarZoom = 6
     private var radarTiles: [String: RadarTile] = [:]
@@ -55,6 +57,15 @@ final class WeatherOverlayStore: ObservableObject {
         guard let t = lastRadarUpdate else { return "NEXRAD …" }
         let mins = max(0, Int(Date().timeIntervalSince(t) / 60))
         return "NEXRAD \(mins)m"
+    }
+
+    func retryWeather(around center: GeoPoint, rangeNM: Double) {
+        radarFailures.removeAll()
+        lastMetarFetch = .distantPast
+        radarError = nil
+        metarError = nil
+        _ = activeRadarTiles(around: center, rangeNM: rangeNM)
+        ensureMetars(around: center, rangeNM: rangeNM)
     }
 
     func activeRadarTiles(around center: GeoPoint, rangeNM: Double) -> [RadarTile] {
@@ -99,17 +110,31 @@ final class WeatherOverlayStore: ObservableObject {
 
         Task.detached(priority: .utility) { [weak self] in
             var decoded: UIImage?
-            if let (data, resp) = try? await URLSession.shared.data(from: url),
-               (resp as? HTTPURLResponse)?.statusCode == 200 {
-                decoded = UIImage(data: data)
+            var failureReason: String?
+            do {
+                let (data, resp) = try await URLSession.shared.data(from: url)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                if status == 200 {
+                    if let img = UIImage(data: data) {
+                        decoded = img
+                    } else {
+                        failureReason = "NEXRAD image decode failed"
+                    }
+                } else {
+                    failureReason = "NEXRAD HTTP \(status)"
+                }
+            } catch {
+                failureReason = "NEXRAD network error"
             }
             let finalImage = decoded
+            let finalError = failureReason
             let bounds = Self.tileBounds(x: x, y: y, z: z)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.radarInFlight.remove(key)
                 if let img = finalImage {
                     self.radarFailures[key] = nil
+                    self.radarError = nil
                     self.radarLastUsed[key] = Date()
                     self.radarTiles[key] = RadarTile(key: key, image: img, nw: bounds.nw, se: bounds.se, fetchedAt: Date())
                     self.lastRadarUpdate = Date()
@@ -118,6 +143,7 @@ final class WeatherOverlayStore: ObservableObject {
                 } else {
                     let count = (self.radarFailures[key]?.count ?? 0) + 1
                     self.radarFailures[key] = (count, Date())
+                    self.radarError = finalError ?? "NEXRAD unavailable"
                     if count == 1 { Log.data.notice("Radar tile \(key, privacy: .public) failed") }
                 }
             }
@@ -166,23 +192,40 @@ final class WeatherOverlayStore: ObservableObject {
 
         Task.detached(priority: .utility) { [weak self] in
             var parsed: [MetarStation] = []
-            if let (data, resp) = try? await URLSession.shared.data(from: url),
-               (resp as? HTTPURLResponse)?.statusCode == 200,
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                for item in arr {
-                    guard let id = item["icaoId"] as? String,
-                          let lat = item["lat"] as? Double,
-                          let lon = item["lon"] as? Double else { continue }
-                    let cat = (item["fltCat"] as? String) ?? Self.inferCategory(item: item)
-                    let raw = (item["rawOb"] as? String) ?? ""
-                    parsed.append(MetarStation(id: id, point: GeoPoint(lat: lat, lon: lon), category: cat, raw: raw))
+            var failureReason: String?
+            do {
+                let (data, resp) = try await URLSession.shared.data(from: url)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                if status == 200 {
+                    if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                        for item in arr {
+                            guard let id = item["icaoId"] as? String,
+                                  let lat = item["lat"] as? Double,
+                                  let lon = item["lon"] as? Double else { continue }
+                            let cat = (item["fltCat"] as? String) ?? Self.inferCategory(item: item)
+                            let raw = (item["rawOb"] as? String) ?? ""
+                            parsed.append(MetarStation(id: id, point: GeoPoint(lat: lat, lon: lon), category: cat, raw: raw))
+                        }
+                    } else {
+                        failureReason = "METAR parse error"
+                    }
+                } else {
+                    failureReason = "METAR HTTP \(status)"
                 }
+            } catch {
+                failureReason = "METAR network error"
             }
             let result = parsed
+            let finalError = failureReason
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.metarInFlight = false
-                if !result.isEmpty { self.metars = result }
+                if let finalError {
+                    self.metarError = finalError
+                } else {
+                    self.metarError = nil
+                    if !result.isEmpty { self.metars = result }
+                }
             }
         }
     }

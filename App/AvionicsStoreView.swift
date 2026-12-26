@@ -116,7 +116,8 @@ struct AvionicsStoreView: View {
             .sheet(item: $demoPanel) { panel in
                 PaidPanelPlaceholderView(
                     panelID: panel,
-                    context: PanelContext(device: DeviceClass.current(), isDemo: true)
+                    context: PanelContext(device: DeviceClass.current(), isDemo: true),
+                    presentedFromStore: true
                 )
                 .environmentObject(entitlements)
                 .environmentObject(demo)
@@ -156,7 +157,7 @@ struct AvionicsStoreView: View {
                         .foregroundStyle(.orange)
                 }
 
-                if product != .allPanels, let panel = product.unlockedPanels.sorted(by: { $0.rawValue < $1.rawValue }).first {
+                if storeLive, product != .allPanels, let panel = product.unlockedPanels.sorted(by: { $0.rawValue < $1.rawValue }).first {
                     Button(demo.isDemoActive(for: panel) ? "Demo Running" : "Try Demo") {
                         demo.startDemo(for: panel)
                         demoPanel = panel

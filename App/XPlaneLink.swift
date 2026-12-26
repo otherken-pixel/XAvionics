@@ -15,12 +15,35 @@ struct GFC500Status: Equatable, Codable {
     var pftActive = false
     var pftFailed = false
     var espEnabled = true
+    var espInterrupted = false
     var espActiveRoll = 0      // -1 left active (30°), +1 right active (30°), 0 nominal (±45°)
     var espActiveReason: String? = nil
     var minSpdActive = false
     var maxSpdActive = false
     var abnormalLatRevertAt: Date? = nil
     var abnormalVertRevertAt: Date? = nil
+}
+
+extension GFC500Status {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lvlActive = try c.decodeIfPresent(Bool.self, forKey: .lvlActive) ?? false
+        trackMode = try c.decodeIfPresent(Bool.self, forKey: .trackMode) ?? false
+        apDisconnected = try c.decodeIfPresent(Date.self, forKey: .apDisconnected)
+        apAbnormalDisconnect = try c.decodeIfPresent(Bool.self, forKey: .apAbnormalDisconnect) ?? false
+        ydDisconnected = try c.decodeIfPresent(Date.self, forKey: .ydDisconnected)
+        ydAbnormalDisconnect = try c.decodeIfPresent(Bool.self, forKey: .ydAbnormalDisconnect) ?? false
+        pftActive = try c.decodeIfPresent(Bool.self, forKey: .pftActive) ?? false
+        pftFailed = try c.decodeIfPresent(Bool.self, forKey: .pftFailed) ?? false
+        espEnabled = try c.decodeIfPresent(Bool.self, forKey: .espEnabled) ?? true
+        espInterrupted = try c.decodeIfPresent(Bool.self, forKey: .espInterrupted) ?? false
+        espActiveRoll = try c.decodeIfPresent(Int.self, forKey: .espActiveRoll) ?? 0
+        espActiveReason = try c.decodeIfPresent(String.self, forKey: .espActiveReason)
+        minSpdActive = try c.decodeIfPresent(Bool.self, forKey: .minSpdActive) ?? false
+        maxSpdActive = try c.decodeIfPresent(Bool.self, forKey: .maxSpdActive) ?? false
+        abnormalLatRevertAt = try c.decodeIfPresent(Date.self, forKey: .abnormalLatRevertAt)
+        abnormalVertRevertAt = try c.decodeIfPresent(Date.self, forKey: .abnormalVertRevertAt)
+    }
 }
 
 /// Low-rate telemetry snapshot (5 Hz + immediate on user/discrete actions) so MFD, GTN,
@@ -115,6 +138,7 @@ final class XPlaneLink: ObservableObject {
             pftActive: pftUntil.map { Date() < $0 } ?? false,
             pftFailed: pftFailed,
             espEnabled: espEnabled,
+            espInterrupted: espInterrupted,
             espActiveRoll: espActiveRoll,
             espActiveReason: espActiveReason,
             minSpdActive: minSpdActive,
@@ -147,6 +171,7 @@ final class XPlaneLink: ObservableObject {
     var onCompanionNudge: ((Double) -> Void)?
     var onCompanionToggleTrack: (() -> Void)?
     var onCompanionToggleESP: (() -> Void)?
+    var onCompanionSetESPInterrupted: ((Bool) -> Void)?
     var onCompanionToggleVFR: (() -> Void)?
 
     private var socketFD: Int32 = -1
@@ -158,13 +183,12 @@ final class XPlaneLink: ObservableObject {
     private var currentHost = ""
     /// What the pilot typed in Settings, with any port.
     private var requestedHost = ""
-    private var currentPort: UInt16 = 49000
     private var discoveredPort: UInt16 = 49000
     private var lastPacket = Date.distantPast
     private var lastSubscribe = Date.distantPast
 
     /// `host` is the X-Plane computer's IPv4 address, such as 192.168.1.20 (optionally with :port).
-    /// If empty, starts listening for X-Plane's BECN beacon and connects automatically.
+    /// If empty, starts listening for X-Plane's BECN beacon to surface a candidate host in Settings.
     func start(host: String) {
         stop()
         if isCompanionRelayed {
@@ -178,9 +202,8 @@ final class XPlaneLink: ObservableObject {
         requestedHost = trimmed
         let (parsedHost, parsedPort) = Self.parseHostPort(trimmed)
         currentHost = parsedHost
-        let chosen = parsedHost.isEmpty ? (discoveredHost ?? "") : parsedHost
-        let port = parsedPort ?? (parsedHost.isEmpty ? discoveredPort : 49000)
-        connectSocket(to: chosen, port: port)
+        let port = parsedPort ?? 49000
+        connectSocket(to: parsedHost, port: port)
     }
 
     /// Called whenever the app comes to the front. Control Center, a permission dialog or switching
@@ -196,12 +219,12 @@ final class XPlaneLink: ObservableObject {
         if wantsBench || isBench { return wantsBench && isBench }
         guard requestedHost == host.trimmingCharacters(in: .whitespaces) else { return false }
         // Without an address yet, waiting for the beacon is all there is to do.
-        return socketFD >= 0 || (beaconFD >= 0 && currentHost.isEmpty && discoveredHost == nil)
+        return socketFD >= 0 || (beaconFD >= 0 && currentHost.isEmpty)
     }
 
-    /// Whether an address is the X-Plane computer: this device, the host in Settings or the one discovered.
+    /// Whether an address is the X-Plane computer: this device or the host confirmed in Settings.
     func isXPlaneHost(_ ip: String) -> Bool {
-        ip.hasPrefix("127.") || ip == currentHost || ip == discoveredHost
+        ip.hasPrefix("127.") || (!currentHost.isEmpty && ip == currentHost)
     }
 
     nonisolated static func parseHostPort(_ raw: String) -> (host: String, port: UInt16?) {
@@ -220,9 +243,11 @@ final class XPlaneLink: ObservableObject {
         target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         target.sin_family = sa_family_t(AF_INET)
         target.sin_port = in_port_t(port).bigEndian
-        guard inet_pton(AF_INET, ip, &target.sin_addr) == 1 else { return }
+        guard inet_pton(AF_INET, ip, &target.sin_addr) == 1 else {
+            session.lastSendError = "Invalid IPv4 address: \(ip)"
+            return
+        }
         address = target
-        currentPort = port
         session.connectedEndpoint = "\(ip):\(port)"
         session.lastSendError = nil
 
@@ -252,7 +277,10 @@ final class XPlaneLink: ObservableObject {
     private func startBeaconListener() {
         guard beaconFD < 0 else { return }
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            session.lastSendError = "Beacon socket failed: \(String(cString: strerror(errno)))"
+            return
+        }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -269,7 +297,9 @@ final class XPlaneLink: ObservableObject {
             }
         }
         guard bound == 0 else {
+            let err = String(cString: strerror(errno))
             close(fd)
+            session.lastSendError = "Beacon bind failed: \(err)"
             return
         }
 
@@ -299,17 +329,14 @@ final class XPlaneLink: ObservableObject {
                 }
             }
             if count <= 0 { break }
-            guard count >= 5, buffer.starts(with: Array("BECN".utf8)) else { continue }
+            guard currentHost.isEmpty && !isLive else { continue }
+            guard let info = BECN.parse(Data(buffer[0..<count])) else { continue }
             var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             var sinAddr = sender.sin_addr
             if inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
                 let ip = String(cString: ipBuf)
-                let port = BECN.parse(Data(buffer[0..<count]))?.port ?? 49000
-                discoveredPort = port
+                discoveredPort = info.port
                 if discoveredHost != ip { discoveredHost = ip }
-                if currentHost.isEmpty && socketFD < 0 && !isBench && !isCompanionRelayed {
-                    connectSocket(to: ip, port: port)
-                }
             }
         }
     }
@@ -437,10 +464,20 @@ final class XPlaneLink: ObservableObject {
 
     private func tick() {
         let now = Date()
+        let wasLive = isLive
         let liveNow = now.timeIntervalSince(lastPacket) < 1
         if liveNow != isLive { isLive = liveNow }
-        let present = heard.filter { $0.value.isThere }
-        if present != traffic { traffic = present }
+        if wasLive && !liveNow {
+            heard = [:]
+            if !traffic.isEmpty { traffic = [:] }
+            if !values.isEmpty { values = [:] }
+            syncPanelTelemetry(force: true)
+        } else {
+            let nowRef = now.timeIntervalSinceReferenceDate
+            heard = heard.filter { nowRef - $0.value.lastTime <= 5.0 }
+            let present = heard.filter { $0.value.isThere }
+            if present != traffic { traffic = present }
+        }
         if let until = identUntil, now > until { identUntil = nil }
         if isLive {
             if !pftStarted { beginPowerUpPFT() }
@@ -458,35 +495,57 @@ final class XPlaneLink: ObservableObject {
 
     func applyCompanionTelemetry(values newValues: [DataRef: Double], isLive live: Bool,
                                  traffic newTraffic: [Int: Target], gfc: GFC500Status,
-                                 endpoint: String) {
+                                 endpoint: String, identUntil newIdentUntil: Date? = nil) {
         guard isCompanionRelayed else { return }
         values = newValues
         if isLive != live { isLive = live }
         if traffic != newTraffic { traffic = newTraffic }
-        lvlActive = gfc.lvlActive
-        trackMode = gfc.trackMode
-        apDisconnected = gfc.apDisconnected
-        apAbnormalDisconnect = gfc.apAbnormalDisconnect
-        ydDisconnected = gfc.ydDisconnected
-        ydAbnormalDisconnect = gfc.ydAbnormalDisconnect
-        pftFailed = gfc.pftFailed
-        if gfc.pftActive { pftUntil = Date().addingTimeInterval(1) } else if !(pftUntil.map { Date() < $0 } ?? false) { pftUntil = nil }
-        espEnabled = gfc.espEnabled
-        espActiveRoll = gfc.espActiveRoll
-        espActiveReason = gfc.espActiveReason
-        minSpdActive = gfc.minSpdActive
-        maxSpdActive = gfc.maxSpdActive
-        abnormalLatRevertAt = gfc.abnormalLatRevertAt
-        abnormalVertRevertAt = gfc.abnormalVertRevertAt
+        if lvlActive != gfc.lvlActive { lvlActive = gfc.lvlActive }
+        if trackMode != gfc.trackMode { trackMode = gfc.trackMode }
+        if apDisconnected != gfc.apDisconnected { apDisconnected = gfc.apDisconnected }
+        if apAbnormalDisconnect != gfc.apAbnormalDisconnect { apAbnormalDisconnect = gfc.apAbnormalDisconnect }
+        if ydDisconnected != gfc.ydDisconnected { ydDisconnected = gfc.ydDisconnected }
+        if ydAbnormalDisconnect != gfc.ydAbnormalDisconnect { ydAbnormalDisconnect = gfc.ydAbnormalDisconnect }
+        if pftFailed != gfc.pftFailed { pftFailed = gfc.pftFailed }
+        if gfc.pftActive {
+            if !(pftUntil.map { Date() < $0 } ?? false) { pftUntil = Date().addingTimeInterval(1) }
+        } else if pftUntil != nil {
+            pftUntil = nil
+        }
+        if espEnabled != gfc.espEnabled { espEnabled = gfc.espEnabled }
+        if espInterrupted != gfc.espInterrupted { espInterrupted = gfc.espInterrupted }
+        if espActiveRoll != gfc.espActiveRoll { espActiveRoll = gfc.espActiveRoll }
+        if espActiveReason != gfc.espActiveReason { espActiveReason = gfc.espActiveReason }
+        if minSpdActive != gfc.minSpdActive { minSpdActive = gfc.minSpdActive }
+        if maxSpdActive != gfc.maxSpdActive { maxSpdActive = gfc.maxSpdActive }
+        if abnormalLatRevertAt != gfc.abnormalLatRevertAt { abnormalLatRevertAt = gfc.abnormalLatRevertAt }
+        if abnormalVertRevertAt != gfc.abnormalVertRevertAt { abnormalVertRevertAt = gfc.abnormalVertRevertAt }
+        if identUntil != newIdentUntil { identUntil = newIdentUntil }
         if session.connectedEndpoint != endpoint { session.connectedEndpoint = endpoint }
         syncPanelTelemetry(force: true)
     }
 
     func clearCompanionTelemetry() {
         guard isCompanionRelayed else { return }
-        isLive = false
-        values = [:]
-        traffic = [:]
+        if isLive { isLive = false }
+        if !values.isEmpty { values = [:] }
+        if !traffic.isEmpty { traffic = [:] }
+        if lvlActive { lvlActive = false }
+        if trackMode { trackMode = false }
+        if apDisconnected != nil { apDisconnected = nil }
+        if apAbnormalDisconnect { apAbnormalDisconnect = false }
+        if ydDisconnected != nil { ydDisconnected = nil }
+        if ydAbnormalDisconnect { ydAbnormalDisconnect = false }
+        if pftUntil != nil { pftUntil = nil }
+        if pftFailed { pftFailed = false }
+        if espActiveRoll != 0 { espActiveRoll = 0 }
+        if espActiveReason != nil { espActiveReason = nil }
+        if minSpdActive { minSpdActive = false }
+        if maxSpdActive { maxSpdActive = false }
+        if espInterrupted { espInterrupted = false }
+        if abnormalLatRevertAt != nil { abnormalLatRevertAt = nil }
+        if abnormalVertRevertAt != nil { abnormalVertRevertAt = nil }
+        if identUntil != nil { identUntil = nil }
         session.connectedEndpoint = "Searching for Mac Master…"
         syncPanelTelemetry(force: true)
     }
@@ -664,11 +723,23 @@ final class XPlaneLink: ObservableObject {
         }
         espEnabled.toggle()
         if !espEnabled {
-            espActiveRoll = 0
-            espActiveReason = nil
+            if espActiveRoll != 0 { espActiveRoll = 0 }
+            if espActiveReason != nil { espActiveReason = nil }
             espEngagedSince = nil
         }
         syncPanelTelemetry(force: true)
+    }
+
+    /// Temporarily interrupts ESP while CWS / AP DISC is held, relaying to Master when Companion.
+    func setESPInterrupted(_ interrupted: Bool) {
+        if isCompanionRelayed {
+            onCompanionSetESPInterrupted?(interrupted)
+            return
+        }
+        if espInterrupted != interrupted {
+            espInterrupted = interrupted
+            syncPanelTelemetry(force: true)
+        }
     }
 
     /// GTX 345 Rev. F two-code VFR toggle.
@@ -699,14 +770,15 @@ final class XPlaneLink: ObservableObject {
         if inWindow {
             let servoFail = (values[.failServo] ?? 0) >= 6
             let ahrsFail = (values[.failAhars] ?? 0) >= 6
-            pftFailed = Self.latchedPFTFailure(previouslyFailed: pftFailed, inWindow: true,
-                                               servoFailed: servoFail, ahrsFailed: ahrsFail)
+            let failed = Self.latchedPFTFailure(previouslyFailed: pftFailed, inWindow: true,
+                                                servoFailed: servoFail, ahrsFailed: ahrsFail)
+            if pftFailed != failed { pftFailed = failed }
         } else if pftUntil != nil {
             pftUntil = nil
         }
     }
 
-    /// GTX 3X5 §2.2: automatic SBY → ALT on ground-to-air transition.
+    /// GTX 3X5 §2.2: automatic SBY/GND → ALT on liftoff and ALT → GND on touchdown.
     private func evaluateTransponderAutomation() {
         guard let onGround = GTX345Logic.onGroundState(radioAltitudeFt: values[.radioAltitude],
                                                        groundSpeedKt: values[.groundSpeed]) else { return }
@@ -718,15 +790,19 @@ final class XPlaneLink: ObservableObject {
         let mode = Int(values[.transponderMode] ?? 0)
         if GTX345Logic.shouldAutoSwitchStandbyToAlt(previousOnGround: xpdrWasOnGround, nowOnGround: onGround, mode: mode) {
             set(.transponderMode, to: 3)
+        } else if GTX345Logic.shouldAutoSwitchAltToGround(previousOnGround: xpdrWasOnGround, nowOnGround: onGround, mode: mode) {
+            set(.transponderMode, to: 5)
         }
         xpdrWasOnGround = onGround
     }
 
     // MARK: - GFC 500 AFMS Protections (ESP, USP/OSP, Engagement Envelope)
 
-    /// Pure SR22 GFC 500 ESP envelope evaluator (AFMS §7 p. 7-2–7-3).
+    /// Pure GFC 500 ESP envelope evaluator (AFMS §7 p. 7-2–7-3).
     nonisolated static func evaluateESP(pitch: Double, roll: Double, ias: Double, agl: Double,
-                                        prevRollSide: Int) -> (active: Bool, rollSide: Int, reason: String?) {
+                                        prevRollSide: Int,
+                                        lowKt: Double = 72.0,
+                                        highKt: Double = 201.0) -> (active: Bool, rollSide: Int, reason: String?) {
         // Must be within engagement envelope (±50° pitch, ±75° roll)
         guard abs(pitch) <= 50, abs(roll) <= 75 else { return (false, 0, nil) }
         // Roll ESP: engages at ±45°, disengages when back inside ±30° on the crossed side (Fig. 7-1 & 7-2).
@@ -738,20 +814,24 @@ final class XPlaneLink: ObservableObject {
         }
         if rollSide != 0 { return (true, rollSide, "ROLL") }
         if pitch > 23 || pitch < -15 { return (true, 0, "PITCH") }
-        if ias > 201 { return (true, 0, "HIGH SPD") }
-        if agl > 200 && ias > 35 && ias < 72 { return (true, 0, "LOW SPD") }
+        if ias > highKt { return (true, 0, "HIGH SPD") }
+        if agl > 200 && ias > 35 && ias < lowKt { return (true, 0, "LOW SPD") }
         return (false, 0, nil)
     }
 
-    /// Pure SR22 GFC 500 Underspeed / Overspeed Protection hysteresis (AFMS §7 p. 7-1–7-2):
-    /// MINSPD: activates <= 77 KIAS, clears > 82 KIAS.
-    /// MAXSPD: activates >= Vne - 10 KIAS, clears < 186 KIAS (or Vne - 18).
+    /// Pure GFC 500 Underspeed / Overspeed Protection hysteresis (AFMS §7 p. 7-1–7-2):
+    /// MINSPD: activates <= minKt, clears > minClearKt.
+    /// MAXSPD: activates >= maxKt (default Vne - 10), clears < maxClearKt.
     nonisolated static func evaluateSpeedProtection(ias: Double, vne: Double, apOn: Bool,
-                                                    prevMin: Bool, prevMax: Bool) -> (minSpd: Bool, maxSpd: Bool) {
+                                                    prevMin: Bool, prevMax: Bool,
+                                                    minKt: Double = 77.0,
+                                                    minClearKt: Double = 82.0,
+                                                    maxKt: Double? = nil,
+                                                    maxClearKt: Double? = nil) -> (minSpd: Bool, maxSpd: Bool) {
         guard apOn, ias > 35 else { return (false, false) }
-        let minActive = prevMin ? (ias <= 82.0) : (ias <= 77.0)
-        let maxTrigger = max(140.0, vne - 10.0)
-        let maxClear = min(186.0, maxTrigger - 8.0)
+        let minActive = prevMin ? (ias <= minClearKt) : (ias <= minKt)
+        let maxTrigger = maxKt ?? max(140.0, vne - 10.0)
+        let maxClear = maxClearKt ?? min(186.0, maxTrigger - 8.0)
         let maxActive = prevMax ? (ias >= maxClear) : (ias >= maxTrigger)
         return (minActive, maxActive)
     }
@@ -761,9 +841,10 @@ final class XPlaneLink: ObservableObject {
         min(2000.0, max(-2000.0, (fpm / 100.0).rounded() * 100.0))
     }
 
-    nonisolated static func clampIAS(_ kt: Double, vne: Double) -> Double {
-        let upper = max(77.0, (vne - 10.0).rounded())
-        return min(upper, max(77.0, kt.rounded()))
+    nonisolated static func clampIAS(_ kt: Double, vne: Double, minKt: Double = 77.0) -> Double {
+        let floor = minKt.rounded()
+        let upper = max(floor, (vne - 10.0).rounded())
+        return min(upper, max(floor, kt.rounded()))
     }
 
     nonisolated static func clampAltHoldNudge(current: Double, base: Double, delta: Double) -> Double {
@@ -816,17 +897,26 @@ final class XPlaneLink: ObservableObject {
         let roll = values[.roll] ?? 0
         let ias = values[.airspeed] ?? 0
         let agl = values[.radioAltitude] ?? 0
-        let vne = (values[.vne] ?? 0) > 80 ? (values[.vne] ?? 204) : 204.0
+        let profile = AircraftProfile.current
+        let liveVne = values[.vne] ?? 0
+        let vne = liveVne > 0 ? liveVne : profile.vne
+        let liveVs1 = values[.vs1] ?? 0
+        let espLowKt = liveVs1 > 0 ? (liveVs1 * 1.03).rounded() : profile.espLowKt
+        let espHighKt = liveVne > 0 ? max(espLowKt + 20, vne - 3.0) : profile.espHighKt
+        let uspMinKt = liveVs1 > 0 ? (liveVs1 * 1.10).rounded() : profile.uspMinKt
+        let uspClearKt = liveVs1 > 0 ? (uspMinKt + 5.0) : profile.uspClearKt
+        let ospMaxKt = liveVne > 0 ? max(uspClearKt + 20, vne - 10.0) : profile.ospMaxKt
+        let ospClearKt = liveVne > 0 ? max(uspClearKt + 12, ospMaxKt - 8.0) : profile.ospClearKt
 
         // 1. Engagement Envelope auto-disconnect if AP engaged beyond ±50° pitch or ±75° roll (AFMS §7 p. 7-6)
         let envelope = Self.envelopeDisconnect(apOn: apOn, pitch: pitch, roll: roll,
                                                toneLatched: envelopeDisconnectLatched)
         envelopeDisconnectLatched = envelope.toneLatched
         if envelope.commandDisconnect {
-            lvlActive = false
-            trackMode = false
+            if lvlActive { lvlActive = false }
+            if trackMode { trackMode = false }
             apDisconnected = now
-            apAbnormalDisconnect = true
+            if !apAbnormalDisconnect { apAbnormalDisconnect = true }
             if envelope.startTone {
                 CockpitAudio.shared.startAbnormalDisconnectTone()
             }
@@ -834,7 +924,7 @@ final class XPlaneLink: ObservableObject {
                 values[.autopilot] = 0
                 values[.yawDamper] = 0
                 ydDisconnected = now
-                ydAbnormalDisconnect = true
+                if !ydAbnormalDisconnect { ydAbnormalDisconnect = true }
             } else {
                 send(XCommand.apDisconnect.packet)
             }
@@ -843,25 +933,28 @@ final class XPlaneLink: ObservableObject {
 
         // 2. USP (MINSPD) / OSP (MAXSPD) with AFMS hysteresis & "AIRSPEED, AIRSPEED" voice alert!
         let spd = Self.evaluateSpeedProtection(ias: ias, vne: vne, apOn: apOn,
-                                               prevMin: minSpdActive, prevMax: maxSpdActive)
+                                               prevMin: minSpdActive, prevMax: maxSpdActive,
+                                               minKt: uspMinKt, minClearKt: uspClearKt,
+                                               maxKt: ospMaxKt, maxClearKt: ospClearKt)
         if (spd.minSpd && !minSpdActive) || (spd.maxSpd && !maxSpdActive) {
             CockpitAudio.shared.callAirspeedProtection()
         }
-        minSpdActive = spd.minSpd
-        maxSpdActive = spd.maxSpd
+        if minSpdActive != spd.minSpd { minSpdActive = spd.minSpd }
+        if maxSpdActive != spd.maxSpd { maxSpdActive = spd.maxSpd }
 
         // 3. Electronic Stability & Protection (ESP) when AP is OFF (AFMS §7 p. 7-2–7-3)
         if !apOn && espEnabled && !espInterrupted && (values[.failServo] ?? 0) < 6 {
-            let res = Self.evaluateESP(pitch: pitch, roll: roll, ias: ias, agl: agl, prevRollSide: espActiveRoll)
-            espActiveRoll = res.rollSide
-            espActiveReason = res.reason
+            let res = Self.evaluateESP(pitch: pitch, roll: roll, ias: ias, agl: agl,
+                                       prevRollSide: espActiveRoll, lowKt: espLowKt, highKt: espHighKt)
+            if espActiveRoll != res.rollSide { espActiveRoll = res.rollSide }
+            if espActiveReason != res.reason { espActiveReason = res.reason }
             if res.active {
                 if espEngagedSince == nil { espEngagedSince = now }
                 if let since = espEngagedSince, now.timeIntervalSince(since) >= 10.0 {
                     // AFMS §3 p. 3-5 & §7 p. 7-2: 10s in ESP auto-engages AP in LVL mode!
                     espEngagedSince = nil
-                    espActiveRoll = 0
-                    espActiveReason = nil
+                    if espActiveRoll != 0 { espActiveRoll = 0 }
+                    if espActiveReason != nil { espActiveReason = nil }
                     CockpitAudio.shared.callEngagingAutopilot()
                     levelFlight()
                 }
@@ -869,8 +962,8 @@ final class XPlaneLink: ObservableObject {
                 espEngagedSince = nil
             }
         } else {
-            espActiveRoll = 0
-            espActiveReason = nil
+            if espActiveRoll != 0 { espActiveRoll = 0 }
+            if espActiveReason != nil { espActiveReason = nil }
             espEngagedSince = nil
         }
     }
@@ -1021,7 +1114,12 @@ final class XPlaneLink: ObservableObject {
             if was {
                 values[.pitchMode] = 2
             } else {
-                values[.selectedAirspeed] = Self.clampIAS((values[.airspeed] ?? 101).rounded(), vne: values[.vne] ?? 204)
+                let profile = AircraftProfile.current
+                let liveVne = values[.vne] ?? 0
+                let vne = liveVne > 0 ? liveVne : profile.vne
+                let liveVs1 = values[.vs1] ?? 0
+                let minKt = liveVs1 > 0 ? (liveVs1 * 1.10).rounded() : profile.uspMinKt
+                values[.selectedAirspeed] = Self.clampIAS((values[.airspeed] ?? Double(profile.vy)).rounded(), vne: vne, minKt: minKt)
                 values[.speedMode] = 2
             }
             values[.director] = max(values[.director] ?? 0, 1)
