@@ -64,6 +64,13 @@ final class IFRControllerDirector {
     private(set) var missedHandoffWarnings = 0
     private(set) var readbacksEvaluated = 0
     private(set) var readbacksAccurate = 0
+    private(set) var frequencyChecksEvaluated = 0
+    private(set) var frequencyErrorsCount = 0
+    private(set) var altitudeHeadingChecksEvaluated = 0
+    private(set) var airspaceChecksEvaluated = 0
+    private(set) var phraseologyChecksEvaluated = 0
+    private(set) var phraseologyAccurate = 0
+    private(set) var debriefDeductions: [DebriefDeduction] = []
     private(set) var rejectedReplyLog: [RejectedReplyRecord] = []
     private(set) var airspaceViolations: [AirspaceViolation] = []
     private(set) var ctafCallGrades: [CTAFCallGrade] = []
@@ -83,12 +90,123 @@ final class IFRControllerDirector {
         rejectedReplyLog.append(record)
     }
 
-    func recordCTAFGrade(_ grade: CTAFCallGrade) {
+    func recordCTAFGrade(_ grade: CTAFCallGrade, spoken: String = "", airportName: String = "CTAF", expectedRunway: String? = nil) {
         ctafCallGrades.append(grade)
+        phraseologyChecksEvaluated += 1
+        if grade.passed {
+            phraseologyAccurate += 1
+        } else {
+            let rwyNote = expectedRunway.map { " runway \(ReadbackItem.displayRunway($0))" } ?? ""
+            debriefDeductions.append(DebriefDeduction(
+                category: .phraseology,
+                atcSaid: "\(airportName) CTAF self-announce",
+                pilotDid: spoken.isEmpty ? "(incomplete CTAF call)" : spoken,
+                correctResponse: "Include \(grade.missedElements.joined(separator: ", ")) (e.g., \"\(airportName) traffic, <callsign>, <position>\(rwyNote), <intentions>, \(airportName)\")"
+            ))
+        }
+    }
+
+    func recordFrequencyCheck(
+        passed: Bool,
+        atcSaid: String? = nil,
+        pilotDid: String? = nil,
+        correctResponse: String? = nil
+    ) {
+        frequencyChecksEvaluated += 1
+        if !passed {
+            frequencyErrorsCount += 1
+            debriefDeductions.append(DebriefDeduction(
+                category: .frequencyUse,
+                atcSaid: atcSaid ?? "\(clearance.activeFacilityName)",
+                pilotDid: pilotDid ?? "Wrong or unmonitored frequency",
+                correctResponse: correctResponse ?? "Tune \(clearance.activeFacilityName)"
+            ))
+        }
+    }
+
+    func recordPhraseologyCheck(
+        passed: Bool,
+        atcSaid: String,
+        pilotDid: String,
+        correctResponse: String
+    ) {
+        phraseologyChecksEvaluated += 1
+        if passed {
+            phraseologyAccurate += 1
+        } else {
+            debriefDeductions.append(DebriefDeduction(
+                category: .phraseology,
+                atcSaid: atcSaid,
+                pilotDid: pilotDid,
+                correctResponse: correctResponse
+            ))
+        }
+    }
+
+    func recordDeduction(_ deduction: DebriefDeduction) {
+        debriefDeductions.append(deduction)
+    }
+
+    /// Computes separate scores for all 5 debrief categories; any untested category returns `nil` ("Not graded", Spec 6.2).
+    func buildDebriefCategoryScores() -> DebriefCategoryScores {
+        let rbPct: Int? = readbacksEvaluated == 0
+            ? nil
+            : Int((Double(readbacksAccurate) / Double(readbacksEvaluated) * 100.0).rounded())
+        let freqPct: Int? = frequencyChecksEvaluated == 0
+            ? nil
+            : max(0, Int((Double(max(0, frequencyChecksEvaluated - frequencyErrorsCount)) / Double(frequencyChecksEvaluated) * 100.0).rounded()))
+        let altHdgPct: Int? = altitudeHeadingChecksEvaluated == 0
+            ? nil
+            : max(0, 100 - (altitudeDeviations + headingDeviations) * 20)
+        let airspacePct: Int? = airspaceChecksEvaluated == 0
+            ? nil
+            : max(0, 100 - airspaceViolations.count * 25)
+        let phrasePct: Int? = phraseologyChecksEvaluated == 0
+            ? nil
+            : Int((Double(phraseologyAccurate) / Double(phraseologyChecksEvaluated) * 100.0).rounded())
+        return DebriefCategoryScores(
+            readbacksPct: rbPct,
+            frequencyUsePct: freqPct,
+            altitudeHeadingPct: altHdgPct,
+            airspacePct: airspacePct,
+            phraseologyPct: phrasePct
+        )
     }
 
     func setLightGunSignal(_ signal: LightGunSignal?) {
         activeLightGunSignal = signal
+    }
+
+    func clearExpectedReadbacks() {
+        expectedReadbackItems = []
+    }
+
+    /// Returns true if a raw METAR string reports IMC (ceiling < 1,000 ft AGL or visibility < 3 SM).
+    nonisolated static func metarIndicatesIMC(_ rawMetar: String) -> Bool {
+        let body = rawMetar.components(separatedBy: " RMK").first ?? rawMetar
+        let tokens = body.uppercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        for tok in tokens {
+            // Ceiling layers: BKN004, OVC008, VV002 -> hundreds of feet AGL (< 10 means < 1000 ft)
+            if tok.hasPrefix("BKN") || tok.hasPrefix("OVC") || tok.hasPrefix("VV") {
+                let prefixLen = tok.hasPrefix("VV") ? 2 : 3
+                let digits = String(tok.dropFirst(prefixLen).prefix(3))
+                if digits.count == 3, let hundreds = Int(digits), hundreds < 10 {
+                    return true
+                }
+            }
+            // Visibility: 1SM, 2SM, 1/2SM, 3/4SM, M1/4SM
+            if tok.hasSuffix("SM") {
+                let core = String(tok.dropLast(2)).replacingOccurrences(of: "M", with: "")
+                if let slash = core.firstIndex(of: "/") {
+                    let num = Double(core[..<slash]) ?? 1
+                    let den = Double(core[core.index(after: slash)...]) ?? 1
+                    if den > 0, (num / den) < 3.0 { return true }
+                } else if let vis = Double(core), vis < 3.0 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Mandatory readback items expected from the pilot on their next transmission (online & offline).
@@ -132,6 +250,13 @@ final class IFRControllerDirector {
         missedHandoffWarnings = 0
         readbacksEvaluated = 0
         readbacksAccurate = 0
+        frequencyChecksEvaluated = 0
+        frequencyErrorsCount = 0
+        altitudeHeadingChecksEvaluated = 0
+        airspaceChecksEvaluated = 0
+        phraseologyChecksEvaluated = 0
+        phraseologyAccurate = 0
+        debriefDeductions = []
         rejectedReplyLog = []
         airspaceViolations = []
         ctafCallGrades = []
@@ -548,7 +673,8 @@ final class IFRControllerDirector {
         return true
     }
 
-    func apply(_ response: GeminiATCResponse) {
+    func apply(_ response: GeminiATCResponse, pilotText: String? = nil) {
+        let priorATCSpoken = lastATCSpokenText
         if !response.spokenText.isEmpty {
             lastATCSpokenText = response.spokenText
             lastATCNumbersSummary = response.numbersSummary
@@ -567,6 +693,25 @@ final class IFRControllerDirector {
             readbacksEvaluated += 1
             if !audit.requiresCorrection && audit.missedItems.isEmpty {
                 readbacksAccurate += 1
+            } else {
+                debriefDeductions.append(DebriefDeduction(
+                    category: .readbacks,
+                    atcSaid: priorATCSpoken ?? response.stationName,
+                    pilotDid: pilotText ?? "(incomplete readback)",
+                    correctResponse: "Read back: \(audit.missedItems.isEmpty ? audit.expectedItems.joined(separator: ", ") : audit.missedItems.joined(separator: ", "))"
+                ))
+            }
+        }
+        // Phraseology grading when ATC had to ask "say again" / "say request" on a garbled pilot transmission
+        if let spoken = pilotText, !spoken.isEmpty {
+            let lowReply = response.spokenText.lowercased()
+            if lowReply.contains("say request") || (lowReply.contains("say again") && !spoken.lowercased().contains("say again")) {
+                recordPhraseologyCheck(
+                    passed: false,
+                    atcSaid: response.spokenText,
+                    pilotDid: spoken,
+                    correctResponse: response.pilotSuggestion ?? "State callsign, position/altitude, and clear request"
+                )
             }
         }
 
@@ -727,6 +872,7 @@ final class IFRControllerDirector {
         // 0. Airspace entry monitor (Spec 3.2 — Class B/C/D permission check)
         if !onGround, let lat = v[.latitude], let lon = v[.longitude],
            let spaces = airspacesOverride, !spaces.isEmpty {
+            airspaceChecksEvaluated = max(1, airspaceChecksEvaluated)
             let pos = GeoPoint(lat: lat, lon: lon)
             let fieldElev = max(0, altFt - agl)
             let unauthorized = AirspaceMonitor.unauthorizedEntries(
@@ -740,6 +886,15 @@ final class IFRControllerDirector {
                 if !firedMilestones.contains(key) {
                     firedMilestones.insert(key)
                     airspaceViolations.append(vEntry)
+                    let requiredAction = vEntry.airspaceClass == "B"
+                        ? "Obtain explicit 'cleared into the Class Bravo' before entry"
+                        : "Establish two-way radio communication with \(vEntry.airspaceName) before entry"
+                    debriefDeductions.append(DebriefDeduction(
+                        category: .airspace,
+                        atcSaid: "Class \(vEntry.airspaceClass) \(vEntry.airspaceName) (\(vEntry.requiredPermission))",
+                        pilotDid: "Entered Class \(vEntry.airspaceClass) at \(Int(altFt.rounded())) ft without authorization",
+                        correctResponse: requiredAction
+                    ))
                     return "airspace_violation"
                 }
             }
@@ -850,6 +1005,14 @@ final class IFRControllerDirector {
             let tunedNew = abs(com1 - pending.frequencyKhz) < 6 || abs(com2 - pending.frequencyKhz) < 6
             if !tunedNew && now.timeIntervalSince(issued) > 35 {
                 missedHandoffWarnings += 1
+                let freqStr = String(format: "%.3f", Double(pending.frequencyKhz) / 1000.0)
+                let curStr = String(format: "%.3f", Double(com1) / 1000.0)
+                recordFrequencyCheck(
+                    passed: false,
+                    atcSaid: "Contact \(pending.stationName) on \(freqStr)",
+                    pilotDid: "Stayed on \(curStr) more than 35 seconds after handoff",
+                    correctResponse: "Tune \(pending.stationName) \(freqStr) MHz and check in"
+                )
                 handoffIssuedAt = now
                 lastComplianceCalloutAt = now
                 return "missed_frequency_handoff"
@@ -860,12 +1023,19 @@ final class IFRControllerDirector {
 
         // 5. Altitude deviation (> ±260 ft while level / VS small)
         if let targetAlt = clearance.assignedAltFt, clearance.clearedApproach == nil {
+            altitudeHeadingChecksEvaluated = max(1, altitudeHeadingChecksEvaluated)
             let err = abs(altFt - Double(targetAlt))
             let vs = abs(v[.verticalSpeed] ?? 0)
             if err > 260 && vs < 250 {
                 if altDeviationStart == nil { altDeviationStart = now }
                 if let start = altDeviationStart, now.timeIntervalSince(start) > 15 {
                     altitudeDeviations += 1
+                    debriefDeductions.append(DebriefDeduction(
+                        category: .altitudeHeading,
+                        atcSaid: "Maintain \(targetAlt) ft",
+                        pilotDid: "Flew at \(Int(altFt.rounded())) ft (deviation \(Int(err.rounded())) ft)",
+                        correctResponse: "Maintain assigned altitude \(targetAlt) ft (±100 ft)"
+                    ))
                     altDeviationStart = nil
                     lastComplianceCalloutAt = now
                     return "altitude_deviation"
@@ -877,11 +1047,18 @@ final class IFRControllerDirector {
 
         // 6. Heading deviation (> 16° off assigned vector for > 20s)
         if let targetHdg = clearance.assignedHdgMag, clearance.clearedApproach == nil {
+            altitudeHeadingChecksEvaluated = max(1, altitudeHeadingChecksEvaluated)
             let diff = abs(Self.headingDelta(from: Double(hdg), to: Double(targetHdg)))
             if diff > 16 {
                 if hdgDeviationStart == nil { hdgDeviationStart = now }
                 if let start = hdgDeviationStart, now.timeIntervalSince(start) > 20 {
                     headingDeviations += 1
+                    debriefDeductions.append(DebriefDeduction(
+                        category: .altitudeHeading,
+                        atcSaid: String(format: "Fly heading %03d", targetHdg),
+                        pilotDid: String(format: "Flew heading %03d (off by %d°)", hdg, Int(diff.rounded())),
+                        correctResponse: String(format: "Turn to assigned heading %03d", targetHdg)
+                    ))
                     hdgDeviationStart = nil
                     lastComplianceCalloutAt = now
                     return "heading_deviation"
@@ -1362,6 +1539,9 @@ final class IFRControllerDirector {
                     if let ceil = tw.ceilingFtAGL, ceil < 1000 { return true }
                     if tw.visibilitySM < 3.0 { return true }
                 }
+                if let rawMetar = dstMetarRaw ?? depMetarRaw, Self.metarIndicatesIMC(rawMetar) {
+                    return true
+                }
                 return false
             }()
             if inIMC {
@@ -1415,10 +1595,11 @@ final class IFRControllerDirector {
         }
 
         // Amended route / Diversion clearance (JO 7110.65BB 4-2-5, Spec Phase 4)
-        if low.contains("divert") || low.contains("diversion") || low.contains("amend route") || low.contains("reroute") || low.contains("new destination") {
+        if low.contains("divert") || low.contains("diversion") || low.contains("amend route") || low.contains("amended route") || low.contains("reroute") || low.contains("new destination") {
             let words = rawPilot.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-            let newDest = words.last(where: { $0.count == 4 && ($0.hasPrefix("K") || $0.hasPrefix("P")) && $0 != dep && $0 != dst })
-                ?? snapshot.filedPlan.alternate ?? dep
+            let isAmend = low.contains("amend") || low.contains("reroute")
+            let newDest = words.last(where: { $0.count == 4 && ($0.hasPrefix("K") || $0.hasPrefix("P")) && $0 != dep && (isAmend || $0 != dst) })
+                ?? (isAmend ? dst : (snapshot.filedPlan.alternate ?? dep))
             let alt = max(clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt, snapshot.estimatedMVA?.estimatedMvaFt ?? 3000)
             let delta = ActiveClearanceDelta(
                 clearanceLimit: newDest,
@@ -1442,8 +1623,8 @@ final class IFRControllerDirector {
             )
         }
 
-        // Hold request or holding release ("request hold" / "established in the hold" / "ready to leave hold")
-        if low.contains("request hold") || low.contains("expect holding") {
+        // Hold request or holding release ("request hold" / "holding instructions" / "established in the hold" / "ready to leave hold")
+        if low.contains("request hold") || low.contains("requesting hold") || low.contains("holding instruction") || low.contains("expect holding") {
             let fix = snapshot.filedPlan.activeFix ?? snapshot.tacticalGeometry?.fafIdent ?? dst
             let alt = clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt
             let hold = HoldingClearance(
@@ -1451,6 +1632,21 @@ final class IFRControllerDirector {
                 altitudeFt: alt, efcUTC: ATCEngine.utcClockTime(minutesFromNow: 15), isPublished: false
             )
             return issueHoldingClearance(hold, snapshot: snapshot, coachMode: coachMode)
+        }
+
+        // Circling approach request (JO 7110.65BB 4-8-6)
+        if !snapshot.position.onGround && (low.contains("circle") || low.contains("circling")),
+           let circleRwy = snapshot.weather.activeDstRunway ?? snapshot.dstRunways.first {
+            let rwyDisp = ReadbackItem.displayRunway(circleRwy)
+            let delta = ActiveClearanceDelta(clearedApproach: "Circling runway \(rwyDisp)", clearedRunway: circleRwy)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), cleared RNAV approach, circle to land runway \(rwyDisp) at \(dst), altimeter \(altimeter).",
+                clearanceSegments: ["\(cs), cleared RNAV approach, circle to land runway \(rwyDisp), altimeter \(altimeter)."],
+                numbersSummary: "Circle to land runway \(rwyDisp), altimeter \(altimeter).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Cleared to circle to land runway \(rwyDisp), \(shortCS)."
+            )
         }
         if activeHold != nil && (low.contains("established in the hold") || low.contains("leave the hold") || low.contains("depart the hold")) {
             let fix = activeHold!.fix

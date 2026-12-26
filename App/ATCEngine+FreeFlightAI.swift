@@ -150,37 +150,42 @@ extension ATCEngine {
         _ = stopFreeFlightMicCapture()
         liveSession.disconnect()
         if let flight = filedIFRFlight {
-            let rbPct: Int? = ifrDirector.readbacksEvaluated == 0
-                ? nil
-                : Int((Double(ifrDirector.readbacksAccurate) / Double(ifrDirector.readbacksEvaluated) * 100).rounded())
-            let devs = ifrDirector.altitudeDeviations + ifrDirector.headingDeviations + ifrDirector.squawkWarnings
+            let scores = ifrDirector.buildDebriefCategoryScores()
+            let rbPct = scores.readbacksPct
+            let devs = ifrDirector.altitudeDeviations + ifrDirector.headingDeviations + ifrDirector.squawkWarnings + ifrDirector.airspaceViolations.count
             let grade: String
             if let rbPct {
-                if rbPct >= 90 && devs == 0 { grade = "A (Checkride Ready)" }
-                else if rbPct >= 75 && devs <= 2 { grade = "B (Proficient IFR)" }
-                else { grade = "C (Review Readbacks & Vectors)" }
+                if rbPct >= 90 && devs == 0 && ifrDirector.frequencyErrorsCount == 0 { grade = "A (Checkride Ready)" }
+                else if rbPct >= 75 && devs <= 2 { grade = "B (Proficient)" }
+                else { grade = "C (Review Debrief)" }
+            } else if scores.frequencyUsePct != nil || scores.altitudeHeadingPct != nil || scores.airspacePct != nil || scores.phraseologyPct != nil {
+                grade = devs == 0 && ifrDirector.frequencyErrorsCount == 0 ? "Completed (No readbacks graded)" : "Review Debrief (\(ifrDirector.debriefDeductions.count) deductions)"
             } else {
-                grade = devs == 0 ? "Completed (Not graded)" : "Review Compliance (\(devs) deviations)"
+                grade = "Completed (Not graded)"
             }
             let rbHighlight = rbPct.map { "Readbacks verified: \(ifrDirector.readbacksAccurate)/\(ifrDirector.readbacksEvaluated) (\($0)%)" }
                 ?? "Readbacks: Not graded"
             let report = MissionDebriefReport(
-                scenarioTitle: "AI IFR · \(flight.routeBadge)",
+                scenarioTitle: "AI \(flight.flightRules == .ifr ? "IFR" : "VFR") · \(flight.routeBadge)",
                 route: flight.route.isEmpty ? "Direct" : flight.route,
                 completedAt: Date(),
                 stepsCompleted: max(1, transcript.filter { $0.speaker == .pilot }.count),
                 totalSteps: max(1, transcript.filter { $0.speaker == .pilot }.count),
-                wrongFreqAttempts: ifrDirector.missedHandoffWarnings,
+                wrongFreqAttempts: ifrDirector.frequencyErrorsCount,
                 readbackScorePct: rbPct,
                 cockpitChecksPassed: liveChecks.filter(\.satisfied).count,
                 cockpitChecksTotal: liveChecks.count,
                 grade: grade,
                 highlights: [
-                    "Altitude deviations: \(ifrDirector.altitudeDeviations)",
-                    "Heading deviations: \(ifrDirector.headingDeviations)",
-                    "Squawk/XPDR reminders: \(ifrDirector.squawkWarnings)",
+                    "Readbacks: \(DebriefCategoryScores.formatted(scores.readbacksPct))",
+                    "Frequency Use: \(DebriefCategoryScores.formatted(scores.frequencyUsePct))",
+                    "Altitude & Heading: \(DebriefCategoryScores.formatted(scores.altitudeHeadingPct))",
+                    "Airspace: \(DebriefCategoryScores.formatted(scores.airspacePct))",
+                    "Phraseology: \(DebriefCategoryScores.formatted(scores.phraseologyPct))",
                     rbHighlight
-                ]
+                ],
+                categoryScores: scores,
+                deductions: ifrDirector.debriefDeductions
             )
             debriefReports.insert(report, at: 0)
         }
@@ -456,7 +461,7 @@ extension ATCEngine {
             return
         }
 
-        ifrDirector.apply(response)
+        ifrDirector.apply(response, pilotText: pilotText)
         activeIFRClearance = ifrDirector.clearance
         aiLastResponse = response
         aiLastSuggestion = (coachMode == .checkride) ? nil : response.pilotSuggestion
@@ -511,6 +516,7 @@ extension ATCEngine {
 
         // 1. Completing a pending handoff when pilot tunes the new frequency
         if ifrDirector.completeHandoffIfTuned(activeTxKhz: activeTx) {
+            ifrDirector.recordFrequencyCheck(passed: true)
             activeIFRClearance = ifrDirector.clearance
             if activeIFRClearance.activeFacilityRole == "ctaf" {
                 let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
@@ -522,9 +528,20 @@ extension ATCEngine {
             return true
         }
 
-        if let tunedFacility = snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 }) {
+        // Prefer an active ATC facility over a shared part-time CTAF/UNICOM on the same frequency (e.g. KGSP 120.100)
+        let matchedFacility = snapshot.nearbyFacilities.first(where: {
+            abs($0.frequencyKhz - activeTx) < 6 && $0.role != "ctaf" && $0.role != "atis"
+        }) ?? snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 })
+
+        if let tunedFacility = matchedFacility {
             if tunedFacility.role == "atis" {
                 let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+                ifrDirector.recordFrequencyCheck(
+                    passed: false,
+                    atcSaid: "Active facility: \(activeIFRClearance.activeFacilityName) \(expectedStr)",
+                    pilotDid: "Transmitted on ATIS (\(String(format: "%.3f", Double(activeTx) / 1000.0)))",
+                    correctResponse: "Tune \(activeIFRClearance.activeFacilityName) on \(expectedStr) MHz"
+                )
                 frequencyWarning = "You are transmitting on ATIS (receive-only). Tune \(activeIFRClearance.activeFacilityName) on \(expectedStr) MHz to talk."
                 aiStatusLine = "ATIS is receive-only · Tune \(expectedStr)"
                 broadcastATCSync()
@@ -532,6 +549,7 @@ extension ATCEngine {
             }
             if tunedFacility.role == "ctaf" {
                 let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+                ifrDirector.recordFrequencyCheck(passed: true)
                 if let spoken = pilotText, !spoken.isEmpty {
                     let aptName = book.entries[tunedFacility.airport]?.name ?? tunedFacility.airport
                     let grade = CTAFCallGrader.grade(
@@ -539,7 +557,7 @@ extension ATCEngine {
                         airportName: aptName,
                         airportIdent: tunedFacility.airport
                     )
-                    ifrDirector.recordCTAFGrade(grade)
+                    ifrDirector.recordCTAFGrade(grade, spoken: spoken, airportName: aptName)
                     if !grade.passed && coachMode != .checkride {
                         appendLog(
                             .coach,
@@ -560,8 +578,10 @@ extension ATCEngine {
                 ifrDirector.clearance.activeFacilityName = tunedFacility.name
                 ifrDirector.clearance.activeFacilityFreqKhz = tunedFacility.frequencyKhz
                 ifrDirector.clearance.activeFacilityRole = tunedFacility.role
+                ifrDirector.clearExpectedReadbacks()
                 activeIFRClearance = ifrDirector.clearance
             }
+            ifrDirector.recordFrequencyCheck(passed: true)
             return true
         }
 
@@ -569,13 +589,21 @@ extension ATCEngine {
             let targetFreq = activeIFRClearance.pendingHandoff?.frequencyKhz ?? activeIFRClearance.activeFacilityFreqKhz
             let targetName = activeIFRClearance.pendingHandoff?.stationName ?? activeIFRClearance.activeFacilityName
             let expectedStr = String(format: "%.3f", Double(targetFreq) / 1000.0)
+            let curStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+            ifrDirector.recordFrequencyCheck(
+                passed: false,
+                atcSaid: "Expected facility: \(targetName) on \(expectedStr)",
+                pilotDid: "Transmitted on unmonitored frequency \(curStr)",
+                correctResponse: "Tune \(targetName) on \(expectedStr) MHz"
+            )
             if coachMode != .checkride {
-                frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(targetName) on \(expectedStr)."
+                frequencyWarning = "No response on \(curStr) — tune \(targetName) on \(expectedStr)."
             }
             aiStatusLine = "No reply (check frequency)"
             broadcastATCSync()
             return false
         }
+        ifrDirector.recordFrequencyCheck(passed: true)
         return true
     }
 

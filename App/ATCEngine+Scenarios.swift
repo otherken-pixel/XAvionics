@@ -610,6 +610,16 @@ extension ATCEngine {
         } else {
             notes.append("Zero wrong-frequency or wrong-MIC transmissions!")
         }
+        let freqPct: Int? = scenarioFreqChecksTotal > 0
+            ? max(0, Int((Double(max(0, scenarioFreqChecksTotal - wrongFreqAttempts)) / Double(scenarioFreqChecksTotal) * 100).rounded()))
+            : nil
+        let scores = DebriefCategoryScores(
+            readbacksPct: pct,
+            frequencyUsePct: freqPct,
+            altitudeHeadingPct: nil,
+            airspacePct: nil,
+            phraseologyPct: nil
+        )
         let report = MissionDebriefReport(
             scenarioTitle: s.title,
             route: s.routeBadge,
@@ -621,7 +631,9 @@ extension ATCEngine {
             cockpitChecksPassed: checksPassed,
             cockpitChecksTotal: max(1, liveChecks.count),
             grade: grade,
-            highlights: notes
+            highlights: notes,
+            categoryScores: scores,
+            deductions: scenarioDeductions
         )
         debriefReports.insert(report, at: 0)
         if debriefReports.count > 15 { debriefReports = Array(debriefReports.prefix(15)) }

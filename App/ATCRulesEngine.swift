@@ -360,9 +360,10 @@ enum ATCReplyValidator {
         // 4. Approach grounding
         if let clearedApp = response.updatedClearance?.clearedApproach, !clearedApp.isEmpty {
             let target = clearedApp.uppercased()
+            let isVisualOrContact = target.contains("VISUAL") || target.contains("CONTACT") || target.contains("CIRCL")
             let knownApproaches = snapshot.availableApproaches.map { $0.name.uppercased() }
                 + [snapshot.filedPlan.loadedApproach?.uppercased(), snapshot.tacticalGeometry?.approachName.uppercased()].compactMap { $0 }
-            let knownMatch = knownApproaches.contains { $0 == target || target.contains($0) || $0.contains(target) }
+            let knownMatch = isVisualOrContact || knownApproaches.contains { $0 == target || target.contains($0) || $0.contains(target) }
             if !knownApproaches.isEmpty && !knownMatch {
                 reasons.append("Invented approach '\(clearedApp)' not in available published approaches.")
             }
@@ -376,6 +377,8 @@ enum ATCReplyValidator {
         if let fix = response.updatedClearance?.clearedDirectFix, !fix.isEmpty {
             let fUpper = fix.uppercased()
             var knownFixes: Set<String> = [snapshot.filedPlan.departure.uppercased(), snapshot.filedPlan.destination.uppercased()]
+            if let alt = snapshot.filedPlan.alternate, !alt.isEmpty { knownFixes.insert(alt.uppercased()) }
+            if let limit = response.updatedClearance?.clearanceLimit, !limit.isEmpty { knownFixes.insert(limit.uppercased()) }
             for tok in snapshot.filedPlan.routeString.uppercased().split(whereSeparator: \.isWhitespace) {
                 knownFixes.insert(String(tok))
             }

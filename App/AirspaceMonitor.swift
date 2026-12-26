@@ -171,7 +171,8 @@ enum CTAFCallGrader {
         let keyWord = nameTokens.first ?? airportIdent.lowercased()
 
         let startWindow = words.prefix(4).joined(separator: " ")
-        let endWindow = words.suffix(4).joined(separator: " ")
+        let endCount = min(8, max(4, words.count / 2))
+        let endWindow = words.suffix(endCount).joined(separator: " ")
         let hasStart = !keyWord.isEmpty && (startWindow.contains(keyWord) || (!airportIdent.isEmpty && startWindow.contains(airportIdent.lowercased())))
         let hasEnd = words.count >= 4 && !keyWord.isEmpty && (endWindow.contains(keyWord) || (!airportIdent.isEmpty && endWindow.contains(airportIdent.lowercased())))
 

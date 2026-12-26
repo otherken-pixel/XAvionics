@@ -573,10 +573,15 @@ struct FreeFlightAIView: View {
     private var readbackDrillsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("RAPID-FIRE IFR READBACK DRILLS")
+                Text("RAPID-FIRE IFR & VFR RADIO DRILLS")
                     .font(.caption.bold())
                     .foregroundStyle(.cyan)
                 Spacer()
+                if !drillEngine.missedQueue.isEmpty {
+                    Text("\(drillEngine.missedQueue.count) to retry")
+                        .font(.caption2.bold().monospaced())
+                        .foregroundStyle(.orange)
+                }
                 if drillEngine.drillsCompleted > 0 {
                     Text("Streak \(drillEngine.currentStreak) · Avg \(drillEngine.averageScorePct)%")
                         .font(.caption2.bold().monospaced())
@@ -608,6 +613,14 @@ struct FreeFlightAIView: View {
                             .font(.caption2.bold().monospaced())
                             .foregroundStyle(.yellow)
                         Spacer()
+                        if drillEngine.isRepeatingMissed {
+                            Text("REPEAT MISSED")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.25), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
                         Text(drill.category.rawValue)
                             .font(.system(size: 10, weight: .bold))
                             .padding(.horizontal, 6)

@@ -150,7 +150,8 @@ enum ATCSpeechFormatter {
             let trimmedLabel = radioLabel.trimmingCharacters(in: .whitespaces)
             if (role == "approach" || role == "departure") && !trimmedLabel.isEmpty {
                 let expanded = expandFacilityAbbrev(trimmedLabel, fallbackRole: roleTitle)
-                if !expanded.uppercased().contains(airportIdent.uppercased()) {
+                let bareRoles: Set<String> = ["approach", "departure", "tower", "ground", "clearance", "center"]
+                if !bareRoles.contains(expanded.lowercased()) && !expanded.uppercased().contains(airportIdent.uppercased()) {
                     return expanded
                 }
             }
@@ -163,10 +164,10 @@ enum ATCSpeechFormatter {
         return "\(airportIdent) \(roleTitle)"
     }
 
-    private static func cleanAirportName(_ raw: String) -> String {
+    static func cleanAirportName(_ raw: String) -> String {
         // Common airport suffixes stripped for natural FAA radio names
         let dropWords: Set<String> = [
-            "INTL", "INTERNATIONAL", "AIRPORT", "REGIONAL", "MUNICIPAL", "MUNI",
+            "INTL", "INTERNATIONAL", "AIRPORT", "REGIONAL", "REGL", "MUNICIPAL", "MUNI",
             "EXECUTIVE", "EXEC", "MEMORIAL", "FIELD", "COUNTY", "CO", "AFB", "NAS"
         ]
         let words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -187,19 +188,18 @@ enum ATCSpeechFormatter {
     private static func expandFacilityAbbrev(_ label: String, fallbackRole: String) -> String {
         var s = label
         let replacements: [(String, String)] = [
-            ("APP/DEP", "Approach"),
-            ("APCH/DEP", "Approach"),
-            ("APP", "Approach"),
-            ("DEP", "Departure"),
-            ("TWR", "Tower"),
-            ("GND", "Ground"),
-            ("CLNC", "Clearance"),
-            ("CNTR", "Center")
+            (#"(?i)\bAPP/DEP\b"#, fallbackRole),
+            (#"(?i)\bAPCH/DEP\b"#, fallbackRole),
+            (#"(?i)\bAPP\b"#, "Approach"),
+            (#"(?i)\bAPCH\b"#, "Approach"),
+            (#"(?i)\bDEP\b"#, "Departure"),
+            (#"(?i)\bTWR\b"#, "Tower"),
+            (#"(?i)\bGND\b"#, "Ground"),
+            (#"(?i)\bCLNC\b"#, "Clearance"),
+            (#"(?i)\bCNTR\b"#, "Center")
         ]
-        for (abbr, full) in replacements {
-            if s.uppercased().contains(abbr) {
-                s = s.replacingOccurrences(of: abbr, with: full, options: .caseInsensitive)
-            }
+        for (pattern, full) in replacements {
+            s = s.replacingOccurrences(of: pattern, with: full, options: .regularExpression)
         }
         // Title-case ALL CAPS labels from apt.dat (e.g. "CHARLOTTE Approach" -> "Charlotte Approach")
         let words = s.split(whereSeparator: \.isWhitespace).map { w -> String in
