@@ -18,6 +18,19 @@ final class GarminComplianceTests: XCTestCase {
         XCTAssertEqual(afterNew.previous, 3344)
     }
 
+    func testGTX345OctalSquawkRejectsEightAndNine() {
+        XCTAssertEqual(GTX345Logic.appendDigit("", 0), "0")
+        XCTAssertEqual(GTX345Logic.appendDigit("12", 7), "127")
+        XCTAssertEqual(GTX345Logic.appendDigit("12", 8), "12")
+        XCTAssertEqual(GTX345Logic.appendDigit("12", 9), "12")
+        XCTAssertEqual(GTX345Logic.appendDigit("4521", 3), "4521")
+
+        XCTAssertEqual(GTX345Logic.eightNinePress(up: true, squawkEntryActive: true), .ignoredDuringSquawkEntry)
+        XCTAssertEqual(GTX345Logic.eightNinePress(up: false, squawkEntryActive: true), .ignoredDuringSquawkEntry)
+        XCTAssertEqual(GTX345Logic.eightNinePress(up: true, squawkEntryActive: false), .stepMenu(-1))
+        XCTAssertEqual(GTX345Logic.eightNinePress(up: false, squawkEntryActive: false), .stepMenu(1))
+    }
+
     func testGTX345CLRShortAndHold() {
         XCTAssertEqual(GTX345Logic.clearShort("452").entry, "45")
         XCTAssertFalse(GTX345Logic.clearShort("452").cancelled)
@@ -176,9 +189,12 @@ final class GarminComplianceTests: XCTestCase {
         ])
         link.levelFlight()
         XCTAssertTrue(link.lvlActive)
+        XCTAssertTrue(link.gfcStatus.lvlAnnunciatorLit)
         XCTAssertEqual(link.values[.selectedVerticalSpeed], 0)
         XCTAssertEqual(link.values[.vsMode], 2)
         XCTAssertNotEqual(link.values[.altitudeMode], 2)
+        // Duo previously required ALT hold, which LVL never engages, so the lamp stayed dark.
+        XCTAssertFalse((link.values[.altitudeMode] ?? 0) >= 2)
 
         // LVL while VS is already active must keep VS on and command 0 FPM.
         link.seedOfflineValues([
@@ -187,8 +203,21 @@ final class GarminComplianceTests: XCTestCase {
         ])
         link.levelFlight()
         XCTAssertTrue(link.lvlActive)
+        XCTAssertTrue(link.gfcStatus.lvlAnnunciatorLit)
         XCTAssertEqual(link.values[.vsMode], 2)
         XCTAssertEqual(link.values[.selectedVerticalSpeed], 0)
+        XCTAssertNotEqual(link.values[.altitudeMode], 2)
+    }
+
+    func testGI275BatteryCountdownUsesElapsedMinutes() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertEqual(GI275Battery.minutesLeft(onBattery: false, started: start, now: start), 60)
+        XCTAssertEqual(GI275Battery.minutesLeft(onBattery: true, started: nil, now: start), 60)
+        XCTAssertEqual(GI275Battery.minutesLeft(onBattery: true, started: start, now: start), 60)
+        XCTAssertEqual(GI275Battery.minutesLeft(onBattery: true, started: start,
+                                                now: start.addingTimeInterval(15 * 60)), 45)
+        XCTAssertEqual(GI275Battery.minutesLeft(onBattery: true, started: start,
+                                                now: start.addingTimeInterval(61 * 60)), 0)
     }
 
     @MainActor

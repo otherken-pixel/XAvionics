@@ -17,8 +17,14 @@ struct ControlsView: View {
     let isLive: Bool
     var identUntil: Date? = nil
     var topPadding: CGFloat = 50
+    /// When false, the panel is shown standalone (Mac Controls window, iPad Controls screen).
+    var fitted: Bool = true
     let set: (DataRef, Double) -> Void
     let press: (XCommand) -> Void
+
+    /// Faceplate design width that keeps both rotary columns from squeezing.
+    private static let gmcFaceplateDesignWidth: CGFloat = 740
+    private static let gmcFaceplateDesignHeight: CGFloat = 108
 
     @State private var radioBank = 1  // 1: COM1/NAV1, 2: COM2/NAV2
     @State private var wheelClicks = 0
@@ -40,7 +46,7 @@ struct ControlsView: View {
                     if rsg.physicalReplacesOnScreen {
                         hardwareAPStandbyStrip
                     } else {
-                        autopilot
+                        autopilot(availableWidth: geo.size.width)
                     }
                     audio
                     if narrow {
@@ -108,10 +114,26 @@ struct ControlsView: View {
 
     // MARK: - GFC 500 / GMC 507 Autopilot (AFMS Fig. 7-3 Exact Faceplate + Yoke Strip)
 
-    private var autopilot: some View {
+    private func autopilot(availableWidth: CGFloat) -> some View {
         panel("GARMIN GFC 500 · GMC 507") {
-            gmcFaceplate
+            gmcFaceplateFitting(availableWidth: availableWidth)
             yokeStrip
+        }
+    }
+
+    /// Standalone narrow Mac windows scale the GMC 507 faceplate instead of squeezing the rotary columns.
+    /// Fitted iPad / Mac Quad layouts keep the existing unscaled faceplate.
+    @ViewBuilder
+    private func gmcFaceplateFitting(availableWidth: CGFloat) -> some View {
+        let innerWidth = max(0, availableWidth - (availableWidth < 700 ? 44 : 52))
+        if !fitted && availableWidth < 680 {
+            let scale = min(1, innerWidth / Self.gmcFaceplateDesignWidth)
+            gmcFaceplate
+                .frame(width: Self.gmcFaceplateDesignWidth, height: Self.gmcFaceplateDesignHeight)
+                .scaleEffect(scale, anchor: .top)
+                .frame(width: innerWidth, height: Self.gmcFaceplateDesignHeight * scale, alignment: .top)
+        } else {
+            gmcFaceplate
         }
     }
 

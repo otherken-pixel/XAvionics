@@ -1275,7 +1275,7 @@ private struct ControlsPanelSlot: View {
                                 toggleESP: { link.toggleESP() }, setESPInterrupted: { link.espInterrupted = $0 },
                                 toggleVFR: { link.toggleVFRSquawk() },
                                 values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
-                                topPadding: topPadding,
+                                topPadding: topPadding, fitted: fitted,
                                 set: { link.set($0, to: $1) }, press: { link.press($0) })
         if fitted {
             Fitted { view }
@@ -1293,7 +1293,7 @@ private struct CompactGFCPanelSlot: View {
     var body: some View {
         CompactGFC500Bar(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
                          values: telemetry.values, isLive: telemetry.isLive,
-                         identUntil: telemetry.identUntil,
+                         identUntil: telemetry.identUntil, gfc: telemetry.gfcStatus,
                          toggleVFR: { link.toggleVFRSquawk() },
                          set: { link.set($0, to: $1) }, press: { link.press($0) })
     }

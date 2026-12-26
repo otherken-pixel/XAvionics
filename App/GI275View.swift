@@ -3,6 +3,15 @@ import SwiftUI
 /// Garmin GI 275 Standby Electronic Flight Instrument (3.125" round bezel).
 /// Dual-concentric knob, four ADI corner touch buttons, swipe-up Page Menu,
 /// 60-minute backup battery, and Red/Yellow X failure flags (Pilot's Guide §1.3–1.4).
+enum GI275Battery {
+    static let durationMinutes = 60
+
+    static func minutesLeft(onBattery: Bool, started: Date?, now: Date) -> Int {
+        guard onBattery, let start = started else { return durationMinutes }
+        return max(0, durationMinutes - Int(now.timeIntervalSince(start) / 60))
+    }
+}
+
 struct GI275View: View {
     @ObservedObject var navigator: Navigator
     let values: [DataRef: Double]
@@ -32,6 +41,7 @@ struct GI275View: View {
     @State private var keypad: CornerField?
     @State private var keypadText = ""
     @State private var batteryStarted: Date?
+    @State private var batteryNow = Date()
     @State private var knobTurned = 0
     @State private var knobOuter = false
     @State private var knobHold = HoldPressLatch()
@@ -51,8 +61,7 @@ struct GI275View: View {
         (values[.failBus1] ?? 0) >= 6 || (values[.volts] ?? 28) < 22
     }
     private var batteryMinutesLeft: Int {
-        guard onBattery, let start = batteryStarted else { return 60 }
-        return max(0, 60 - Int(Date().timeIntervalSince(start) / 60))
+        GI275Battery.minutesLeft(onBattery: onBattery, started: batteryStarted, now: batteryNow)
     }
     private var ahrsFailed: Bool { (values[.failAhars] ?? 0) >= 6 }
     private var airDataFailed: Bool { (values[.failPitot] ?? 0) >= 6 || (values[.failStatic] ?? 0) >= 6 }
@@ -94,14 +103,15 @@ struct GI275View: View {
         .onChange(of: primaryPFDFault) { _, fault in
             if fault { page = .adi }
         }
-        .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
-            if onBattery { _ = batteryMinutesLeft }
+        .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { now in
+            if onBattery { batteryNow = now }
         }
     }
 
     private func refreshBatteryAndFaults() {
         if onBattery {
             if batteryStarted == nil { batteryStarted = Date() }
+            batteryNow = Date()
         } else {
             batteryStarted = nil
         }

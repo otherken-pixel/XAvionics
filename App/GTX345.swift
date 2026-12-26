@@ -24,9 +24,21 @@ enum GTX345Logic {
     /// Press-and-hold CLR: move the cursor back to digit 1 and keep entry active.
     static func clearHold() -> String { "" }
 
+    /// Squawk codes are octal (Pilot's Guide §2.3). Digits 8 and 9 are never valid.
     static func appendDigit(_ entry: String, _ digit: Int) -> String {
-        guard (0...9).contains(digit), entry.count < 4 else { return entry }
+        guard (0...7).contains(digit), entry.count < 4 else { return entry }
         return entry + "\(digit)"
+    }
+
+    /// `8▲` / `9▼`: ignored as squawk digits during code entry; otherwise step the FUNC menu.
+    enum EightNinePress: Equatable {
+        case ignoredDuringSquawkEntry
+        case stepMenu(Int)
+    }
+
+    static func eightNinePress(up: Bool, squawkEntryActive: Bool) -> EightNinePress {
+        if squawkEntryActive { return .ignoredDuringSquawkEntry }
+        return .stepMenu(up ? -1 : 1)
     }
 
     static func modeLabel(_ mode: Int) -> String {
@@ -436,11 +448,9 @@ struct GTX345Panel: View {
         case "START", "START/STOP":
             toggleActiveTimer()
         case "8▲":
-            if entryActive { enterDigit(8); return }
-            stepMenu(-1)
+            applyEightNine(up: true)
         case "9▼":
-            if entryActive { enterDigit(9); return }
-            stepMenu(1)
+            applyEightNine(up: false)
         case "CLR":
             shortClear()
         case "VFR":
@@ -471,6 +481,15 @@ struct GTX345Panel: View {
         entry = GTX345Logic.clearHold()
         entryActive = true
         CockpitHaptics.modeEngage()
+    }
+
+    private func applyEightNine(up: Bool) {
+        switch GTX345Logic.eightNinePress(up: up, squawkEntryActive: entryActive) {
+        case .ignoredDuringSquawkEntry:
+            return
+        case .stepMenu(let delta):
+            stepMenu(delta)
+        }
     }
 
     private func stepMenu(_ delta: Int) {
