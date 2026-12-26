@@ -636,10 +636,51 @@ extension ATCEngine {
             deductions: scenarioDeductions
         )
         debriefReports.insert(report, at: 0)
-        if debriefReports.count > 15 { debriefReports = Array(debriefReports.prefix(15)) }
 
-        // Persist best scenario completion badge
-        completedScenarioGrades[s.id] = grade
+        var categoryScores: [String: Int] = [:]
+        if let value = scores.readbacksPct { categoryScores["readbacks"] = value }
+        if let value = scores.frequencyUsePct { categoryScores["frequencyUse"] = value }
+        recordCoachingSession(
+            scenarioID: s.id,
+            kind: .scenario,
+            grade: grade,
+            overallScore: pct,
+            categoryScores: categoryScores,
+            readbackAccuracy: pct,
+            mistakes: notes,
+            title: s.title,
+            route: s.routeBadge,
+            stepsCompleted: completed,
+            totalSteps: steps.count,
+            wrongFreqAttempts: wrongFreqAttempts,
+            cockpitChecksPassed: checksPassed,
+            cockpitChecksTotal: max(1, liveChecks.count),
+            highlights: notes,
+            deductions: scenarioDeductions
+        )
+        recordCoachingSession(
+            scenarioID: s.id,
+            kind: .debrief,
+            grade: grade,
+            overallScore: pct,
+            categoryScores: categoryScores,
+            readbackAccuracy: pct,
+            mistakes: notes,
+            title: s.title,
+            route: s.routeBadge,
+            stepsCompleted: completed,
+            totalSteps: steps.count,
+            wrongFreqAttempts: wrongFreqAttempts,
+            cockpitChecksPassed: checksPassed,
+            cockpitChecksTotal: max(1, liveChecks.count),
+            highlights: notes,
+            deductions: scenarioDeductions
+        )
+        // Badges use the best grade across the append-only session list.
+        let best = CoachingSessionStore.shared.stats(
+            for: PilotProfileStore.shared.activeProfileID ?? UUID()
+        ).bestGrades[s.id] ?? grade
+        completedScenarioGrades[s.id] = best
         UserDefaults.standard.set(completedScenarioGrades, forKey: "completedScenarioGrades")
 
         appendLog(.coach, station: "COMPLETE", text: "Flight complete — \(grade)! View full Radio + ACS Approach scorecard in Instructor (🎓).", badge: "DONE")

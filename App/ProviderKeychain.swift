@@ -20,33 +20,75 @@ enum ProviderKeychain {
     private static let legacyPlaintextDefaultsKey = "com.xavionics.gemini.key.fallback"
 
     private static let lock = NSLock()
-    private static var sessionKeys: [ProviderKeySlot: String] = [:]
+    /// Session fallback keyed by Keychain account so profile-scoped keys stay isolated
+    /// even when the simulator Keychain refuses writes.
+    private static var sessionKeys: [String: String] = [:]
     /// Used only when the simulator Keychain refuses writes (unsigned / missing entitlement).
     private static var legacyGeminiFallback: String?
 
     static func isSessionOnly(_ slot: ProviderKeySlot) -> Bool {
-        lock.withLock { sessionKeys[slot] != nil }
+        lock.withLock {
+            if sessionKeys[slot.rawValue] != nil { return true }
+            // Read the backing ID under the same lock. `activeProfileID` would re-enter `lock`.
+            if let id = storedActiveProfileID, sessionKeys[accountName(for: slot, profileID: id)] != nil {
+                return true
+            }
+            return false
+        }
     }
 
-    static func load(_ slot: ProviderKeySlot) -> String? {
+    /// Active profile used to scope keys as `"<provider>.<profileID>"`.
+    static var activeProfileID: UUID? {
+        get {
+            lock.withLock { storedActiveProfileID }
+        }
+        set {
+            lock.withLock { storedActiveProfileID = newValue }
+        }
+    }
+
+    private static var storedActiveProfileID: UUID?
+
+    static func accountName(for slot: ProviderKeySlot, profileID: UUID) -> String {
+        "\(slot.rawValue).\(profileID.uuidString)"
+    }
+
+    static func load(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> String? {
+        let resolved = profileID ?? activeProfileID
+        if let resolved {
+            let account = accountName(for: slot, profileID: resolved)
+            if let key = copyKey(service: service, account: account) {
+                return key
+            }
+            if let session = lock.withLock({ sessionKeys[account] }), !session.isEmpty {
+                return session
+            }
+            // An explicit clear must not revive the shared legacy fallback for this profile.
+            if isExplicitlyCleared(slot, profileID: resolved) {
+                return nil
+            }
+        }
+        return loadUnscoped(slot)
+    }
+
+    /// Legacy / default provider key with no profile suffix. Used as a fallback so existing keys keep working.
+    static func loadUnscoped(_ slot: ProviderKeySlot) -> String? {
         if let key = copyKey(service: service, account: slot.rawValue) {
             return key
         }
         if slot == .gemini, let legacy = copyKey(service: legacyGeminiService, account: legacyGeminiAccount) {
-            save(legacy, slot: .gemini)
+            // Read the shared legacy item without consuming it so other profiles can still fall back.
             return legacy
         }
         if slot == .gemini, let fallback = lock.withLock({ legacyGeminiFallback }), !fallback.isEmpty {
-            save(fallback, slot: .gemini)
             return fallback
         }
-        if let session = lock.withLock({ sessionKeys[slot] }), !session.isEmpty {
+        if let session = lock.withLock({ sessionKeys[slot.rawValue] }), !session.isEmpty {
             return session
         }
         if slot == .gemini,
            let old = UserDefaults.standard.string(forKey: legacyPlaintextDefaultsKey),
            !old.isEmpty {
-            save(old, slot: .gemini)
             return old
         }
         if slot == .gemini {
@@ -56,37 +98,27 @@ enum ProviderKeychain {
     }
 
     @discardableResult
-    static func save(_ key: String, slot: ProviderKeySlot) -> Bool {
+    static func save(_ key: String, slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        delete(slot)
+        let resolved = profileID ?? activeProfileID
+        if let resolved {
+            deleteScoped(slot, profileID: resolved)
+        } else {
+            delete(slot)
+        }
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
 
-        let synced: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: slot.rawValue,
-            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        if SecItemAdd(synced as CFDictionary, nil) == errSecSuccess {
-            if slot == .gemini { clearLegacyGeminiCopies() }
+        let account = resolved.map { accountName(for: slot, profileID: $0) } ?? slot.rawValue
+        if let resolved {
+            clearExplicitDeletion(slot, profileID: resolved)
+        }
+        if write(data, account: account) {
+            // Profile-scoped saves must leave the shared legacy Gemini item for other profiles.
+            if slot == .gemini && resolved == nil { clearLegacyGeminiCopies() }
             return true
         }
 
-        let local: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: slot.rawValue,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        if SecItemAdd(local as CFDictionary, nil) == errSecSuccess {
-            if slot == .gemini { clearLegacyGeminiCopies() }
-            return true
-        }
-
-        lock.withLock { sessionKeys[slot] = trimmed }
+        lock.withLock { sessionKeys[account] = trimmed }
         if slot == .gemini {
             UserDefaults.standard.removeObject(forKey: legacyPlaintextDefaultsKey)
         }
@@ -94,8 +126,103 @@ enum ProviderKeychain {
     }
 
     @discardableResult
-    static func delete(_ slot: ProviderKeySlot) -> Bool {
-        lock.withLock { sessionKeys[slot] = nil }
+    static func delete(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
+        let resolved = profileID ?? activeProfileID
+        lock.withLock {
+            if let resolved {
+                sessionKeys[accountName(for: slot, profileID: resolved)] = nil
+            } else {
+                sessionKeys[slot.rawValue] = nil
+            }
+        }
+        var ok = true
+        if let resolved {
+            ok = deleteScoped(slot, profileID: resolved) && ok
+            markExplicitlyCleared(slot, profileID: resolved)
+            // Keep the shared legacy fallback while any other profile still needs it.
+            if !otherProfileUsesFallback(slot, excluding: resolved) {
+                ok = clearLegacyFallback(slot) && ok
+            }
+            return ok
+        }
+        return clearLegacyFallback(slot) && ok
+    }
+
+    /// True when another known profile still has its own scoped key for this provider.
+    private static func otherProfileUsesFallback(_ slot: ProviderKeySlot, excluding profileID: UUID) -> Bool {
+        let others = lock.withLock { knownProfileIDs.subtracting([profileID]) }
+        for id in others {
+            let account = accountName(for: slot, profileID: id)
+            if copyKey(service: service, account: account) != nil { return true }
+            if lock.withLock({ sessionKeys[account] }) != nil { return true }
+        }
+        // Other profiles with no scoped key still rely on the unscoped legacy item.
+        return !others.isEmpty
+    }
+
+    static func rememberProfileIDs(_ ids: [UUID]) {
+        lock.withLock { knownProfileIDs.formUnion(ids) }
+    }
+
+    static func forgetProfileID(_ id: UUID) {
+        lock.withLock {
+            knownProfileIDs.remove(id)
+            for slot in ProviderKeySlot.allCases {
+                clearedProfileSlots.remove(clearedKey(slot, profileID: id))
+                sessionKeys[accountName(for: slot, profileID: id)] = nil
+            }
+        }
+        for slot in ProviderKeySlot.allCases {
+            deleteItems(service: service, account: accountName(for: slot, profileID: id))
+        }
+    }
+
+    private static var clearedProfileSlots: Set<String> = []
+    private static let clearedDefaultsKey = "providerKeychain.clearedProfileSlots"
+
+    private static func clearedKey(_ slot: ProviderKeySlot, profileID: UUID) -> String {
+        "\(slot.rawValue).\(profileID.uuidString)"
+    }
+
+    private static func markExplicitlyCleared(_ slot: ProviderKeySlot, profileID: UUID) {
+        let key = clearedKey(slot, profileID: profileID)
+        lock.withLock { clearedProfileSlots.insert(key) }
+        persistClearedSlots()
+    }
+
+    private static func clearExplicitDeletion(_ slot: ProviderKeySlot, profileID: UUID) {
+        let key = clearedKey(slot, profileID: profileID)
+        lock.withLock { clearedProfileSlots.remove(key) }
+        persistClearedSlots()
+    }
+
+    private static func isExplicitlyCleared(_ slot: ProviderKeySlot, profileID: UUID) -> Bool {
+        loadClearedSlots()
+        return lock.withLock { clearedProfileSlots.contains(clearedKey(slot, profileID: profileID)) }
+    }
+
+    private static func persistClearedSlots() {
+        let values = lock.withLock { Array(clearedProfileSlots) }
+        UserDefaults.standard.set(values, forKey: clearedDefaultsKey)
+    }
+
+    private static func loadClearedSlots() {
+        let stored = UserDefaults.standard.stringArray(forKey: clearedDefaultsKey) ?? []
+        lock.withLock { clearedProfileSlots.formUnion(stored) }
+    }
+
+    private static func loadUnscopedIgnoringSessionMigration(_ slot: ProviderKeySlot) -> String? {
+        if copyKey(service: service, account: slot.rawValue) != nil { return "present" }
+        if slot == .gemini, copyKey(service: legacyGeminiService, account: legacyGeminiAccount) != nil {
+            return "present"
+        }
+        if lock.withLock({ sessionKeys[slot.rawValue] }) != nil { return "present" }
+        return nil
+    }
+
+    @discardableResult
+    private static func clearLegacyFallback(_ slot: ProviderKeySlot) -> Bool {
+        lock.withLock { sessionKeys[slot.rawValue] = nil }
         if slot == .gemini {
             UserDefaults.standard.removeObject(forKey: legacyPlaintextDefaultsKey)
             deleteItems(service: legacyGeminiService, account: legacyGeminiAccount)
@@ -104,15 +231,59 @@ enum ProviderKeychain {
         return deleteItems(service: service, account: slot.rawValue)
     }
 
-    static func hasKey(_ slot: ProviderKeySlot) -> Bool {
-        load(slot)?.isEmpty == false
+    static func hasKey(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
+        load(slot, profileID: profileID)?.isEmpty == false
     }
 
     /// Test helper: drop session copies and Keychain items created by this process.
     static func resetForTests() {
+        let profileIDs = lock.withLock { knownProfileIDs }
+        activeProfileID = nil
         for slot in ProviderKeySlot.allCases {
-            delete(slot)
+            _ = clearLegacyFallback(slot)
+            for id in profileIDs {
+                deleteItems(service: service, account: accountName(for: slot, profileID: id))
+            }
         }
+        activeProfileID = nil
+        lock.withLock {
+            knownProfileIDs = []
+            sessionKeys = [:]
+            clearedProfileSlots = []
+        }
+        UserDefaults.standard.removeObject(forKey: clearedDefaultsKey)
+    }
+
+    private static var knownProfileIDs: Set<UUID> = []
+
+    @discardableResult
+    private static func deleteScoped(_ slot: ProviderKeySlot, profileID: UUID) -> Bool {
+        deleteItems(service: service, account: accountName(for: slot, profileID: profileID))
+    }
+
+    private static func write(_ data: Data, account: String) -> Bool {
+        if let id = UUID(uuidString: String(account.split(separator: ".").last ?? "")) {
+            lock.withLock { knownProfileIDs.insert(id) }
+        }
+        let synced: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        if SecItemAdd(synced as CFDictionary, nil) == errSecSuccess {
+            return true
+        }
+        let local: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        return SecItemAdd(local as CFDictionary, nil) == errSecSuccess
     }
 
     private static func copyKey(service: String, account: String) -> String? {
