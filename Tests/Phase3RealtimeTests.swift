@@ -80,6 +80,58 @@ final class HangThenFailRealtimeSocket: RealtimeSocket {
     }
 }
 
+/// Holds outbound sends so a turn can be cancelled after a payload is queued.
+@MainActor
+final class PausableSendRealtimeSocket: RealtimeSocket {
+    var openedRequest: URLRequest?
+    var sent: [String] = []
+    var incoming: [RealtimeSocketMessage] = []
+    var closed = false
+    var pauseSends = false
+    private var sendWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func open(request: URLRequest) async throws {
+        openedRequest = request
+        closed = false
+    }
+
+    func send(text: String) async throws {
+        while pauseSends {
+            await withCheckedContinuation { continuation in
+                sendWaiters.append(continuation)
+            }
+        }
+        sent.append(text)
+    }
+
+    func resumeSends() {
+        pauseSends = false
+        let waiters = sendWaiters
+        sendWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func receive() async throws -> RealtimeSocketMessage {
+        while incoming.isEmpty {
+            if closed { throw URLError(.cancelled) }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return incoming.removeFirst()
+    }
+
+    func close() {
+        closed = true
+        resumeSends()
+    }
+
+    func sentObjects() -> [[String: Any]] {
+        sent.compactMap { text in
+            guard let data = text.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+    }
+}
+
 @MainActor
 final class Phase3RealtimeTests: XCTestCase {
     private var links: [XPlaneLink] = []
@@ -651,6 +703,37 @@ final class Phase3RealtimeTests: XCTestCase {
             return false
         }
         XCTAssertTrue(followUps.isEmpty, "Cancelled turn must not send tool output or response.create")
+        session.disconnect()
+    }
+
+    func testQueuedToolFollowUpIsDroppedWhenPTTCancelsBeforeSend() async throws {
+        let socket = PausableSendRealtimeSocket()
+        let session = OpenAIRealtimeATCSession(socket: socket)
+        try await session.connect(apiKey: "ok", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_tool"}}"#)
+
+        socket.pauseSends = true
+        session.sendSilentContext("{\"hold\":true}")
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        session.ingestServerEventForTests(#"{"type":"response.function_call_arguments.done","response_id":"resp_tool","call_id":"call_queued","name":"commit_clearance","arguments":"{\"assignedAltFt\":4000}"}"#)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        session.beginPTT()
+        socket.resumeSends()
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        let followUps = socket.sentObjects().filter {
+            let type = $0["type"] as? String
+            if type == "response.create" { return true }
+            if type == "conversation.item.create",
+               let item = $0["item"] as? [String: Any],
+               (item["type"] as? String) == "function_call_output" {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(followUps.isEmpty, "Queued tool output and response.create must drop after the turn is cancelled")
+        XCTAssertTrue(socket.sentObjects().contains(where: { ($0["type"] as? String) == "response.cancel" }))
         session.disconnect()
     }
 

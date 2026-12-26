@@ -229,17 +229,23 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
         decoder.dateDecodingStrategy = .iso8601
         var items: [T] = []
         var returnedNames = Set<String>()
+        var failedNames = Set<String>()
         do {
             var cursor: CKQueryOperation.Cursor?
             var page = try await database.records(matching: query)
             while true {
-                for (_, result) in page.0 {
-                    guard case .success(let record) = result else { continue }
-                    returnedNames.insert(record.recordID.recordName)
-                    cachedRecords[cacheKey(recordType, record.recordID.recordName)] = record
-                    guard let data = record["payload"] as? Data,
-                          let item = try? decoder.decode(T.self, from: data) else { continue }
-                    items.append(item)
+                for (recordID, result) in page.0 {
+                    switch result {
+                    case .success(let record):
+                        returnedNames.insert(record.recordID.recordName)
+                        cachedRecords[cacheKey(recordType, record.recordID.recordName)] = record
+                        guard let data = record["payload"] as? Data,
+                              let item = try? decoder.decode(T.self, from: data) else { continue }
+                        items.append(item)
+                    case .failure:
+                        // Keep the last cached change tag. A skipped record is not a deletion.
+                        failedNames.insert(recordID.recordName)
+                    }
                 }
                 cursor = page.1
                 guard let cursor else { break }
@@ -250,7 +256,7 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
             pruneCache(recordType: recordType, keeping: [])
             return []
         }
-        pruneCache(recordType: recordType, keeping: returnedNames)
+        pruneCache(recordType: recordType, keeping: returnedNames.union(failedNames))
         return items
     }
 
@@ -370,11 +376,18 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
     }
 
     /// Test helper: drop cached IDs the server no longer returns for one record type.
-    static func prunedCacheKeys(existing: [String], recordType: String, returnedNames: Set<String>) -> [String] {
+    /// Failed per-record fetches stay cached so a later save can reuse the last change tag.
+    static func prunedCacheKeys(
+        existing: [String],
+        recordType: String,
+        returnedNames: Set<String>,
+        failedNames: Set<String> = []
+    ) -> [String] {
         let prefix = "\(recordType)/"
+        let keeping = returnedNames.union(failedNames)
         return existing.filter { key in
             guard key.hasPrefix(prefix) else { return true }
-            return returnedNames.contains(String(key.dropFirst(prefix.count)))
+            return keeping.contains(String(key.dropFirst(prefix.count)))
         }
     }
 

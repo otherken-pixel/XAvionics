@@ -1,7 +1,5 @@
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 
 // MARK: - Device class
 
@@ -37,19 +35,32 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         return .iPad
     }
 
-    static func from(metrics: CockpitLayoutMetrics) -> DeviceClass {
+    static func from(
+        metrics: CockpitLayoutMetrics,
+        idiom: UIUserInterfaceIdiom? = nil
+    ) -> DeviceClass {
         if metrics.isMac { return .mac }
+        let hardwareIdiom = resolvedIdiom(idiom)
         switch metrics.posture {
         case .compactCover:
-            return metrics.isLikelyDuoHardware ? .duoFolded : .iPhone
+            // iPad Split View can be compact and near-square; that is still an iPad window.
+            if hardwareIdiom == .pad { return .iPad }
+            return metrics.isLikelyDuoHardware(idiom: hardwareIdiom) ? .duoFolded : .iPhone
         case .duoLandscape, .duoPortrait, .flexTabletop:
+            if hardwareIdiom == .pad { return .iPad }
             return .duoUnfolded
         case .tabletOrDesktop:
-            #if canImport(UIKit)
-            if UIDevice.current.userInterfaceIdiom == .phone { return .iPhone }
-            #endif
+            if hardwareIdiom == .phone { return .iPhone }
             return .iPad
         }
+    }
+
+    private static func resolvedIdiom(_ idiom: UIUserInterfaceIdiom?) -> UIUserInterfaceIdiom? {
+        #if canImport(UIKit)
+        return idiom ?? UIDevice.current.userInterfaceIdiom
+        #else
+        return idiom
+        #endif
     }
 
     /// Ordinary iPhones stay `.iPhone` in every orientation. Only Duo-sized canvases use Duo classes.
