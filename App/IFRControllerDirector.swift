@@ -1,6 +1,6 @@
 import Foundation
 
-/// Filed IFR flight plan metadata for Free-Flight AI IFR sessions.
+/// Filed flight plan metadata for Free-Flight AI (IFR, VFR, or VFR with Flight Following, Spec 3.1).
 struct FiledIFRFlight: Codable, Equatable {
     var departure: String
     var destination: String
@@ -9,10 +9,16 @@ struct FiledIFRFlight: Codable, Equatable {
     var cruiseAltitudeFt: Int
     var equipmentSuffix: String = "/G"
     var practiceApproachLoop: Bool = false
+    var flightRules: FlightRules = .ifr
     var filedAt: Date = Date()
 
     var routeBadge: String {
-        departure == destination ? "\(departure) LOCAL IFR" : "\(departure) → \(destination)"
+        let base = departure == destination ? "\(departure) LOCAL" : "\(departure) → \(destination)"
+        switch flightRules {
+        case .ifr:                return "\(base) IFR"
+        case .vfr:                return "\(base) VFR"
+        case .vfrFlightFollowing: return "\(base) VFR FF"
+        }
     }
 }
 
@@ -59,13 +65,26 @@ final class IFRControllerDirector {
     private(set) var readbacksEvaluated = 0
     private(set) var readbacksAccurate = 0
     private(set) var rejectedReplyLog: [RejectedReplyRecord] = []
+    private(set) var airspaceViolations: [AirspaceViolation] = []
+    private(set) var ctafCallGrades: [CTAFCallGrade] = []
+    private(set) var flightFollowingState: FlightFollowingState = .none
+    private(set) var activeLightGunSignal: LightGunSignal? = nil
 
-    /// Optional overrides for deterministic terrain/obstacle testing (nil uses live TerrainStore & ObstacleDatabase).
+    /// Optional overrides for deterministic terrain/obstacle/airspace testing.
     var terrainElevationFtProvider: ((GeoPoint) -> Double?)? = nil
     var obstacleDatabaseOverride: ObstacleDatabase? = nil
+    var airspacesOverride: [MapData.Airspace]? = nil
 
     func recordRejection(_ record: RejectedReplyRecord) {
         rejectedReplyLog.append(record)
+    }
+
+    func recordCTAFGrade(_ grade: CTAFCallGrade) {
+        ctafCallGrades.append(grade)
+    }
+
+    func setLightGunSignal(_ signal: LightGunSignal?) {
+        activeLightGunSignal = signal
     }
 
     /// Mandatory readback items expected from the pilot on their next transmission (online & offline).
@@ -110,6 +129,10 @@ final class IFRControllerDirector {
         readbacksEvaluated = 0
         readbacksAccurate = 0
         rejectedReplyLog = []
+        airspaceViolations = []
+        ctafCallGrades = []
+        flightFollowingState = .none
+        activeLightGunSignal = nil
         expectedReadbackItems = []
         lastATCSpokenText = nil
         lastATCNumbersSummary = nil
@@ -135,10 +158,19 @@ final class IFRControllerDirector {
         radarContactEstablished = !onGround
 
         var c = ActiveIFRClearance()
-        c.clearanceLimit = flight.destination
-        c.route = flight.route.isEmpty ? "Direct" : flight.route
-        c.expectAltFt = flight.cruiseAltitudeFt
-        c.assignedSquawk = Self.randomIFRBeaconCode()
+        c.flightRules = flight.flightRules
+        if flight.flightRules == .ifr {
+            c.clearanceLimit = flight.destination
+            c.route = flight.route.isEmpty ? "Direct" : flight.route
+            c.expectAltFt = flight.cruiseAltitudeFt
+            c.assignedSquawk = Self.randomIFRBeaconCode()
+        } else {
+            // VFR / VFR Flight Following (Spec 3.1): NO IFR squawk, altitude, or clearance limit until ATC assigns one!
+            c.clearanceLimit = nil
+            c.route = nil
+            c.expectAltFt = nil
+            c.assignedSquawk = nil
+        }
 
         let depFacilities = Self.facilities(for: flight.departure, book: book)
         let dstFacilities = Self.facilities(for: flight.destination, book: book)
@@ -148,40 +180,90 @@ final class IFRControllerDirector {
           ?? navigator?.database.find(flight.departure, near: nil).first(where: { $0.type == "A" })?.point
 
         if onGround {
-            // Start on real Clearance Delivery -> Ground -> local Approach/Departure -> ARTCC Center.
-            // Never fabricate a 121.900 fallback frequency (Spec 1.3).
-            if let clnc = depFacilities.first(where: { $0.role == "clearance" }) {
-                c.activeFacilityName = clnc.name
-                c.activeFacilityRole = "clearance"
-                c.activeFacilityFreqKhz = clnc.frequencyKhz
-            } else if let gnd = depFacilities.first(where: { $0.role == "ground" }) {
-                c.activeFacilityName = gnd.name
-                c.activeFacilityRole = "ground"
-                c.activeFacilityFreqKhz = gnd.frequencyKhz
-            } else if let app = depFacilities.first(where: { $0.role == "approach" || $0.role == "departure" }) {
-                c.activeFacilityName = app.name
-                c.activeFacilityRole = "clearance"
-                c.activeFacilityFreqKhz = app.frequencyKhz
-            } else if let pos = depPoint {
-                let artcc = ARTCCDatabase.lookup(at: pos, altitudeFt: Double(flight.cruiseAltitudeFt))
-                c.activeFacilityName = artcc.sector.name
-                c.activeFacilityRole = "clearance"
-                c.activeFacilityFreqKhz = artcc.frequencyKhz
-                lastARTCCSectorKey = "\(artcc.sector.id):\(artcc.frequencyKhz)"
+            if flight.flightRules == .vfr {
+                // Pure VFR on the ground: Ground -> Tower -> CTAF (never Clearance Delivery)
+                if let gnd = depFacilities.first(where: { $0.role == "ground" }) {
+                    c.activeFacilityName = gnd.name
+                    c.activeFacilityRole = "ground"
+                    c.activeFacilityFreqKhz = gnd.frequencyKhz
+                } else if let twr = depFacilities.first(where: { $0.role == "tower" }) {
+                    c.activeFacilityName = twr.name
+                    c.activeFacilityRole = "tower"
+                    c.activeFacilityFreqKhz = twr.frequencyKhz
+                } else if let ctaf = depFacilities.first(where: { $0.role == "ctaf" }) {
+                    c.activeFacilityName = ctaf.name
+                    c.activeFacilityRole = "ctaf"
+                    c.activeFacilityFreqKhz = ctaf.frequencyKhz
+                }
+            } else if flight.flightRules == .vfrFlightFollowing {
+                // VFR Flight Following on the ground: Clearance/Ground at towered fields, CTAF at untowered fields
+                let hasTower = depFacilities.contains(where: { $0.role == "tower" })
+                if hasTower, let clnc = depFacilities.first(where: { $0.role == "clearance" }) {
+                    c.activeFacilityName = clnc.name
+                    c.activeFacilityRole = "clearance"
+                    c.activeFacilityFreqKhz = clnc.frequencyKhz
+                } else if hasTower, let gnd = depFacilities.first(where: { $0.role == "ground" }) {
+                    c.activeFacilityName = gnd.name
+                    c.activeFacilityRole = "ground"
+                    c.activeFacilityFreqKhz = gnd.frequencyKhz
+                } else if let ctaf = depFacilities.first(where: { $0.role == "ctaf" }) {
+                    c.activeFacilityName = ctaf.name
+                    c.activeFacilityRole = "ctaf"
+                    c.activeFacilityFreqKhz = ctaf.frequencyKhz
+                } else if let app = depFacilities.first(where: { $0.role == "approach" || $0.role == "departure" }) {
+                    c.activeFacilityName = app.name
+                    c.activeFacilityRole = "approach"
+                    c.activeFacilityFreqKhz = app.frequencyKhz
+                }
             } else {
-                c.activeFacilityName = ""
-                c.activeFacilityRole = "clearance"
-                c.activeFacilityFreqKhz = 0
+                // IFR on the ground: real Clearance Delivery -> Ground -> local Approach/Departure -> ARTCC Center.
+                // Never fabricate a 121.900 fallback frequency (Spec 1.3).
+                if let clnc = depFacilities.first(where: { $0.role == "clearance" }) {
+                    c.activeFacilityName = clnc.name
+                    c.activeFacilityRole = "clearance"
+                    c.activeFacilityFreqKhz = clnc.frequencyKhz
+                } else if let gnd = depFacilities.first(where: { $0.role == "ground" }) {
+                    c.activeFacilityName = gnd.name
+                    c.activeFacilityRole = "ground"
+                    c.activeFacilityFreqKhz = gnd.frequencyKhz
+                } else if let app = depFacilities.first(where: { $0.role == "approach" || $0.role == "departure" }) {
+                    c.activeFacilityName = app.name
+                    c.activeFacilityRole = "clearance"
+                    c.activeFacilityFreqKhz = app.frequencyKhz
+                } else if let pos = depPoint {
+                    let artcc = ARTCCDatabase.lookup(at: pos, altitudeFt: Double(flight.cruiseAltitudeFt))
+                    c.activeFacilityName = artcc.sector.name
+                    c.activeFacilityRole = "clearance"
+                    c.activeFacilityFreqKhz = artcc.frequencyKhz
+                    lastARTCCSectorKey = "\(artcc.sector.id):\(artcc.frequencyKhz)"
+                } else {
+                    c.activeFacilityName = ""
+                    c.activeFacilityRole = "clearance"
+                    c.activeFacilityFreqKhz = 0
+                }
             }
             if let dep = depFacilities.first(where: { $0.role == "departure" || $0.role == "approach" }) {
                 c.expectNextFreqKhz = dep.frequencyKhz
                 c.expectNextFacilityName = dep.name
             }
         } else {
-            // Airborne start (e.g. practice approaches or en-route) -> start on Approach or real Center
-            c.assignedAltFt = Int(((link?.values[.altitude] ?? Double(flight.cruiseAltitudeFt)) / 500.0).rounded() * 500.0)
-            c.isReleasedForTakeoff = true
-            if let app = dstFacilities.first(where: { $0.role == "approach" }) {
+            // Airborne start
+            if flight.flightRules == .ifr {
+                c.assignedAltFt = Int(((link?.values[.altitude] ?? Double(flight.cruiseAltitudeFt)) / 500.0).rounded() * 500.0)
+                c.isReleasedForTakeoff = true
+                c.radarContact = true
+            }
+            if flight.flightRules == .vfr {
+                if let twr = dstFacilities.first(where: { $0.role == "tower" }) {
+                    c.activeFacilityName = twr.name
+                    c.activeFacilityRole = "tower"
+                    c.activeFacilityFreqKhz = twr.frequencyKhz
+                } else if let ctaf = dstFacilities.first(where: { $0.role == "ctaf" }) {
+                    c.activeFacilityName = ctaf.name
+                    c.activeFacilityRole = "ctaf"
+                    c.activeFacilityFreqKhz = ctaf.frequencyKhz
+                }
+            } else if let app = dstFacilities.first(where: { $0.role == "approach" }) {
                 c.activeFacilityName = app.name
                 c.activeFacilityRole = "approach"
                 c.activeFacilityFreqKhz = app.frequencyKhz
@@ -588,15 +670,37 @@ final class IFRControllerDirector {
         let tunedActive = clearance.activeFacilityFreqKhz > 0
             && (abs(com1 - clearance.activeFacilityFreqKhz) < 6 || abs(com2 - clearance.activeFacilityFreqKhz) < 6)
 
-        // 1. Climbout handoff (Tower -> Departure passing 650 ft AGL)
+        // 0. Airspace entry monitor (Spec 3.2 — Class B/C/D permission check)
+        if !onGround, let lat = v[.latitude], let lon = v[.longitude],
+           let spaces = airspacesOverride, !spaces.isEmpty {
+            let pos = GeoPoint(lat: lat, lon: lon)
+            let fieldElev = max(0, altFt - agl)
+            let unauthorized = AirspaceMonitor.unauthorizedEntries(
+                at: pos, altitudeFt: altFt, fieldElevationFt: fieldElev,
+                permission: clearance.airspacePermission,
+                activeFacilityRole: clearance.activeFacilityRole,
+                in: spaces
+            )
+            for vEntry in unauthorized {
+                let key = "airspace_\(vEntry.airspaceClass)_\(vEntry.airspaceName)"
+                if !firedMilestones.contains(key) {
+                    firedMilestones.insert(key)
+                    airspaceViolations.append(vEntry)
+                    return "airspace_violation"
+                }
+            }
+        }
+
+        // 1. Climbout handoff (Tower -> Departure passing 650 ft AGL; IFR or VFR FF only)
         if !onGround { wasAirborne = true }
-        if wasAirborne && agl > 650 && !firedMilestones.contains("climbout_handoff") && clearance.activeFacilityRole == "tower" {
+        if wasAirborne && agl > 650 && !firedMilestones.contains("climbout_handoff") && clearance.activeFacilityRole == "tower"
+            && clearance.flightRules != .vfr {
             firedMilestones.insert("climbout_handoff")
             return "climbout_handoff"
         }
 
-        // 1.5. Arrival Approach Handoff & Approach Assignment (14-32 NM from destination)
-        if !onGround && agl > 1200 && tunedActive &&
+        // 1.5. Arrival Approach Handoff & Approach Assignment (IFR only, 14-32 NM from destination)
+        if clearance.flightRules == .ifr && !onGround && agl > 1200 && tunedActive &&
            clearance.clearedApproach == nil &&
            !firedMilestones.contains("arrival_approach_handoff") &&
            (clearance.activeFacilityRole == "center" || clearance.activeFacilityRole == "departure"),
@@ -613,8 +717,8 @@ final class IFRControllerDirector {
             }
         }
 
-        // 2. FAF Handoff & Proactive PTAC Vectors-to-Final
-        if let lat = v[.latitude], let lon = v[.longitude] {
+        // 2. FAF Handoff & Proactive PTAC Vectors-to-Final (IFR only)
+        if clearance.flightRules == .ifr, let lat = v[.latitude], let lon = v[.longitude] {
             let variation = navigator?.variation ?? FlightSimulator.magneticVariation(lat: lat, lon: lon)
             let dstWx = weather(at: flight.destination, values: v, variation: variation)
             let activeDstRwy = runway(at: flight.destination, weather: dstWx, book: book)
@@ -1068,8 +1172,9 @@ final class IFRControllerDirector {
         }
 
         // 2. Pilot-initiated deterministic replies (Spec 1.7 & 1.6)
-        // Priority 1: Emergencies & Urgency (JO 7110.65BB 10-2-1)
-        if low.contains("mayday") || low.contains("engine fail") || low.contains("engine out") || low.contains("declaring emergency") || low.contains("emergency") {
+        // Priority 1: Emergencies, Urgency & Special Situations (JO 7110.65BB 10-2-1, 10-2-7, 10-2-8, 3-2-1, 7-5-1)
+        if low.contains("mayday") || low.contains("engine fail") || low.contains("engine out") || low.contains("engine trouble")
+            || low.contains("rough engine") || low.contains("losing power") || low.contains("declaring emergency") || low.contains("emergency") {
             let sqkClause = snapshot.radios.squawk == 7700 ? "" : " squawk 7700,"
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: role,
@@ -1081,6 +1186,70 @@ final class IFRControllerDirector {
                 numbersSummary: "Altimeter \(altimeter).",
                 maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil,
                 pilotSuggestion: coachMode == .checkride ? nil : "\(shortCS), requesting vectors to nearest airport, two souls on board."
+            )
+        }
+
+        // VFR into IMC (JO 7110.65BB 10-2-7, Spec 3.6)
+        if low.contains("in the clouds") || low.contains("inadvertent imc") || low.contains("vfr into imc")
+            || low.contains("lost visual") || low.contains("cannot maintain vfr") || low.contains("stuck in imc") {
+            let safeAlt = max(snapshot.estimatedMVA?.estimatedMvaFt ?? 0, ((snapshot.position.altFt + 1000) / 500) * 500)
+            let delta = ActiveClearanceDelta(assignedAltFt: safeAlt)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), roger, keep your wings level, climb and maintain \(safeAlt), altimeter \(altimeter). Advise if you are instrument rated and say heading.",
+                clearanceSegments: [
+                    "\(cs), keep your wings level, climb and maintain \(safeAlt),",
+                    "altimeter \(altimeter), advise if instrument rated."
+                ],
+                numbersSummary: "Maintain \(safeAlt), altimeter \(altimeter).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Maintaining \(safeAlt), wings level, requesting vectors to VMC, \(shortCS)."
+            )
+        }
+
+        // Lost pilot (JO 7110.65BB 10-2-8, Spec 3.6)
+        if low.contains("i am lost") || low.contains("i'm lost") || low.contains("unsure of position") || low.contains("lost position") {
+            let sqk = clearance.assignedSquawk ?? Self.randomIFRBeaconCode()
+            let sqkStr = String(format: "%04d", sqk)
+            let delta = ActiveClearanceDelta(assignedSquawk: sqk)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), \(station), squawk \(sqkStr) and ident, maintain current heading and altitude, altimeter \(altimeter), stand by for radar vectors.",
+                clearanceSegments: ["\(cs), squawk \(sqkStr) and ident, maintain heading and altitude."],
+                numbersSummary: "Squawk \(sqkStr), altimeter \(altimeter).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Squawking \(sqkStr) and ident, \(shortCS)."
+            )
+        }
+
+        // Special VFR (JO 7110.65BB 7-5-1 — pilot-requested ONLY, Spec 3.6)
+        if low.contains("special vfr") {
+            let svfrAlt = min(3000, max(1500, ((snapshot.position.altFt + 500) / 500) * 500))
+            let delta = ActiveClearanceDelta(assignedAltFt: svfrAlt, airspacePermission: .twoWayEstablished)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), cleared into the \(dst) surface area, maintain Special VFR conditions at or below \(svfrAlt), remain clear of clouds, altimeter \(altimeter).",
+                clearanceSegments: [
+                    "\(cs), cleared into the \(dst) surface area,",
+                    "maintain Special VFR conditions at or below \(svfrAlt), remain clear of clouds."
+                ],
+                numbersSummary: "Special VFR at or below \(svfrAlt).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Cleared Special VFR at or below \(svfrAlt), clear of clouds, \(shortCS)."
+            )
+        }
+
+        // Light gun signals after radio failure (JO 7110.65BB 3-2-1, Spec 3.6)
+        if low.contains("light gun") || low.contains("radio failure") {
+            let signal: LightGunSignal = snapshot.position.onGround ? .steadyGreen : .steadyGreen
+            activeLightGunSignal = signal
+            let meaning = signal.meaning(onGround: snapshot.position.onGround)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: "tower",
+                spokenText: "\(cs), Tower light gun signal: \(signal.rawValue) (\(meaning)).",
+                clearanceSegments: ["\(cs), light gun: \(signal.rawValue) — \(meaning)."],
+                numbersSummary: "\(signal.rawValue): \(meaning).",
+                maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
             )
         }
 
@@ -1154,7 +1323,57 @@ final class IFRControllerDirector {
             )
         }
 
-        // Priority 3: Tower pattern / runway option requests (JO 7110.65BB 3-8-1, Spec 1.7)
+        // Priority 3: Tower pattern, sequencing, wind check, LUAW, crossings & option requests (JO 7110.65BB 3-7-2, 3-8-1, 3-9-4, Spec 3.4)
+        if low.contains("wind check") || low.contains("say wind") {
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(shortCS), \(snapshot.weather.windText).",
+                clearanceSegments: ["\(shortCS), \(snapshot.weather.windText)."],
+                numbersSummary: snapshot.weather.windText,
+                maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+            )
+        }
+        if low.contains("line up and wait") {
+            guard role == "tower" && snapshot.position.onGround, let depRwy = snapshot.weather.activeDepRunway else {
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(shortCS), unable.",
+                    clearanceSegments: ["\(shortCS), unable."],
+                    numbersSummary: nil, maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                )
+            }
+            let rwyDisplay = ReadbackItem.displayRunway(depRwy)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: "tower",
+                spokenText: "\(cs), runway \(rwyDisplay), line up and wait.",
+                clearanceSegments: ["\(cs), runway \(rwyDisplay), line up and wait."],
+                numbersSummary: "Runway \(rwyDisplay), line up and wait.",
+                maskInTranscript: false, updatedClearance: ActiveClearanceDelta(clearedRunway: depRwy, isLineUpAndWait: true),
+                handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Runway \(rwyDisplay), line up and wait, \(shortCS)."
+            )
+        }
+        if low.contains("cross runway") || low.contains("request crossing") {
+            let rwy = snapshot.weather.activeDepRunway ?? snapshot.weather.activeDstRunway
+            let rwyDisplay = rwy.map(ReadbackItem.displayRunway) ?? ""
+            if snapshot.position.onGround && (role == "ground" || role == "tower") && !rwyDisplay.isEmpty {
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(shortCS), hold short of runway \(rwyDisplay), traffic on final.",
+                    clearanceSegments: ["\(shortCS), hold short of runway \(rwyDisplay)."],
+                    numbersSummary: "Hold short runway \(rwyDisplay).",
+                    maskInTranscript: false, updatedClearance: ActiveClearanceDelta(clearedRunway: rwy),
+                    handoff: nil, readbackAudit: nil,
+                    pilotSuggestion: coachMode == .checkride ? nil : "Hold short of runway \(rwyDisplay), \(shortCS)."
+                )
+            }
+        }
+        if low.contains("low approach") {
+            return makeTowerArrivalClearance(
+                kind: "low approach", snapshot: snapshot, cs: cs, shortCS: shortCS,
+                station: station, role: role, coachMode: coachMode
+            )
+        }
         if low.contains("touch and go") || low.contains("touch-and-go") {
             return makeTowerArrivalClearance(
                 kind: "touch-and-go", snapshot: snapshot, cs: cs, shortCS: shortCS,
@@ -1172,6 +1391,32 @@ final class IFRControllerDirector {
                 kind: "for the option", snapshot: snapshot, cs: cs, shortCS: shortCS,
                 station: station, role: role, coachMode: coachMode
             )
+        }
+        if low.contains("short approach") && role == "tower" && !snapshot.position.onGround {
+            let rwy = clearance.clearedRunway ?? snapshot.weather.activeDstRunway
+            let rwyDisplay = rwy.map(ReadbackItem.displayRunway) ?? ""
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: "tower",
+                spokenText: "\(shortCS), make short approach approved, \(snapshot.weather.windText), runway \(rwyDisplay), cleared to land.",
+                clearanceSegments: ["\(shortCS), make short approach, runway \(rwyDisplay), cleared to land."],
+                numbersSummary: "Runway \(rwyDisplay), cleared to land.",
+                maskInTranscript: false, updatedClearance: ActiveClearanceDelta(clearedRunway: rwy, isClearedToLand: true, landingClearanceKind: "full stop"),
+                handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+            )
+        }
+        if low.contains("closed traffic") && role == "tower" {
+            let rwy = snapshot.weather.activeDepRunway ?? snapshot.weather.activeDstRunway
+            let rwyDisplay = rwy.map(ReadbackItem.displayRunway) ?? ""
+            if snapshot.position.onGround, let rwy {
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: "tower",
+                    spokenText: "\(cs), make left closed traffic, \(snapshot.weather.windText), runway \(rwyDisplay), cleared for takeoff.",
+                    clearanceSegments: ["\(cs), make left closed traffic, runway \(rwyDisplay), cleared for takeoff."],
+                    numbersSummary: "Left closed traffic, runway \(rwyDisplay), cleared for takeoff.",
+                    maskInTranscript: false, updatedClearance: ActiveClearanceDelta(clearedRunway: rwy, airspacePermission: .twoWayEstablished, isReleasedForTakeoff: true),
+                    handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                )
+            }
         }
 
         // Priority 4: Request taxi back / taxi to ramp / taxi to runway (on ground only)
@@ -1209,15 +1454,70 @@ final class IFRControllerDirector {
             )
         }
 
-        // Priority 6: VFR Flight Following (ground vs airborne)
-        if low.contains("flight following") || low.contains("vfr") || low.contains("advisories") {
+        // Priority 6: VFR Class B/C/D Airspace & Flight Following State Machine (Spec 3.2 & 3.3)
+        if low.contains("cancel flight following") || low.contains("terminate flight following") || low.contains("terminate radar") {
+            flightFollowingState = .terminated
+            let delta = ActiveClearanceDelta(assignedSquawk: 1200, radarContact: false)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(shortCS), radar service terminated, squawk VFR, frequency change approved.",
+                clearanceSegments: ["\(shortCS), radar service terminated, squawk VFR, frequency change approved."],
+                numbersSummary: "Squawk 1200.",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Squawk VFR, frequency change approved, \(shortCS)."
+            )
+        }
+
+        // Class B transition / entry request (7110.65BB 7-9-2 — explicit Bravo clearance)
+        if low.contains("class bravo") || low.contains("bravo transition") || low.contains("bravo clearance") || low.contains("into bravo") {
+            let alt = clearance.assignedAltFt ?? max(snapshot.estimatedMVA?.estimatedMvaFt ?? 3000, ((snapshot.position.altFt + 250) / 500) * 500)
             let sqk = clearance.assignedSquawk ?? Self.randomIFRBeaconCode()
             let sqkStr = String(format: "%04d", sqk)
-            let delta = ActiveClearanceDelta(assignedSquawk: sqk)
+            let delta = ActiveClearanceDelta(
+                assignedAltFt: alt,
+                assignedSquawk: sqk,
+                radarContact: true,
+                airspacePermission: .clearedClassBravo
+            )
+            flightFollowingState = .radarContact
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), cleared into the \(dst) Class Bravo airspace, maintain VFR at \(alt), squawk \(sqkStr), altimeter \(altimeter).",
+                clearanceSegments: [
+                    "\(cs), cleared into the \(dst) Class Bravo airspace,",
+                    "maintain VFR at \(alt), squawk \(sqkStr), altimeter \(altimeter)."
+                ],
+                numbersSummary: "Cleared Class Bravo, maintain \(alt), squawk \(sqkStr).",
+                maskInTranscript: true, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Cleared into the Class Bravo, maintain VFR at \(alt), squawk \(sqkStr), \(shortCS)."
+            )
+        }
+
+        // Flight following step 2: pilot squawks/idents -> establish radar contact with position (JO 7110.65BB 5-3-7)
+        if flightFollowingState == .squawkAssigned && (low.contains("squawk") || low.contains("ident") || low.contains("vfr to") || low.contains("level") || low.contains("climbing")) {
+            flightFollowingState = .radarContact
+            let distStr = snapshot.filedPlan.distToDestNm.map { "\(max(1, Int($0.rounded()))) miles from \(dst)" } ?? "in radar coverage"
+            let delta = ActiveClearanceDelta(radarContact: true, airspacePermission: .twoWayEstablished)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(shortCS), radar contact, \(distStr), altimeter \(altimeter), maintain VFR, traffic advisories as workload permits.",
+                clearanceSegments: ["\(shortCS), radar contact, \(distStr), altimeter \(altimeter)."],
+                numbersSummary: "Radar contact, altimeter \(altimeter).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Roger, \(shortCS)."
+            )
+        }
+
+        // Flight following step 1: request -> assign discrete squawk + altimeter (NEVER "radar contact" before ident!)
+        if low.contains("flight following") || low.contains("advisories") || (low.contains("vfr") && low.contains("request")) {
+            let sqk = clearance.assignedSquawk ?? Self.randomIFRBeaconCode()
+            let sqkStr = String(format: "%04d", sqk)
+            let delta = ActiveClearanceDelta(flightRules: .vfrFlightFollowing, assignedSquawk: sqk, airspacePermission: .twoWayEstablished)
             if snapshot.position.onGround {
                 // On the ground: assign departure frequency + discrete squawk (NEVER "ident" on the ground!)
                 let depFac = snapshot.nearbyFacilities.first(where: { $0.airport == dep && ($0.role == "departure" || $0.role == "approach") })
                 if let depFac {
+                    flightFollowingState = .squawkAssigned
                     let freqStr = String(format: "%.3f", Double(depFac.frequencyKhz) / 1000.0)
                     return GeminiATCResponse(
                         shouldRespond: true, stationName: station, facilityRole: role,
@@ -1237,6 +1537,7 @@ final class IFRControllerDirector {
                     )
                 }
             }
+            flightFollowingState = .squawkAssigned
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: role,
                 spokenText: "\(cs), \(station), squawk \(sqkStr) and ident, altimeter \(altimeter). Advise altitude and destination.",
@@ -1244,6 +1545,28 @@ final class IFRControllerDirector {
                 numbersSummary: "Squawk \(sqkStr), altimeter \(altimeter).",
                 maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
                 pilotSuggestion: coachMode == .checkride ? nil : "Squawking \(sqkStr) and ident, VFR to \(dst), \(cs)."
+            )
+        }
+
+        // Class C arrival / initial approach contact (two-way comms with callsign, Spec 3.2)
+        if !snapshot.position.onGround && (role == "approach" || role == "center")
+            && (low.contains("class charlie") || (clearance.flightRules != .ifr && (low.contains("landing") || low.contains("inbound")))) {
+            let sqk = clearance.assignedSquawk ?? Self.randomIFRBeaconCode()
+            let sqkStr = String(format: "%04d", sqk)
+            let twr = snapshot.nearbyFacilities.first(where: { $0.airport == dst && $0.role == "tower" })
+            let rwy = snapshot.weather.activeDstRunway
+            let rwyClause = rwy.map { " expect runway \(ReadbackItem.displayRunway($0))," } ?? ""
+            let handoff = twr.map { FacilityHandoff(stationName: $0.name, frequencyKhz: $0.frequencyKhz, facilityRole: "tower") }
+            let twrClause = twr.map { " Contact \($0.name) on \(String(format: "%.3f", Double($0.frequencyKhz) / 1000.0))." } ?? ""
+            let delta = ActiveClearanceDelta(assignedSquawk: sqk, clearedRunway: rwy, radarContact: true, airspacePermission: .twoWayEstablished)
+            flightFollowingState = .radarContact
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), \(station), squawk \(sqkStr), altimeter \(altimeter),\(rwyClause) proceed direct \(dst).\(twrClause)",
+                clearanceSegments: ["\(cs), squawk \(sqkStr), altimeter \(altimeter),\(rwyClause) proceed direct \(dst).\(twrClause)"],
+                numbersSummary: "Squawk \(sqkStr), altimeter \(altimeter).",
+                maskInTranscript: false, updatedClearance: delta, handoff: handoff, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Squawk \(sqkStr), direct \(dst), \(shortCS)."
             )
         }
 
@@ -1386,9 +1709,24 @@ final class IFRControllerDirector {
             )
         }
 
-        // Priority 11: Landing clearance — ONLY in reply to a matching arrival/pattern request, airborne, with Tower (Spec 1.7)
-        if low.contains("full stop") || low.contains("inbound") || low.contains("final") || low.contains("downwind") || low.contains("base") || low.contains("to land") || low.contains("landing") {
-            if role == "tower" && !snapshot.position.onGround {
+        // Priority 11: Tower pattern entry & landing clearance — ONLY in reply to matching request, airborne, with Tower (Spec 1.7 & 3.4)
+        if role == "tower" && !snapshot.position.onGround {
+            // Initial inbound VFR callout (e.g., "10 miles north inbound for landing") -> pattern entry + two-way Class D comms
+            if (low.contains("miles") || low.contains("inbound")) && !low.contains("final") && !low.contains("base") && !low.contains("downwind") && clearance.clearedApproach == nil {
+                if let rwy = clearance.clearedRunway ?? snapshot.weather.activeDstRunway {
+                    let rwyDisplay = ReadbackItem.displayRunway(rwy)
+                    let delta = ActiveClearanceDelta(clearedRunway: rwy, airspacePermission: .twoWayEstablished)
+                    return GeminiATCResponse(
+                        shouldRespond: true, stationName: station, facilityRole: "tower",
+                        spokenText: "\(cs), \(station), enter left downwind runway \(rwyDisplay), report midfield downwind, altimeter \(altimeter).",
+                        clearanceSegments: ["\(cs), enter left downwind runway \(rwyDisplay), report midfield downwind."],
+                        numbersSummary: "Left downwind runway \(rwyDisplay), altimeter \(altimeter).",
+                        maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                        pilotSuggestion: coachMode == .checkride ? nil : "Enter left downwind runway \(rwyDisplay), will report midfield, \(shortCS)."
+                    )
+                }
+            }
+            if low.contains("full stop") || low.contains("inbound") || low.contains("final") || low.contains("downwind") || low.contains("base") || low.contains("to land") || low.contains("landing") {
                 return makeTowerArrivalClearance(
                     kind: "to land", snapshot: snapshot, cs: cs, shortCS: shortCS,
                     station: station, role: role, coachMode: coachMode
@@ -1553,8 +1891,12 @@ final class IFRControllerDirector {
     }
 
     private func isLikelyReadback(_ low: String) -> Bool {
-        if low.contains("request") || low.contains("ready to copy") || low.contains("ready for departure")
-            || low.contains("ready for takeoff") || low.contains("ready to taxi") || low.contains("radio check") {
+        let nonReadbackCues = [
+            "request", "ready to copy", "ready for departure", "ready for takeoff",
+            "ready to taxi", "radio check", "downwind", "base", "final", "full stop",
+            "inbound", "miles", "closed traffic", "low approach", "short approach"
+        ]
+        if nonReadbackCues.contains(where: { low.contains($0) }) {
             return false
         }
         let parsed = ATCEngine.parseAviationReadback(low)

@@ -21,6 +21,44 @@ struct MapData: Sendable {
             if floor.isEmpty && ceiling.isEmpty { return "" }
             return "\(floor.isEmpty ? "SFC" : floor) – \(ceiling.isEmpty ? "UNL" : ceiling)"
         }
+
+        /// Parses an OpenAir altitude token ("SFC", "GND", "1800 MSL", "2500 AGL", "FL180", "10000 FT", "UNL")
+        /// into feet MSL using `fieldElevationFt` for AGL/SFC bounds.
+        static func parseAltitudeFt(_ raw: String, fieldElevationFt: Double = 0) -> Double? {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !s.isEmpty else { return nil }
+            if s == "SFC" || s == "GND" || s == "SURFACE" { return fieldElevationFt }
+            if s == "UNL" || s == "UNLIMITED" { return 60_000 }
+            if s.hasPrefix("FL") {
+                let digits = s.dropFirst(2).trimmingCharacters(in: .whitespaces).prefix(while: \.isNumber)
+                if let fl = Double(digits) { return fl * 100.0 }
+            }
+            let numStr = s.prefix(while: { $0.isNumber || $0 == "." })
+            guard let val = Double(numStr) else { return nil }
+            if s.contains("AGL") { return fieldElevationFt + val }
+            return val
+        }
+
+        /// Numeric floor in feet MSL (falls back to standard FAA class floor if legacy 3-field airspaces.txt lacks AL/AH).
+        func floorFtMSL(fieldElevationFt: Double = 0) -> Double {
+            if let parsed = Self.parseAltitudeFt(floor, fieldElevationFt: fieldElevationFt) {
+                return parsed
+            }
+            return fieldElevationFt
+        }
+
+        /// Numeric ceiling in feet MSL (falls back to standard FAA class ceiling if legacy 3-field airspaces.txt lacks AL/AH).
+        func ceilingFtMSL(fieldElevationFt: Double = 0) -> Double {
+            if let parsed = Self.parseAltitudeFt(ceiling, fieldElevationFt: fieldElevationFt) {
+                return parsed
+            }
+            switch kind.uppercased() {
+            case "B": return 10_000
+            case "C": return fieldElevationFt + 4_000
+            case "D": return fieldElevationFt + 2_500
+            default:  return 18_000
+            }
+        }
     }
 
     var airways: [Airway] = []

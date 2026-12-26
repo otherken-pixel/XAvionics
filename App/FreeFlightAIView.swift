@@ -13,6 +13,7 @@ struct FreeFlightAIView: View {
     @State private var dstInput = ""
     @State private var routeInput = "Direct"
     @State private var cruiseAlt = 6000
+    @State private var flightRules: FlightRules = .ifr
     @State private var practiceLoop = false
     @State private var manualCallText = ""
     @State private var showGeminiSettings = false
@@ -216,9 +217,16 @@ struct FreeFlightAIView: View {
                 .font(.caption2)
                 .foregroundStyle(.gray)
 
+            Picker("Flight Rules", selection: $flightRules) {
+                ForEach(FlightRules.allCases) { rules in
+                    Text(rules.rawValue).tag(rules)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack(spacing: 8) {
                 Button {
-                    atc.fileActiveGTNFlightPlan(cruiseAltitudeFt: cruiseAlt, practiceLoop: false)
+                    atc.fileActiveGTNFlightPlan(flightRules: flightRules, cruiseAltitudeFt: cruiseAlt, practiceLoop: false)
                     CockpitHaptics.modeEngage()
                 } label: {
                     Label("File Active GTN Plan", systemImage: "paperplane.fill")
@@ -230,7 +238,7 @@ struct FreeFlightAIView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    atc.fileActiveGTNFlightPlan(cruiseAltitudeFt: max(3000, min(cruiseAlt, 5000)), practiceLoop: true)
+                    atc.fileActiveGTNFlightPlan(flightRules: flightRules, cruiseAltitudeFt: max(3000, min(cruiseAlt, 5000)), practiceLoop: true)
                     CockpitHaptics.modeEngage()
                 } label: {
                     Label("Practice Approaches", systemImage: "arrow.triangle.2.circlepath")
@@ -290,12 +298,13 @@ struct FreeFlightAIView: View {
                     route: routeInput.trimmingCharacters(in: .whitespacesAndNewlines),
                     cruiseAltitudeFt: cruiseAlt,
                     equipmentSuffix: "/G",
-                    practiceApproachLoop: dep == dst
+                    practiceApproachLoop: dep == dst,
+                    flightRules: flightRules
                 )
                 atc.startFreeFlightIFR(flight: flight)
                 CockpitHaptics.modeEngage()
             } label: {
-                Text("FILE CUSTOM IFR FLIGHT")
+                Text("FILE CUSTOM \(flightRules.rawValue.uppercased()) FLIGHT")
                     .font(.caption.bold())
                     .frame(maxWidth: .infinity, minHeight: 34)
                     .background(Color.green.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))

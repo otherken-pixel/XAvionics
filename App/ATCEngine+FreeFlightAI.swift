@@ -118,7 +118,7 @@ extension ATCEngine {
     }
 
     /// 1-tap filing directly from the currently loaded GTN 650Xi flight plan.
-    func fileActiveGTNFlightPlan(cruiseAltitudeFt: Int = 6000, practiceLoop: Bool = false) {
+    func fileActiveGTNFlightPlan(flightRules: FlightRules = .ifr, cruiseAltitudeFt: Int = 6000, practiceLoop: Bool = false) {
         let dep = navigator?.plan.first?.ident ?? nearestAirportIdent() ?? "KUZA"
         let dst = practiceLoop ? dep : (navigator?.plan.last?.ident ?? dep)
         let routeIdents = navigator?.plan.map(\.ident) ?? []
@@ -130,7 +130,8 @@ extension ATCEngine {
             route: route,
             cruiseAltitudeFt: cruiseAltitudeFt,
             equipmentSuffix: "/G",
-            practiceApproachLoop: practiceLoop
+            practiceApproachLoop: practiceLoop,
+            flightRules: flightRules
         )
         startFreeFlightIFR(flight: flight)
     }
@@ -531,6 +532,23 @@ extension ATCEngine {
             }
             if tunedFacility.role == "ctaf" {
                 let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+                if let spoken = pilotText, !spoken.isEmpty {
+                    let aptName = book.entries[tunedFacility.airport]?.name ?? tunedFacility.airport
+                    let grade = CTAFCallGrader.grade(
+                        spoken: spoken,
+                        airportName: aptName,
+                        airportIdent: tunedFacility.airport
+                    )
+                    ifrDirector.recordCTAFGrade(grade)
+                    if !grade.passed && coachMode != .checkride {
+                        appendLog(
+                            .coach,
+                            station: "CTAF COACH",
+                            text: "CTAF call \(grade.scorePct)% — missing: \(grade.missedElements.joined(separator: ", ")).",
+                            badge: "CTAF"
+                        )
+                    }
+                }
                 aiStatusLine = "\(tunedFacility.name) (\(freqStr)) · CTAF/UNICOM (No ATC)"
                 broadcastATCSync()
                 return false
