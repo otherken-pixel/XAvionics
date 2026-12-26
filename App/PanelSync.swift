@@ -139,6 +139,8 @@ final class PanelSync: ObservableObject {
             restart()
         }
     }
+    /// In-memory only: setup rerun must not overwrite a persisted Companion role if the app exits mid-assistant.
+    private(set) var isCompanionSuspendedForSetup = false
     /// Optional manual Master IP (or IP:port) when Bonjour discovery is blocked by router settings.
     @Published var manualMasterHost: String {
         didSet {
@@ -209,10 +211,34 @@ final class PanelSync: ObservableObject {
         if role == .master { restart() }
     }
 
-    /// Setup rerun must use local Bench / Connect sockets, so a saved Companion role is dropped until Pair or a skip-restore.
-    func leaveCompanionForLocalSetup() {
+    /// Setup rerun keeps the persisted Companion role and only suspends relay in memory.
+    /// Does not start a local X-Plane link; the caller stops the link after this returns.
+    func suspendCompanionForLocalSetup() {
         guard role == .companion else { return }
-        role = .solo
+        isCompanionSuspendedForSetup = true
+        stop()
+    }
+
+    func clearCompanionSetupSuspension() {
+        isCompanionSuspendedForSetup = false
+    }
+
+    /// The pilot chose Bench or Connect during a Companion rerun, so persist Solo.
+    func persistSoloAfterSuspendedCompanion() {
+        guard isCompanionSuspendedForSetup else { return }
+        isCompanionSuspendedForSetup = false
+        if role != .solo {
+            role = .solo
+        }
+    }
+
+    /// Setup finished without Bench, Connect, or Pair: resume the still-persisted Companion role.
+    func resumeSuspendedCompanionIfNeeded() {
+        guard isCompanionSuspendedForSetup else { return }
+        isCompanionSuspendedForSetup = false
+        if role == .companion {
+            restart()
+        }
     }
 
     func start(navigator: Navigator, link: XPlaneLink? = nil, atc: ATCEngine? = nil) {
@@ -234,11 +260,12 @@ final class PanelSync: ObservableObject {
     func restart() {
         let wasRelayed = link?.isCompanionRelayed == true
         stop()
-        let isComp = (role == .companion)
+        let isComp = (role == .companion) && !isCompanionSuspendedForSetup
         navigator?.isCompanionSlave = isComp
         configureLinkRelay(enabled: isComp)
         // stop() clears the relay flag, so leaving Companion must restart the local X-Plane link here.
-        if wasRelayed && !isComp {
+        // Setup rerun suspends Companion without starting local sockets.
+        if wasRelayed && !isComp && !isCompanionSuspendedForSetup {
             link?.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
         }
 

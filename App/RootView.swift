@@ -562,9 +562,12 @@ struct RootView: View {
             } else if !presenting, setup.shouldRestoreLiveAfterConnectionOnlyDismiss() {
                 setup.restoreLiveAfterConnectionOnly = false
                 _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
-                bench = false
-                navigator.release()
-                cockpit.resumeLink(host: host)
+                // An uninterrupted live session must keep GPS with the current navigator.
+                if !(link.isLive && !link.isBench) {
+                    bench = false
+                    navigator.release()
+                    cockpit.resumeLink(host: host)
+                }
             } else if !presenting {
                 setup.restoreLiveAfterConnectionOnly = false
                 _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
@@ -629,6 +632,7 @@ struct RootView: View {
         host = chosen
         setup.manualHost = chosen
         setup.noteLiveConnectionChosen()
+        cockpit.panelSync.persistSoloAfterSuspendedCompanion()
         navigator.release()
         link.beginUserDiscovery(host: chosen)
         CockpitHaptics.modeEngage()
@@ -656,6 +660,7 @@ struct RootView: View {
         setup.restoreBenchAfterConnectionOnlyScan = false
         setup.restoreLiveAfterConnectionOnly = false
         bench = true
+        cockpit.panelSync.persistSoloAfterSuspendedCompanion()
         navigator.release()
         link.start(host: host)
         CockpitHaptics.modeEngage()
@@ -668,6 +673,7 @@ struct RootView: View {
 
     private func pairCompanionFromSetup() {
         FirstTimeSetupStore.unlockLocalNetwork()
+        cockpit.panelSync.clearCompanionSetupSuspension()
         cockpit.startLocalNetworkServicesIfAllowed()
         cockpit.panelSync.role = .companion
         setup.choseCompanionPairing = true

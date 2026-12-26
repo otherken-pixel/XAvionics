@@ -103,7 +103,7 @@ final class Cockpit: ObservableObject {
 
     func stopLocalNetworkServicesForSetupRerun() {
         panelSyncRoleSuspendedForSetup = panelSync.role
-        panelSync.leaveCompanionForLocalSetup()
+        panelSync.suspendCompanionForLocalSetup()
         panelSync.stop()
         fmsBridge.stop()
         didStartPanelSync = false
@@ -120,13 +120,24 @@ final class Cockpit: ObservableObject {
         link.stop()
     }
 
-    /// If setup is skipped after a companion rerun, restore the previous Companion role.
-    /// Bench, Connect, and Pair keep the role chosen in the assistant.
+    /// If setup is skipped after a companion rerun, resume the still-persisted Companion role.
+    /// Bench and Connect persist Solo. Pair keeps Companion.
     func restorePanelSyncRoleAfterSetupIfNeeded() {
         defer { panelSyncRoleSuspendedForSetup = nil }
-        guard panelSyncRoleSuspendedForSetup == .companion else { return }
-        guard !setup.choseBench, !setup.choseLiveConnection, !setup.choseCompanionPairing else { return }
-        panelSync.role = .companion
+        if setup.choseBench || setup.choseLiveConnection {
+            panelSync.persistSoloAfterSuspendedCompanion()
+            return
+        }
+        if setup.choseCompanionPairing {
+            panelSync.clearCompanionSetupSuspension()
+            return
+        }
+        panelSync.resumeSuspendedCompanionIfNeeded()
+    }
+
+    func cancelSetupScanTimeout() {
+        setupScanTimeoutTask?.cancel()
+        setupScanTimeoutTask = nil
     }
 
     func resumeLink(host: String) {
@@ -264,6 +275,7 @@ struct AvionicsApp: App {
                 PilotProfileStore.shared.captureActiveProfileFromRuntime()
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }
+                cockpit.cancelSetupScanTimeout()
                 cockpit.navigator.release()
                 cockpit.link.stop()
             case .inactive:

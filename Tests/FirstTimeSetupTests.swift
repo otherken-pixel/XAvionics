@@ -254,14 +254,37 @@ final class FirstTimeSetupTests: XCTestCase {
         XCTAssertFalse(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
     }
 
-    func testLeavingCompanionForSetupUsesSoloRole() {
+    func testSuspendingCompanionForSetupKeepsPersistedRole() {
         UserDefaults.standard.set(PanelSync.Role.companion.rawValue, forKey: "panelSyncRole")
+        let link = XPlaneLink()
+        let navigator = Navigator()
         let sync = PanelSync()
+        sync.start(navigator: navigator, link: link)
         XCTAssertEqual(sync.role, .companion)
-        sync.leaveCompanionForLocalSetup()
+        link.isCompanionRelayed = true
+        sync.suspendCompanionForLocalSetup()
+        XCTAssertTrue(sync.isCompanionSuspendedForSetup)
+        XCTAssertEqual(sync.role, .companion)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "panelSyncRole"), PanelSync.Role.companion.rawValue)
+        XCTAssertFalse(link.isCompanionRelayed)
+        link.start(host: "")
+        XCTAssertFalse(link.isCompanionRelayed, "Suspended Companion must not block a later local start")
+        link.stop()
+        sync.persistSoloAfterSuspendedCompanion()
         XCTAssertEqual(sync.role, .solo)
         XCTAssertEqual(UserDefaults.standard.string(forKey: "panelSyncRole"), PanelSync.Role.solo.rawValue)
-        UserDefaults.standard.set(PanelSync.Role.solo.rawValue, forKey: "panelSyncRole")
+    }
+
+    func testInterruptedLiveRestoreRequiresAStoppedSession() {
+        let setup = FirstTimeSetupController()
+        setup.presentConnectionStep()
+        setup.restoreLiveAfterConnectionOnly = true
+        XCTAssertTrue(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
+        setup.noteScanStarted()
+        XCTAssertFalse(setup.choseBench)
+        setup.presentConnectionStep()
+        setup.restoreLiveAfterConnectionOnly = true
+        XCTAssertTrue(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
     }
 
     func testSceneActivationPreservesScanAndLiveSession() {
@@ -332,10 +355,14 @@ final class FirstTimeSetupTests: XCTestCase {
         let setup = FirstTimeSetupController()
         setup.choseLiveConnection = true
         setup.choseCompanionPairing = true
+        setup.choseBench = true
         setup.presentConnectionStep()
         XCTAssertFalse(setup.choseLiveConnection)
         XCTAssertFalse(setup.choseCompanionPairing)
+        XCTAssertFalse(setup.choseBench)
         XCTAssertFalse(setup.restoreBenchAfterConnectionOnlyScan)
+        setup.restoreLiveAfterConnectionOnly = true
+        XCTAssertTrue(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
     }
 
     func testSecondConnectionOnlyScanKeepsBenchRestore() {

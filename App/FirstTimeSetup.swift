@@ -319,6 +319,7 @@ final class FirstTimeSetupController: ObservableObject {
         scanStartedAt = nil
         choseLiveConnection = false
         choseCompanionPairing = false
+        choseBench = false
         restoreBenchAfterConnectionOnlyScan = false
         restoreLiveAfterConnectionOnly = false
     }
