@@ -446,6 +446,12 @@ final class IFRControllerDirector {
             obstacles: obstacleDatabaseOverride ?? ObstacleDatabase.Store.shared.database,
             elevationFtProvider: terrainElevationFtProvider
         )
+        let nearbyTraffic = TrafficAdvisoryEngine.nearbyAdvisories(
+            ownPosition: position,
+            ownHeadingTrue: hdgTrue,
+            ownAltFt: Double(altFt),
+            traffic: Array((link?.traffic ?? [:]).values)
+        )
 
         let positionState = IFRWorldSnapshot.PositionState(
             lat: lat, lon: lon, altFt: altFt, iasKt: iasKt, gsKt: gsKt,
@@ -513,6 +519,7 @@ final class IFRControllerDirector {
             dstTaxiways: dstTaxiways,
             currentARTCC: artccInfo,
             estimatedMVA: mvaEstimate,
+            nearbyTraffic: nearbyTraffic,
             allowedActions: allowed,
             activeFailures: failures,
             triggerReason: triggerReason
@@ -2608,7 +2615,12 @@ final class IFRControllerDirector {
             return IFRWorldSnapshot.FacilityFreq(
                 airport: ident,
                 role: role,
-                name: "\(ident) \(r.displayName)",
+                name: ATCSpeechFormatter.spokenFacilityName(
+                    airportIdent: ident,
+                    airportName: entry.name,
+                    role: role,
+                    radioLabel: r.label
+                ),
                 frequencyKhz: r.khz
             )
         }

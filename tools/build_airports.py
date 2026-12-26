@@ -15,6 +15,7 @@ import sys
 source = os.path.expanduser(sys.argv[1])
 target = os.path.join(os.path.dirname(__file__), "..", "App", "NavData", "airports.txt")
 runways_target = os.path.join(os.path.dirname(__file__), "..", "App", "NavData", "runways.txt")
+taxiways_target = os.path.join(os.path.dirname(__file__), "..", "App", "NavData", "taxiways.txt")
 CODES = {"50": "ATIS", "51": "UNICOM", "52": "CLNC", "53": "GND", "54": "TWR", "55": "APP", "56": "DEP",
          "1050": "ATIS", "1051": "UNICOM", "1052": "CLNC", "1053": "GND", "1054": "TWR",
          "1055": "APP", "1056": "DEP"}
@@ -22,6 +23,7 @@ SURFACES = {"1": "Asphalt", "2": "Concrete", "3": "Turf", "4": "Dirt", "5": "Gra
             "12": "Dry Lake", "13": "Water", "14": "Snow", "15": "Transparent"}
 airports = []
 runways_geo = []
+taxi_graphs = []
 current = None
 
 
@@ -56,6 +58,10 @@ def keep():
         if current["runways_geo"]:
             geo = ",".join(current["runways_geo"])
             runways_geo.append(f"{current['ident']}|{current['elev']}|{geo}")
+        if current["taxi_nodes"] and current["taxi_edges"]:
+            nodes_str = ",".join(current["taxi_nodes"])
+            edges_str = ",".join(current["taxi_edges"])
+            taxi_graphs.append(f"{current['ident']}|{nodes_str}|{edges_str}")
 
 
 with open(source, encoding="utf-8", errors="replace") as file:
@@ -70,7 +76,8 @@ with open(source, encoding="utf-8", errors="replace") as file:
             except ValueError:
                 elev = 0
             current = {"ident": f[4], "elev": elev, "name": " ".join(f[5:]).replace("|", " "),
-                       "radios": [], "runways": [], "runways_geo": [], "taxiways": {}}
+                       "radios": [], "runways": [], "runways_geo": [], "taxiways": {},
+                       "taxi_nodes": [], "taxi_edges": []}
         elif current and f[0] == "1302" and len(f) > 2 and f[1] == "icao_code":
             current["ident"] = f[2]
         elif current and f[0] == "100" and len(f) >= 20:
@@ -87,13 +94,27 @@ with open(source, encoding="utf-8", errors="replace") as file:
                 pass
         elif current and f[0] == "1202" and len(f) >= 6:
             # 1202 <start> <end> <dir> <taxiway_class|runway> <name...>
+            is_rwy = "1" if f[4].lower().startswith("runway") else "0"
+            one_way = "1" if f[3].lower() == "oneway" else "0"
+            raw_edge_name = " ".join(f[5:]).replace("|", " ").replace(",", " ").replace(":", " ").strip().upper()
             if f[4].lower().startswith("taxiway"):
-                twy = clean_taxiway_name(" ".join(f[5:]))
+                twy = clean_taxiway_name(raw_edge_name)
                 if twy:
                     current["taxiways"][twy] = current["taxiways"].get(twy, 0) + 1
-        elif current and f[0] == "1201" and len(f) >= 6:
-            # 1201 <lat> <lon> <usage> <id> <name...> (fallback when 1202 edges are unnamed)
-            if f[3].lower() in ("both", "init", "dest", "junc"):
+                    current["taxi_edges"].append(f"{f[1]}:{f[2]}:0:{twy}:{one_way}")
+                else:
+                    current["taxi_edges"].append(f"{f[1]}:{f[2]}:0::{one_way}")
+            elif is_rwy == "1":
+                current["taxi_edges"].append(f"{f[1]}:{f[2]}:1:{raw_edge_name}:{one_way}")
+        elif current and f[0] == "1201" and len(f) >= 5:
+            # 1201 <lat> <lon> <usage> <id> [name...]
+            try:
+                nlat, nlon = float(f[1]), float(f[2])
+                nid = int(f[4])
+                current["taxi_nodes"].append(f"{nid}:{nlat:.6f}:{nlon:.6f}")
+            except ValueError:
+                pass
+            if len(f) >= 6 and f[3].lower() in ("both", "init", "dest", "junc"):
                 twy = clean_taxiway_name(" ".join(f[5:]))
                 if twy and twy not in current["taxiways"]:
                     current["taxiways"][twy] = 1
@@ -111,5 +132,8 @@ with open(target, "w") as out:
     out.write("\n".join(airports) + "\n")
 with open(runways_target, "w") as out:
     out.write("\n".join(runways_geo) + "\n")
+with open(taxiways_target, "w") as out:
+    out.write("\n".join(taxi_graphs) + "\n")
 print(len(airports), "airports ->", target)
 print(len(runways_geo), "runway sets ->", runways_target)
+print(len(taxi_graphs), "taxi networks ->", taxiways_target)

@@ -651,7 +651,8 @@ extension ATCEngine {
         guard session == aiSession else { return }
         aiLastAudioData = nil
         guard !isListeningMic, !isStartingMic else { return }
-        let segs = response.clearanceSegments.isEmpty ? [response.spokenText] : response.clearanceSegments
+        let rawSegs = response.clearanceSegments.isEmpty ? [response.spokenText] : response.clearanceSegments
+        let segs = rawSegs.map { ATCSpeechFormatter.formatForSpeech($0) }
         CockpitAudio.shared.speakRadioSegments(
             segs,
             pitch: 1.0,
@@ -676,7 +677,8 @@ extension ATCEngine {
                 }
             }
             guard session == aiSession, !isListeningMic, !isStartingMic else { return }
-            CockpitAudio.shared.speakRadio(text, pitch: 1.0, rate: slower ? ControllerPace.slow.speechRate : controllerPace.speechRate)
+            let formatted = ATCSpeechFormatter.formatForSpeech(text)
+            CockpitAudio.shared.speakRadio(formatted, pitch: 1.0, rate: slower ? ControllerPace.slow.speechRate : controllerPace.speechRate)
         }
     }
 
@@ -848,8 +850,11 @@ extension ATCEngine {
     }
 
     private func playAmbientPartyLineChatter(flight: FiledIFRFlight) async {
+        // Never play ATC party-line chatter on CTAF/ATIS or when no active controller frequency is tuned
+        let role = activeIFRClearance.activeFacilityRole
+        guard role != "ctaf" && role != "atis" && activeIFRClearance.activeFacilityFreqKhz > 0 else { return }
         let session = aiSession
-        let trafficCount = link?.traffic.count ?? 0
+        let trafficList = Array((link?.traffic ?? [:]).values).filter(\.isThere)
         let station = activeIFRClearance.activeFacilityName
         let rwy = activeIFRClearance.clearedRunway
             ?? ifrDirector.runway(at: flight.destination, weather: ifrDirector.weather(at: flight.destination, values: link?.values ?? [:], variation: navigator?.variation ?? 0), book: book)
@@ -861,10 +866,22 @@ extension ATCEngine {
                 stationName: station,
                 airportIdent: flight.destination,
                 activeRunway: rwy,
-                trafficCount: trafficCount
+                trafficCount: trafficList.count
             )
         }
-        let spoken = line ?? Self.offlinePartyLineCallout(station: station, airport: flight.destination, runway: rwy)
+        let candidate = line ?? Self.groundedPartyLineCallout(
+            station: station,
+            role: role,
+            airport: flight.destination,
+            runway: rwy,
+            traffic: trafficList,
+            ownClearance: activeIFRClearance,
+            ownCallsign: tailNumber
+        )
+        // Guard: party-line chatter must NEVER address the pilot's callsign or contradict active runway/clearance (Spec Phase 5)
+        guard let spoken = Self.validatePartyLine(candidate, ownCallsign: tailNumber, ownClearance: activeIFRClearance) else {
+            return
+        }
         guard session == aiSession, !isListeningMic, !isStartingMic, !CockpitAudio.shared.isRadioSpeaking else { return }
 
         appendLog(.coach, station: "TRAFFIC · \(station)", text: spoken, badge: "PARTY-LINE")
@@ -877,26 +894,112 @@ extension ATCEngine {
                 pace: .brisk,
                 quality: .fast
             )
-            // The pilot may have started talking meanwhile.
             guard session == aiSession, !isListeningMic, !isStartingMic, !aiIsThinking else { return }
         }
         if let wav {
             CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.45, volume: 0.48, interrupt: false)
         } else {
-            CockpitAudio.shared.speakRadio(spoken, pitch: 0.94, rate: ControllerPace.brisk.speechRate, interrupt: false)
+            let formatted = ATCSpeechFormatter.formatForSpeech(spoken)
+            CockpitAudio.shared.speakRadio(formatted, pitch: 0.94, rate: ControllerPace.brisk.speechRate, interrupt: false)
         }
     }
 
-    private static func offlinePartyLineCallout(station: String, airport: String, runway: String) -> String {
-        let samples = [
-            "SkyWest 4218, turn left heading 240, descend and maintain 5,000.",
-            "Delta 1482, contact Center on 132.97, good day.",
-            "Bonanza 714 Kilo Bravo, traffic 11 o'clock, 4 miles, opposite direction, 6,500, Cirrus.",
-            "Citation 525 Lima Juliet, cleared direct \(airport), maintain 4,000 until established.",
-            runway.isEmpty ? "American 2041, reduce speed to 180 knots." : "American 2041, reduce speed to 180 knots, expect runway \(ReadbackItem.displayRunway(runway)).",
-            "Piper 819 Echo Golf, altimeter 29.92, climb and maintain 7,000."
-        ]
-        return samples.randomElement() ?? samples[0]
+    /// Generates a party-line transmission grounded in real traffic, current facility role, and active runway (Spec Phase 5).
+    static func groundedPartyLineCallout(
+        station: String,
+        role: String,
+        airport: String,
+        runway: String,
+        traffic: [Target],
+        ownClearance: ClearanceState,
+        ownCallsign: String
+    ) -> String {
+        let rwyDisplay = runway.isEmpty ? nil : ReadbackItem.displayRunway(runway)
+        let trafficAlt = traffic.first.map { max(2000, Int((($0.elevation * 3.28084) / 1000.0).rounded()) * 1000) }
+        // Pick an altitude separated by >= 1000 ft from the pilot's own assigned altitude so chatter never contradicts
+        let safeAlt: Int = {
+            let base = trafficAlt ?? 5000
+            if let own = ownClearance.assignedAltFt, abs(base - own) < 1000 {
+                return own + 2000
+            }
+            return base
+        }()
+        switch role {
+        case "ground":
+            return rwyDisplay.map { "SkyWest 4218, \(station), runway \($0), hold short of runway \($0)." }
+                ?? "SkyWest 4218, \(station), taxi to the ramp."
+        case "tower":
+            return rwyDisplay.map { "Delta 1482, \(station), runway \($0), traffic departing prior to your arrival." }
+                ?? "Delta 1482, \(station), report midfield downwind."
+        case "approach", "departure":
+            return rwyDisplay.map { "American 2041, \(station), reduce speed to 180 knots, expect runway \($0)." }
+                ?? "American 2041, \(station), maintain \(safeAlt)."
+        default:
+            return "Citation 525 Lima Juliet, \(station), maintain \(safeAlt)."
+        }
+    }
+
+    /// Rejects any party-line line that mentions the pilot's callsign or contradicts the pilot's active runway/clearance.
+    static func validatePartyLine(_ line: String, ownCallsign: String, ownClearance: ClearanceState) -> String? {
+        let low = line.lowercased().replacingOccurrences(of: "niner", with: "nine")
+        let upperCallsign = ownCallsign.uppercased()
+        let tailBody = upperCallsign.hasPrefix("N") ? String(upperCallsign.dropFirst()) : upperCallsign
+        let tailLow = tailBody.lowercased()
+        let last3 = String(tailBody.suffix(3))
+        let last3Low = last3.lowercased()
+
+        // Helper: expand letters to NATO phonetic while keeping digit runs intact (e.g. "224SR" -> "224 sierra romeo", "4SR" -> "4 sierra romeo")
+        func hybridPhonetic(_ s: String) -> String {
+            var out: [String] = []
+            var digitRun = ""
+            func flushDigits() {
+                if !digitRun.isEmpty { out.append(digitRun); digitRun = "" }
+            }
+            for ch in s.uppercased() {
+                if ch.isNumber {
+                    digitRun.append(ch)
+                } else {
+                    flushDigits()
+                    out.append(ATCEngine.phoneticDigits(String(ch)).lowercased())
+                }
+            }
+            flushDigits()
+            return out.joined(separator: " ").replacingOccurrences(of: "niner", with: "nine")
+        }
+
+        if !tailLow.isEmpty {
+            let fullPhonetic = ATCEngine.phoneticDigits(tailBody).lowercased().replacingOccurrences(of: "niner", with: "nine")
+            let last3Phonetic = ATCEngine.phoneticDigits(last3).lowercased().replacingOccurrences(of: "niner", with: "nine")
+            let hybridFull = hybridPhonetic(tailBody)
+            let hybridLast3 = hybridPhonetic(last3)
+
+            let forbidden = [
+                ownCallsign.lowercased(),
+                tailLow,
+                last3Low,
+                fullPhonetic,
+                last3Phonetic,
+                hybridFull,
+                hybridLast3
+            ].filter { $0.count >= 3 }
+
+            for pattern in forbidden where low.contains(pattern) {
+                return nil
+            }
+        }
+        // If pilot has a cleared runway, reject party-line naming a conflicting opposite runway
+        if let ownRwy = ownClearance.clearedRunway, !ownRwy.isEmpty {
+            let ownCanon = ReadbackItem.canonicalRunway(ownRwy)
+            let parsed = ATCEngine.parseAviationReadback(line)
+            for mentioned in parsed.runways where mentioned != ownCanon {
+                let ownNum = Double(ownCanon.prefix(2)) ?? 0
+                let menNum = Double(mentioned.prefix(2)) ?? 0
+                if ownNum > 0 && menNum > 0 && abs(IFRControllerDirector.headingDelta(from: ownNum * 10, to: menNum * 10)) > 90 {
+                    return nil
+                }
+            }
+        }
+        return line
     }
 
     private func fetchFreeFlightMetars(dep: String, dst: String) async {

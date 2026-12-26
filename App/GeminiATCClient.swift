@@ -243,6 +243,7 @@ struct IFRWorldSnapshot: Codable {
     let dstTaxiways: [String]
     let currentARTCC: ARTCCInfo
     let estimatedMVA: SafeAltitudeEstimate?
+    let nearbyTraffic: [TrafficAdvisoryTarget]
     let allowedActions: [AllowedATCAction]
     let activeFailures: [String]
     let triggerReason: String
@@ -614,10 +615,11 @@ actor GeminiATCClient {
             styleCue = "Speak concisely and professionally like an FAA air traffic controller on VHF radio:"
         }
 
+        let spokenForTTS = ATCSpeechFormatter.formatForSpeech(text)
         let body: [String: Any] = [
             "model": quality.modelName,
             "store": false,
-            "input": "\(styleCue) \(text)",
+            "input": "\(styleCue) \(spokenForTTS)",
             "response_format": [
                 "type": "audio",
                 "mime_type": "audio/wav",
