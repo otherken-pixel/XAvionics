@@ -52,6 +52,7 @@ python3 tools/build_obstacles.py path/to/DOF.CSV 300
 4. In X-Plane 12 → **Settings → Network**, leave UDP receive port at **`49000`** with incoming connections enabled. Leave Host blank in XAVIONICS for automatic `BECN` discovery (or enter `127.0.0.1` on the same Mac).
 5. Allow macOS/iPadOS **Local Network** access when prompted.
 6. On an iPad, automatic discovery needs Apple's multicast entitlement (`com.apple.developer.networking.multicast`), which Apple grants on request to a paid developer team. Without it, enter the X-Plane computer's IP address as the host.
+7. Open **Settings → Pilot's Guide** or the cockpit **?** button for the offline manual. Source chapters live in `docs/manual/`. A static web copy is `docs/manual/web/index.html`; regenerate it with `python3 tools/build_manual_web.py`.
 
 ## Panel packs (StoreKit 2)
 

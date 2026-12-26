@@ -53,6 +53,9 @@ struct RootView: View {
 
     @State private var showFirstLaunch = false
     @State private var showSettings = false
+    @State private var showPilotsGuide = false
+    @State private var pilotsGuideLink: ManualDeepLink?
+    @State private var pilotsGuideSearch = ""
     @State private var showStore = false
     @State private var showInstructor = false
     @State private var showScenarios = false
@@ -271,6 +274,15 @@ struct RootView: View {
                             onOpenScenarios: { showScenarios = true },
                             onOpenInstructor: { showInstructor = true },
                             onOpenSettings: { showSettings = true },
+                            onOpenHelp: {
+                                openPilotsGuide(
+                                    link: PilotsGuideContext.deepLink(
+                                        for: screen,
+                                        coverTab: CoverTab(rawValue: coverTabRaw),
+                                        postureIsCover: metrics.posture == .compactCover
+                                    )
+                                )
+                            },
                             onCollapseBar: { withAnimation(.easeInOut(duration: 0.18)) { trainerBarCollapsed = true } },
                             onOpenWindow: { openWindow(value: $0) }
                         )
@@ -407,6 +419,16 @@ struct RootView: View {
                                 .padding(6)
                         }
                         .accessibilityLabel("AI IFR ATC & Radio Coach")
+                        PilotsGuideHelpButton {
+                            openPilotsGuide(
+                                link: PilotsGuideContext.deepLink(
+                                    for: screen,
+                                    coverTab: CoverTab(rawValue: coverTabRaw),
+                                    postureIsCover: metrics.posture == .compactCover
+                                )
+                            )
+                            CockpitHaptics.softkeyTap()
+                        }
                         Button { showSettings = true; CockpitHaptics.softkeyTap() } label: {
                             Image(systemName: "gearshape.fill")
                                 .font(.body)
@@ -501,6 +523,9 @@ struct RootView: View {
             .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
             .aiATCConsentAlerts(atc: cockpit.atc)
         }
+        .fullScreenCover(isPresented: $showPilotsGuide) {
+            PilotsGuideView(initialLink: pilotsGuideLink, initialSearch: pilotsGuideSearch)
+        }
         .sheet(isPresented: $showStore) {
             AvionicsStoreView()
                 .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
@@ -512,6 +537,10 @@ struct RootView: View {
             }
             if !didCompleteOnboarding && host.isEmpty && !bench && session.discoveredHost == nil {
                 showFirstLaunch = true
+            }
+            let launch = PilotsGuideContext.launchRequest()
+            if launch.open {
+                openPilotsGuide(link: launch.link ?? PilotsGuideContext.deepLink(for: screen), search: launch.search ?? "")
             }
         }
         .onChange(of: screen) { _, new in
@@ -528,6 +557,12 @@ struct RootView: View {
             PilotProfileStore.shared.noteSplitOrFull(full ? "full" : "split")
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
+    }
+
+    private func openPilotsGuide(link: ManualDeepLink?, search: String = "") {
+        pilotsGuideLink = link
+        pilotsGuideSearch = search
+        showPilotsGuide = true
     }
 
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
@@ -828,6 +863,7 @@ private struct DockedTrainerTopBar: View {
     let onOpenScenarios: () -> Void
     let onOpenInstructor: () -> Void
     let onOpenSettings: () -> Void
+    let onOpenHelp: () -> Void
     let onCollapseBar: () -> Void
     let onOpenWindow: (Screen) -> Void
 
@@ -955,6 +991,11 @@ private struct DockedTrainerTopBar: View {
 
             InstructorToolbarButton(tracker: tracker) {
                 onOpenInstructor()
+                CockpitHaptics.softkeyTap()
+            }
+
+            PilotsGuideHelpButton {
+                onOpenHelp()
                 CockpitHaptics.softkeyTap()
             }
 
@@ -1128,6 +1169,7 @@ struct SettingsView: View {
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var showStore = false
+    @State private var showPilotsGuide = false
     @ObservedObject private var profileStore = PilotProfileStore.shared
     @ObservedObject private var profileSync = CloudProfileSyncEngine.shared
     @Environment(\.dismiss) private var dismiss
@@ -1148,6 +1190,17 @@ struct SettingsView: View {
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                 Form {
+                Section("Pilot's Guide") {
+                    Button {
+                        showPilotsGuide = true
+                        CockpitHaptics.softkeyTap()
+                    } label: {
+                        Label("Pilot's Guide", systemImage: "book.closed")
+                    }
+                    Text("Offline chapters, search, and the printable kneeboard PDF.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 PilotProfileSettingsSections(
                     store: profileStore,
                     sync: profileSync,
@@ -1533,6 +1586,9 @@ struct SettingsView: View {
                 AvionicsStoreView()
                     .environmentObject(entitlements)
                     .environmentObject(demoMode)
+            }
+            .fullScreenCover(isPresented: $showPilotsGuide) {
+                PilotsGuideView(initialLink: .quickStart)
             }
         }
     }

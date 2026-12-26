@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>XAVIONICS Pilot&#x27;s Guide</title>
+  <style>
+    :root {
+      --bg: #0b0d10;
+      --panel: #14181e;
+      --text: #e8edf2;
+      --muted: #9aa7b5;
+      --cyan: #00e5ff;
+      --line: #2a313a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      padding: 20px 24px;
+      border-bottom: 1px solid var(--line);
+      background: #07090c;
+    }
+    header h1 { margin: 0 0 6px; font-size: 22px; }
+    header p { margin: 0; color: var(--muted); }
+    .layout { display: grid; grid-template-columns: 240px 1fr; min-height: calc(100vh - 84px); }
+    nav {
+      padding: 18px;
+      border-right: 1px solid var(--line);
+      background: var(--panel);
+    }
+    nav a {
+      display: block;
+      color: var(--cyan);
+      text-decoration: none;
+      margin: 0 0 10px;
+    }
+    main { padding: 24px 32px 64px; max-width: 920px; }
+    article { margin-bottom: 48px; }
+    .kicker { color: var(--cyan); text-transform: uppercase; letter-spacing: 0.08em; font-size: 12px; }
+    h1, h2, h3 { line-height: 1.25; }
+    h2 { color: #fff; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+    code { background: #1c232c; padding: 1px 5px; border-radius: 4px; }
+    table { border-collapse: collapse; width: 100%; margin: 12px 0 20px; }
+    th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; }
+    th { background: #1a2129; }
+    blockquote {
+      margin: 12px 0;
+      padding: 8px 12px;
+      border-left: 3px solid var(--cyan);
+      color: var(--muted);
+    }
+    @media (max-width: 800px) {
+      .layout { grid-template-columns: 1fr; }
+      nav { border-right: 0; border-bottom: 1px solid var(--line); }
+    }
+    @media print {
+      nav { display: none; }
+      .layout { display: block; }
+      body { background: #fff; color: #111; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>XAVIONICS Pilot&#x27;s Guide</h1>
+    <p>Offline XAVIONICS manual generated from docs/manual. Not for flight.</p>
+  </header>
+  <div class="layout">
+    <nav>
+      <a href="#01-quick-start">Quick Start</a><a href="#02-garmin-panel-reference">Garmin Panel Reference</a><a href="#03-ai-atc-and-coaching">AI ATC and Coaching</a><a href="#04-panel-sync-and-duo">Panel Sync and Duo</a><a href="#05-troubleshooting">Troubleshooting</a><a href="#06-cheat-sheets-and-playbooks">Cheat Sheets and Playbooks</a>
+    </nav>
+    <main>
+      <article id="01-quick-start"><p class="kicker">Chapter 1</p><h1 id="quick-start">Quick Start</h1>
+<p>Get XAVIONICS flying in about five minutes. This chapter covers Bench Mode, X-Plane 12 UDP and BECN discovery, manual IP entry, the firewall and subnet checklist, and the iPad / Mac / iPhone Duo layout overview.</p>
+<blockquote>Not for flight, navigation, or logging training time. Not affiliated with Garmin, ForeFlight, Cirrus, or Laminar Research.</blockquote>
+<h2 id="five-minute-path">Five-minute path</h2>
+<ul>
+<li>Launch XAVIONICS on iPad, Mac (Designed for iPad), or iPhone Duo.</li>
+<li>If you want to practice with no simulator, turn on <strong>Bench Mode</strong> (Offline Flight Trainer).</li>
+<li>If you want live flight, start X-Plane 12, enable the network UDP port, then leave Host blank for <strong>BECN</strong> discovery or type the computer&#x27;s IP.</li>
+<li>Allow <strong>Local Network</strong> when the system prompt appears.</li>
+<li>Pick a panel: PFD, MFD, GTN 650Xi, Controls, GI 275, or a combined layout.</li>
+</ul>
+<p>The cockpit <strong>?</strong> button opens this guide at the chapter for the panel you are looking at. Settings also has <strong>Pilot&#x27;s Guide</strong>.</p>
+<h2 id="bench-mode">Bench Mode</h2>
+<p><strong>Bench Mode</strong> (Settings → Standalone Offline Flight Trainer) runs every instrument with no X-Plane connection:</p>
+<ul>
+<li>G500 TXi PFD with synthetic vision</li>
+<li>G500 TXi MFD (map, EIS, charts, terrain)</li>
+<li>Dual GTN 650Xi</li>
+<li>GFC 500 / GMC 507, PMA audio, GTX 345</li>
+<li>GI 275 standby</li>
+<li>22 IFR/VFR scenarios, live ATIS, virtual ATC, and readback coaching</li>
+</ul>
+<p>When X-Plane is disconnected, the cockpit also shows <strong>No X-Plane Connected — Practice Offline</strong>. Tap it to enter Bench Mode immediately.</p>
+<p>Turn Bench Mode off in Settings when you want to return to the live X-Plane flight plan.</p>
+<h2 id="x-plane-12-udp-and-becn-discovery">X-Plane 12 UDP and BECN discovery</h2>
+<p>XAVIONICS talks to X-Plane 12 over UDP. No plugin is required for basic flight data.</p>
+<p>In X-Plane 12:</p>
+<ul>
+<li>Open <strong>Settings → Network</strong>.</li>
+<li>Leave the UDP receive port at <strong>49000</strong>.</li>
+<li>Enable incoming connections.</li>
+</ul>
+<p>In XAVIONICS Settings → <strong>X-Plane 12 Host</strong>:</p>
+<ul>
+<li>Leave Host <strong>blank</strong> for automatic <strong>BECN</strong> discovery.</li>
+<li>X-Plane advertises itself on multicast <strong>239.255.1.1:49707</strong> with a <code>BECN</code> packet. XAVIONICS listens for that beacon and offers <strong>Use discovered X-Plane at …</strong>.</li>
+<li>On the same Mac, you can also type <strong>127.0.0.1</strong>.</li>
+</ul>
+<p>Automatic BECN discovery on a physical iPad needs Apple&#x27;s multicast entitlement. Without it, enter the X-Plane computer&#x27;s IP address.</p>
+<h2 id="manual-ip">Manual IP</h2>
+<p>Type the X-Plane computer address in Host, for example:</p>
+<ul>
+<li><code>127.0.0.1</code> when XAVIONICS and X-Plane run on the same Mac</li>
+<li><code>192.168.1.20</code> for another computer on the same LAN</li>
+<li><code>192.168.1.20:49000</code> if you need to include the UDP port</li>
+</ul>
+<p>If a companion iPad is paired, X-Plane telemetry routes through the Mac Master. The companion Host field is unused while Companion Mode is active.</p>
+<h2 id="firewall-and-subnet-checklist">Firewall and subnet checklist</h2>
+<p>Work through this list when BECN or UDP never connects:</p>
+<ul>
+<li>iPad / Mac and the X-Plane computer are on the <strong>same Wi-Fi subnet</strong> (same router, not a guest network).</li>
+<li>macOS or Windows firewall allows <strong>X-Plane</strong> and UDP <strong>49000</strong>.</li>
+<li>X-Plane Network settings still show UDP <strong>49000</strong> and incoming connections enabled.</li>
+<li>iPadOS / macOS <strong>Local Network</strong> permission is allowed for XAVIONICS.</li>
+<li>VPN, client isolation, or AP isolation is off.</li>
+<li>If multicast is blocked, skip BECN and enter the X-Plane IP manually.</li>
+</ul>
+<p>See the Troubleshooting chapter for the full decision tree.</p>
+<h2 id="ipad-layout">iPad layout</h2>
+<p>On iPad the default window is a single instrument (PFD on first launch unless you saved another screen). Use the screen switcher to open:</p>
+<ul>
+<li>Instruments: PFD, MFD, GI 275, GTN, 2 GTN, Controls, ATC Coach</li>
+<li>Layouts: PFD + MFD, PFD + GTN, Quad cockpit, Full panel</li>
+</ul>
+<p>Portrait PFD is used when the iPad is tall and narrow. Dual-concentric knobs, touch keypads, and the floating PTT button stay available.</p>
+<h2 id="mac-layout">Mac layout</h2>
+<p>On Mac (Designed for iPad) the default window is the <strong>2×2 Quad Cockpit</strong>:</p>
+<ul>
+<li>Top-left: G500 TXi PFD</li>
+<li>Top-right: G500 TXi MFD</li>
+<li>Bottom-left: Controls (GFC 500, PMA, radios, GTX 345)</li>
+<li>Bottom-right: GTN 650Xi</li>
+</ul>
+<p>You can also open standalone windows per screen. Keyboard shortcuts use <strong>Option</strong>. Hold <strong>Spacebar</strong> for default PTT.</p>
+<h2 id="iphone-duo-layout">iPhone Duo layout</h2>
+<p>On iPhone Duo:</p>
+<ul>
+<li>Unfolded default: <strong>Duo Stack (GTN + AP)</strong> unless you already saved a screen</li>
+<li><strong>Duo Split (PFD | MFD)</strong> uses the vertical hinge</li>
+<li>Cover / folded: compact GI 275, GFC, FPL, PFD, or MFD tabs</li>
+<li>Desk-stand flex pose can put PFD/MFD above GTN and the compact GFC 500</li>
+</ul>
+<p>Haptic detents, the floating PTT button, and PanelSync pairing all work on Duo. See Panel Sync &amp; Duo for pairing and cover-screen details.</p>
+<h2 id="where-to-go-next">Where to go next</h2>
+<ul>
+<li>Garmin Panel Reference — exact buttons, knobs, and annunciators</li>
+<li>AI ATC &amp; Coaching — optional Bring Your Own Key controllers</li>
+<li>Panel Sync &amp; Duo — Mac ↔ iPad ↔ Duo pairing</li>
+<li>Troubleshooting — BECN, Local Network, audio, keys, restore</li>
+<li>Cheat Sheets — one-page GFC 500, GTN Xi, GTX 345, and ATC readbacks</li>
+</ul></article><article id="02-garmin-panel-reference"><p class="kicker">Chapter 2</p><h1 id="garmin-panel-reference">Garmin Panel Reference</h1>
+<p>This chapter matches the XAVIONICS faceplates: G500 / G600 / G700 TXi style PFD and MFD, GTN 650Xi, GI 275 standby, GFC 500 / GMC 507, PMA audio, and GTX 345. Button names below are the labels drawn in the app.</p>
+<h2 id="g500-txi-pfd">G500 TXi PFD</h2>
+<p>The PFD is the primary flight display with optional synthetic vision (SVT), flight path marker, 3D runways, pathways, traffic, and obstacles.</p>
+<h3 id="dual-concentric-pfd-knob">Dual-concentric PFD knob</h3>
+<p>The PFD dual-concentric knob works like the TXi bezel knob:</p>
+<ul>
+<li><strong>Outer</strong> knob steps the Knob Function Indicator: <strong>HDG</strong>, <strong>ALT</strong>, <strong>VS</strong>, <strong>BARO</strong>, <strong>CRS</strong>, <strong>IAS</strong></li>
+<li><strong>Inner</strong> knob changes the selected value (heading bug, altitude, vertical speed, baro, course, or IAS bug)</li>
+<li>Outer coarse steps are 10° / 1000 ft / 0.10 inHg</li>
+<li>Push <strong>syncs</strong> the active function, or toggles <strong>STD BARO</strong> when BARO is selected</li>
+</ul>
+<p>Touch keypads are also available for HDG, CRS, ALT, BARO, and MIN.</p>
+<h3 id="pfd-cues-and-annunciators">PFD cues and annunciators</h3>
+<ul>
+<li>Airspeed tape with V-speed bugs, low-speed awareness, and barber pole</li>
+<li>Altitude tape, selected altitude box, altitude alerter, and minimums bug</li>
+<li>HSI: 360°, 120° arc, or HSI map; GPS / VLOC source; preview localizer in gray</li>
+<li>Flight director 1-cue or 2-cue</li>
+<li>GFC 500 flight mode annunciator: lateral and vertical modes, <strong>LVL</strong>, <strong>TRIM UP</strong> / <strong>TRIM DN</strong>, <strong>MINSPD</strong> / <strong>MAXSPD</strong></li>
+<li>Red-X failure flags when X-Plane reports a failed sensor</li>
+</ul>
+<h2 id="g500-txi-mfd">G500 TXi MFD</h2>
+<p>The MFD moving map includes NEXRAD, METAR flight-category dots, relative terrain, Smart Glide range ring, traffic, TOD/BOD, and airspace.</p>
+<p>Dedicated pages: Terrain / TAWS, EIS with Lean Assist, FliteCharts, Traffic, Weather, Checklists, Flight Plan, Nearest, and Waypoint Info.</p>
+<p>Terrain and NEXRAD overlays are mutually exclusive. Smart Glide can be started from the GTN <strong>D→</strong> hold.</p>
+<p>G600 TXi and G700 TXi pilots will recognize the same PFD/MFD split, HSI modes, and EIS workflow. XAVIONICS currently ships the SR22 G1 G500 TXi presentation.</p>
+<h2 id="gtn-650xi">GTN 650Xi</h2>
+<p>Two GTN 650Xi units can be shown. Unit <strong>#1</strong> is COM1/NAV1. Unit <strong>#2</strong> is COM2/NAV2 and toggles GPS ↔ VLOC2 independently.</p>
+<h3 id="bezel-keys">Bezel keys</h3>
+<ul>
+<li><strong>HOME</strong> — tap for the Home page; hold for Default Nav</li>
+<li><strong>D→</strong> — tap for Direct-To; hold 2 seconds for Smart Glide</li>
+<li><strong>VOL / SQ</strong> (top-left knob) — tap toggles COM open squelch or NAV ident; hold about 2 seconds to tune <strong>121.500</strong></li>
+</ul>
+<h3 id="dual-concentric-fms-knob">Dual-concentric FMS knob</h3>
+<p>The lower-right knob is dual-concentric with a 3-way push cycle:</p>
+<ul>
+<li><strong>PAGE</strong> — outer knob changes page groups; inner knob scrolls or sets map range</li>
+<li><strong>COM</strong> — outer MHz, inner kHz on COM standby</li>
+<li><strong>NAV</strong> — outer MHz, inner kHz on NAV standby</li>
+</ul>
+<p>Push cycles PAGE → COM STBY → NAV STBY → PAGE.</p>
+<h3 id="flight-plan-direct-to-obs">Flight plan, Direct-To, OBS</h3>
+<ul>
+<li>Build or edit the active flight plan from the Flight Plan page</li>
+<li>Direct-To accepts a waypoint ident, a plan waypoint, nearest, or a map tap</li>
+<li>OBS holds a selected course to the active waypoint</li>
+<li>Procedures: SIDs, STARs, approaches, holds, VNAV, and parallel track</li>
+<li>MSG / Preview / Activate / Store / Delete for ForeFlight or Connext imports</li>
+</ul>
+<p>Standby COM/NAV frequencies are cyan until flipped active.</p>
+<h2 id="gi-275-standby">GI 275 standby</h2>
+<p>The GI 275 is the round standby ADI / HSI.</p>
+<ul>
+<li>Four corner buttons: <strong>IAS</strong>, <strong>ALT</strong>, <strong>HDG</strong>, <strong>BARO</strong></li>
+<li>Dual-concentric lower-left knob adjusts the selected bug or baro</li>
+<li>Swipe up for the Page Menu: Messages, Backlight, Options, System, <strong>ESP</strong></li>
+<li>ADI and HSI pages</li>
+<li>Backup battery countdown (60 minutes) when aircraft power is lost</li>
+<li>Red / Yellow X flags on primary failure; auto-revert to ADI</li>
+</ul>
+<p>ESP enable/disable is also on the GI 275 Page Menu.</p>
+<h2 id="gfc-500-gmc-507">GFC 500 / GMC 507</h2>
+<p>The Controls screen shows <strong>GARMIN GFC 500 · GMC 507</strong>.</p>
+<h3 id="mode-keys">Mode keys</h3>
+<table><thead><tr><th>Key</th><th>Role</th></tr></thead><tbody>
+<tr><td><strong>HDG</strong></td><td>Heading hold</td></tr>
+<tr><td><strong>TRK</strong></td><td>Track hold (uses the HDG/TRK bug)</td></tr>
+<tr><td><strong>NAV</strong></td><td>Arm / capture GPS or VLOC course</td></tr>
+<tr><td><strong>APR</strong></td><td>Arm / capture approach, including glideslope</td></tr>
+<tr><td><strong>AP</strong></td><td>Engage / disengage autopilot servos</td></tr>
+<tr><td><strong>LVL</strong></td><td>Blue LVL — wings level and 0 FPM vertical speed</td></tr>
+<tr><td><strong>FD</strong></td><td>Flight director (ignored while AP servos are engaged)</td></tr>
+<tr><td><strong>YD</strong></td><td>Yaw damper</td></tr>
+<tr><td><strong>IAS</strong></td><td>Indicated airspeed hold</td></tr>
+<tr><td><strong>VNAV</strong></td><td>Couple GTN VNAV / ALTV</td></tr>
+<tr><td><strong>VS</strong></td><td>Vertical speed; initializes near current VS</td></tr>
+<tr><td><strong>ALT</strong></td><td>Altitude hold; selected altitude can arm a capture</td></tr>
+</tbody></table>
+<p>Green triangles mark active modes. White triangles mark armed modes.</p>
+<h3 id="knobs-and-pitch-wheel">Knobs and pitch wheel</h3>
+<ul>
+<li><strong>HDG / TRK</strong> dual-concentric: outer coarse 10°, inner 1°, <strong>PUSH SYNC</strong> to heading or track</li>
+<li><strong>ALT SEL</strong> dual-concentric: outer 1000 ft, inner 100 ft, <strong>PUSH SYNC</strong> to current altitude</li>
+<li>Pitch wheel: drag <strong>down</strong> for nose up, drag <strong>up</strong> for nose down; <strong>DN ▲</strong> / <strong>UP ▼</strong> buttons nudge pitch</li>
+</ul>
+<h3 id="yoke-strip">Yoke strip</h3>
+<ul>
+<li><strong>AP DISC (Yoke)</strong> — disconnect; hold 5 seconds to toggle <strong>ESP</strong></li>
+<li><strong>TO</strong> on the ground / <strong>GA</strong> in the air — go-around / takeoff pitch</li>
+<li><strong>CWS</strong> — control-wheel steering</li>
+<li><strong>PTT</strong> — tap to talk, tap again to send</li>
+<li><strong>ESP ON</strong> / <strong>ESP OFF</strong> — Electronic Stability and Protection</li>
+</ul>
+<p>LVL lights from the LVL annunciator (wings level + 0 FPM), not from altitude hold.</p>
+<h2 id="pma-audio-panel">PMA audio panel</h2>
+<p>The audio panel selects COM1 / COM2, NAV audio, and shows outer / middle / inner marker lights. Radio volume and squelch also live on the GTN VOL/SQ knob.</p>
+<h2 id="gtx-345-transponder">GTX 345 transponder</h2>
+<p>The GTX 345 faceplate uses octal squawk entry. Digits <strong>0–7</strong> only. <strong>8</strong> and <strong>9</strong> are never valid squawk digits.</p>
+<h3 id="digit-pad-and-function-keys">Digit pad and function keys</h3>
+<ul>
+<li>Digits <strong>0 1 2 3</strong> and <strong>4 5 6 7</strong></li>
+<li><strong>FUNC</strong> — open XPDR / TMR / ALT / SYS menus</li>
+<li><strong>CRSR</strong> — move the menu cursor</li>
+<li><strong>ENT</strong> — enter / confirm</li>
+<li><strong>START</strong> — start or stop the selected timer (<strong>START/STOP</strong>)</li>
+<li><strong>8▲</strong> / <strong>9▼</strong> — step FUNC menus when not entering a squawk; ignored as squawk digits during code entry</li>
+<li><strong>CLR</strong> — short press backspaces; at digit 1 cancels and keeps the last code; press-and-hold returns the cursor to digit 1</li>
+<li><strong>VFR</strong> — two-code toggle between <strong>1200</strong> and the previously entered code</li>
+<li><strong>IDNT</strong> — ident; <strong>IDENT</strong> annunciates for 18 seconds</li>
+</ul>
+<h3 id="modes">Modes</h3>
+<p>Pilot-selectable modes: <strong>OFF</strong>, <strong>SBY</strong>, <strong>ON</strong>, <strong>ALT</strong>.</p>
+<p><strong>GND</strong> is automatic. It is not a pilot key. On takeoff, SBY or GND becomes ALT. On landing, ALT becomes GND.</p>
+<p>The reply lamp <strong>R</strong> flashes with replies. Failure shows <strong>NO TX</strong> / <strong>FAIL</strong>.</p>
+<h2 id="dual-concentric-knob-summary">Dual-concentric knob summary</h2>
+<table><thead><tr><th>Panel</th><th>Outer</th><th>Inner</th><th>Push</th></tr></thead><tbody>
+<tr><td>G500 TXi PFD</td><td>HDG/ALT/VS/BARO/CRS/IAS function</td><td>Fine adjust</td><td>Sync or STD BARO</td></tr>
+<tr><td>GTN 650Xi</td><td>Page / MHz</td><td>Scroll, range, or kHz</td><td>PAGE → COM → NAV</td></tr>
+<tr><td>GMC 507 HDG/TRK</td><td>10°</td><td>1°</td><td>Sync heading or track</td></tr>
+<tr><td>GMC 507 ALT SEL</td><td>1000 ft</td><td>100 ft</td><td>Sync altitude</td></tr>
+<tr><td>GI 275</td><td>Coarse bug / baro</td><td>Fine bug / baro</td><td>Select or confirm field</td></tr>
+</tbody></table>
+<h2 id="paid-panel-slots">Paid panel slots</h2>
+<p>G1000 NXi, G3X Touch, Classic Six-Pack, Avidyne IFD, and Aspen EFD are reserved registry panels. Their interactive views ship later. Context help for those panels still opens this Garmin reference until dedicated chapters exist.</p></article><article id="03-ai-atc-and-coaching"><p class="kicker">Chapter 3</p><h1 id="ai-atc-and-coaching">AI ATC and Coaching</h1>
+<p>AI ATC is optional. Every avionics panel and the offline ATC trainer work with no API key. This chapter covers Bring Your Own Key (BYOK) providers, Hybrid PTT versus Realtime Voice, controller speech, iCloud Keychain storage, the App Store Guideline 5.1.2(i) disclosure, Free Flight, Scenarios, and Readback Coaching.</p>
+<p>XAVIONICS does not sell API credits and does not include purchase links. You paste a key you already have from the provider.</p>
+<h2 id="byok-providers">BYOK providers</h2>
+<p>Settings → <strong>AI ATC (Optional · Bring Your Own Key)</strong> lets you pick one controller provider:</p>
+<ul>
+<li><strong>Gemini</strong></li>
+<li><strong>Grok</strong></li>
+<li><strong>OpenAI</strong></li>
+<li><strong>Claude</strong></li>
+</ul>
+<p>Each provider has its own Keychain slot. Save, Test Key, and Remove Key act on the selected provider. Switching providers does not delete the other saved keys.</p>
+<p>If no key is set, Free Flight falls back to the offline IFR controller.</p>
+<h2 id="hybrid-ptt-vs-realtime-voice">Hybrid PTT vs Realtime Voice</h2>
+<p><strong>Hybrid PTT</strong> is the default path for every provider:</p>
+<ul>
+<li>Hold or tap <strong>PTT</strong> and speak, or type a radio call.</li>
+<li>On-device or provider transcription produces a pilot transcript.</li>
+<li>The selected provider returns a structured controller reply.</li>
+<li>The reply is validated, then spoken with the selected controller voice.</li>
+</ul>
+<p>Settings → <strong>Voice Mode</strong> offers:</p>
+<ul>
+<li><strong>Hybrid PTT</strong> — transcript, structured reply, then the selected controller voice</li>
+<li><strong>Realtime Voice</strong> — available for Gemini, Grok, and OpenAI</li>
+</ul>
+<p>Realtime Voice streams microphone audio only while PTT is held. If a live session fails, XAVIONICS falls back to Hybrid PTT. Claude is <strong>Hybrid PTT only (no API audio)</strong>.</p>
+<h2 id="controller-voice-tts">Controller voice (TTS)</h2>
+<p>When the controller reply is text, pick <strong>Controller Voice</strong>:</p>
+<ul>
+<li><strong>Apple On-Device (Free)</strong> — default, no extra key</li>
+<li><strong>Gemini TTS</strong> — uses the Gemini key</li>
+<li><strong>OpenAI TTS</strong> — uses the OpenAI key</li>
+<li><strong>Grok TTS</strong> — uses the Grok key</li>
+<li><strong>ElevenLabs (BYOK)</strong> — uses a separate ElevenLabs key</li>
+</ul>
+<p>ElevenLabs quality options:</p>
+<ul>
+<li><strong>Flash / Turbo (low latency)</strong></li>
+<li><strong>Quality (Multilingual v2)</strong></li>
+</ul>
+<p>If a paid TTS engine fails or has no key, speech falls back to Apple on-device voice. Optional <strong>VHF AM Radio Headset Filter</strong> band-limits controller audio to a 300–3 kHz headset sound with light static.</p>
+<h2 id="icloud-keychain-storage">iCloud Keychain storage</h2>
+<p>API keys are stored in the Keychain, never in UserDefaults. With the same Apple ID, iCloud Keychain syncs keys across Mac, iPad, and Duo.</p>
+<p>If the Keychain is unavailable, a key may last only until you quit (<strong>Until You Quit</strong>).</p>
+<p>PanelSync can send the active provider key, and the ElevenLabs key, to already paired devices over the encrypted pairing session. That share is explicit: <strong>Send Key to Connected PanelSync Devices</strong>.</p>
+<h2 id="app-store-guideline-5-1-2-i">App Store Guideline 5.1.2(i)</h2>
+<p>Before XAVIONICS sends data to a third-party AI provider, it asks for consent. The disclosure names the provider and what is sent:</p>
+<ul>
+<li>Pilot speech or transcript</li>
+<li>Current flight snapshot</li>
+<li>Aircraft callsign</li>
+</ul>
+<p>ElevenLabs consent is separate and covers controller text sent for speech synthesis.</p>
+<p>You can revoke consent later in Settings under <strong>Third-Party AI Consent</strong>. After revoke, that provider is not contacted until you allow it again.</p>
+<p>AI ATC remains optional. Panels and the offline trainer do not require consent or a key.</p>
+<h2 id="free-flight">Free Flight</h2>
+<p><strong>ATC Mode → AI IFR</strong> (Free Flight) files or continues an IFR or VFR flight with a live or Bench Mode aircraft:</p>
+<ul>
+<li>Set tail number and ATC aircraft type</li>
+<li>Open the ATC drawer or the ATC Coach screen</li>
+<li>Use yoke <strong>PTT</strong>, the floating PTT button, or hold Spacebar</li>
+<li>Optional party-line chatter, proactive handoffs, and deviation callouts</li>
+</ul>
+<p>The floating PTT button is on by default on iPad and Duo, and off by default on Mac.</p>
+<h2 id="scenarios">Scenarios</h2>
+<p><strong>ATC Mode → Scenarios</strong> and the scenario picker load scripted IFR/VFR flights for Bench Mode. Scenarios include clearances, handoffs, approaches, and radio drills. The offline trainer restores the live X-Plane plan when Bench Mode ends.</p>
+<h2 id="readback-coaching">Readback Coaching</h2>
+<p>The ATC Coach grades readbacks:</p>
+<ul>
+<li>Copy-by-ear masking for scratchpad practice</li>
+<li>Optional on-device voice mic readback check</li>
+<li>Controller speech pace</li>
+<li>Radio coach modes for training versus live-style calls</li>
+</ul>
+<p>Microphone and speech recognition are used only when you opt into voice readback or PTT. They are not used for panel flying.</p>
+<h2 id="test-a-key">Test a key</h2>
+<p><strong>Test Key</strong> checks the selected provider and reports success or a short error. Typical failures: missing key, consent not granted, HTTP 401/403, or no network. See Troubleshooting for the key-error tree.</p></article><article id="04-panel-sync-and-duo"><p class="kicker">Chapter 4</p><h1 id="panel-sync-and-duo">Panel Sync and Duo</h1>
+<p>XAVIONICS can run as one cockpit across Mac, iPad, and iPhone Duo. This chapter covers PanelSync pairing, cover and standby layouts, and the default panel each device opens.</p>
+<h2 id="panelsync-roles">PanelSync roles</h2>
+<p>Settings → <strong>Multi-Device Sync</strong>:</p>
+<ul>
+<li><strong>Off</strong> — this device talks to X-Plane or Bench Mode by itself</li>
+<li><strong>Master</strong> — usually the Mac; owns X-Plane, waypoint sequencing, and the pairing code</li>
+<li><strong>Companion</strong> — iPad or Duo; sends panel edits and receives telemetry from the Master</li>
+</ul>
+<p>The service is advertised as <code>_xavionics._tcp</code>. Pairing is encrypted and needs the Master&#x27;s code once.</p>
+<h2 id="pairing-steps">Pairing steps</h2>
+<ul>
+<li>Put both devices on the same Wi-Fi.</li>
+<li>On the Mac, set Sync Role to <strong>Master</strong>. Note the pairing code.</li>
+<li>On the iPad or Duo, set Sync Role to <strong>Companion</strong>.</li>
+<li>Enter the Mac pairing code. Optionally type the Mac IP if Bonjour discovery is blocked.</li>
+<li>Confirm Status shows a connected peer.</li>
+</ul>
+<p><strong>New Code</strong> on the Master disconnects currently paired devices.</p>
+<p>While Companion Mode is active, X-Plane telemetry and autopilot commands route through the Mac Master. The Mac remains the sequencing authority; the companion sends flight-plan edits.</p>
+<h2 id="what-stays-in-sync">What stays in sync</h2>
+<ul>
+<li>Flight plan, Direct-To origin, holds, OBS, VNAV</li>
+<li>Telemetry and GFC 500 state</li>
+<li>Transponder and radio edits</li>
+<li>ATC transcript items</li>
+<li>Optional active AI provider key and ElevenLabs key, when you tap Send Key</li>
+</ul>
+<p>Both devices need the same app version after a PanelSync protocol change.</p>
+<h2 id="cover-screen-and-standby-layouts">Cover screen and standby layouts</h2>
+<p>iPhone Duo folded / cover uses a compact tab strip:</p>
+<ul>
+<li><strong>GI 275</strong> standby</li>
+<li><strong>GFC</strong> compact autopilot</li>
+<li><strong>FPL</strong> flight plan</li>
+<li><strong>PFD</strong> portrait primary flight display</li>
+<li><strong>MFD</strong> compact map</li>
+</ul>
+<p>Unfolded Duo:</p>
+<ul>
+<li><strong>Duo Stack (GTN + AP)</strong> — default when no screen has been saved</li>
+<li><strong>Duo Split (PFD | MFD)</strong> — vertical hinge</li>
+<li>Flex tabletop / desk-stand — PFD and MFD above GTN and compact GFC 500 when Auto Desk-Stand Flex Pose is on</li>
+</ul>
+<p>GI 275 remains the standby instrument if a primary display fails or when the physical RealSimGear GFC 500 replaces the on-screen autopilot.</p>
+<h2 id="per-device-default-panel-on-open">Per-device default panel on open</h2>
+<p>Each device remembers <strong>This window shows</strong> (<code>screen</code>). Defaults when nothing is saved:</p>
+<ul>
+<li><strong>Mac</strong> — Quad cockpit</li>
+<li><strong>iPad</strong> — PFD</li>
+<li><strong>iPhone Duo unfolded</strong> — Duo Stack (GTN + AP)</li>
+<li><strong>iPhone Duo cover</strong> — last cover tab, GI 275 if none</li>
+</ul>
+<p>Change the default in Settings → This window shows, or with the cockpit screen switcher. Multi-window Mac can open a second screen without changing the main Quad.</p>
+<h2 id="local-network-permission">Local Network permission</h2>
+<p>PanelSync, BECN discovery, and Bonjour all need Local Network permission. If pairing never finds the Master, allow Local Network, confirm both devices share a subnet, then try the optional Mac IP field.</p>
+<h2 id="context-help">Context help</h2>
+<p>The cockpit <strong>?</strong> button on a Duo layout opens this chapter. Cover GI 275 or GFC tabs open the Garmin Panel Reference at that instrument.</p></article><article id="05-troubleshooting"><p class="kicker">Chapter 5</p><h1 id="troubleshooting">Troubleshooting</h1>
+<p>Use the decision tree in the Pilot&#x27;s Guide reader, or follow the branches below. Each branch ends with a concrete check.</p>
+<h2 id="x-plane-udp-becn-not-found">X-Plane UDP / BECN not found</h2>
+<p><strong>Start:</strong> Host is blank or discovery never offers a host.</p>
+<ul>
+<li>Is X-Plane 12 running with a flight loaded?</li>
+<li>No → start X-Plane and load an aircraft.</li>
+<li>Yes → continue.</li>
+<li>Are Settings → Network UDP port <strong>49000</strong> and incoming connections enabled?</li>
+<li>No → enable them, then retry discovery.</li>
+<li>Yes → continue.</li>
+<li>Did <strong>Use discovered X-Plane</strong> appear?</li>
+<li>Yes → tap it, confirm Connection shows LIVE.</li>
+<li>No → continue.</li>
+<li>Are both devices on the same subnet, with firewall UDP 49000 allowed?</li>
+<li>No → fix Wi-Fi / firewall, then retry BECN (<code>239.255.1.1:49707</code>).</li>
+<li>Yes → continue.</li>
+<li>Enter the X-Plane IP manually (<code>127.0.0.1</code> on the same Mac, or the LAN address). Add <code>:49000</code> if needed.</li>
+<li>If the iPad still cannot discover, multicast may be blocked or the multicast entitlement may be missing. Manual IP is the supported fallback.</li>
+</ul>
+<h2 id="local-network-permission-denied">Local Network permission denied</h2>
+<p><strong>Start:</strong> Discovery, PanelSync, or Bonjour fails immediately after launch or pairing.</p>
+<ul>
+<li>Open iPadOS / macOS Settings → Privacy → Local Network.</li>
+<li>Turn <strong>XAVIONICS</strong> on.</li>
+<li>Force-quit and relaunch XAVIONICS.</li>
+<li>Retry BECN discovery or PanelSync pairing.</li>
+<li>If the prompt never appears, toggle Local Network off and on, then relaunch.</li>
+<li>Guest Wi-Fi and client isolation still block local traffic even when permission is granted. Join the same primary SSID as the X-Plane computer.</li>
+</ul>
+<h2 id="no-audio-mic-or-vhf-radio-filter">No audio, mic, or VHF radio filter</h2>
+<p><strong>Start:</strong> PTT is silent, you hear no controller, or the headset filter seems wrong.</p>
+<ul>
+<li>Is Bench Mode or AI IFR active? Offline radio needs one of those, or a live X-Plane session with ATC enabled.</li>
+<li>Grant Microphone permission when asked. Voice readback also needs Speech Recognition if you opted in.</li>
+<li>Confirm the device is not muted and the correct output (speaker, headset, Bluetooth) is selected.</li>
+<li>Settings → <strong>VHF AM Radio Headset Filter</strong>:</li>
+<li>On — 300–3 kHz band-limit plus light static</li>
+<li>Off — full-range controller audio</li>
+<li>If Hybrid TTS fails, Apple on-device speech should still talk. Check the selected Controller Voice and keys.</li>
+<li>Hold PTT, speak, release or tap again to send. A stuck mic is cancelled if PTT is released during startup.</li>
+<li>Mac default PTT is hold <strong>Spacebar</strong>. Confirm the binding in Keyboard Shortcuts.</li>
+</ul>
+<h2 id="ai-atc-api-key-errors">AI ATC API key errors</h2>
+<p><strong>Start:</strong> Test Key fails, Free Flight stays on offline fallback, or consent blocks the provider.</p>
+<ul>
+<li>Is a key saved for the <strong>selected</strong> provider (Gemini, Grok, OpenAI, or Claude)?</li>
+<li>No → paste the key, tap Save. Keys stay in the Keychain.</li>
+<li>Yes → continue.</li>
+<li>Has <strong>Third-Party AI Consent</strong> been granted for that provider?</li>
+<li>No → allow the 5.1.2(i) prompt, or the request is refused.</li>
+<li>Yes → continue.</li>
+<li>Tap <strong>Test Key</strong>. Read the status line:</li>
+<li>HTTP 401 / 403 — key rejected; paste a current key</li>
+<li>Missing key — Save did not stick; check Keychain / Until You Quit</li>
+<li>Consent required — grant consent</li>
+<li>Network error — check internet; panels still work offline</li>
+<li>For ElevenLabs voice, save the ElevenLabs key and grant ElevenLabs consent separately.</li>
+<li>Realtime Voice needs the selected Gemini, Grok, or OpenAI key, consent, and a working network. Failure falls back to Hybrid PTT. Claude stays on Hybrid PTT.</li>
+<li>Remove Key and Save again if a truncated paste is suspected.</li>
+</ul>
+<p>XAVIONICS never displays a full saved key and never includes billing links.</p>
+<h2 id="storekit-restore-purchases">StoreKit restore purchases</h2>
+<p><strong>Start:</strong> A panel pack should be owned, but the panel stays locked, or Restore seems to do nothing.</p>
+<ul>
+<li>Sign in with the Apple ID that bought the pack. Family Sharing applies to these non-consumables.</li>
+<li>If Settings shows <strong>Avionics Store</strong>, open it. Otherwise the store UI is still in Coming Soon preview; Restore remains available when the store flag is on.</li>
+<li>Tap <strong>Restore Purchases</strong>. StoreKit syncs with the App Store (<code>AppStore.sync()</code>).</li>
+<li>Wait for the restore to finish, then reopen the screen picker.</li>
+<li>If restore fails: check network, confirm the Apple ID, then try again. Demo mode can preview a locked panel without a purchase.</li>
+<li>The free SR22 suite (PFD, MFD, GTN 650Xi, GFC 500, GTX 345, GI 275, PMA audio) stays unlocked with no purchase.</li>
+</ul>
+<p>Paid panel views ship later. Restore still records ownership for when those views arrive.</p>
+<h2 id="still-stuck">Still stuck</h2>
+<p>Open the Pilot&#x27;s Guide, search for the symptom (<code>BECN</code>, <code>squawk</code>, <code>Local Network</code>, <code>ElevenLabs</code>), or use the cockpit <strong>?</strong> button on the failing screen.</p></article><article id="06-cheat-sheets-and-playbooks"><p class="kicker">Chapter 6</p><h1 id="cheat-sheets-and-playbooks">Cheat Sheets and Playbooks</h1>
+<p>One-page IFR/VFR reminders for the XAVIONICS faceplates. Print the kneeboard PDF from the Pilot&#x27;s Guide share button.</p>
+<h2 id="gfc-500-mode-transitions">GFC 500 mode transitions</h2>
+<p><strong>Climb / cruise</strong></p>
+<ul>
+<li>Set HDG or TRK bug. PUSH SYNC if needed.</li>
+<li>Set ALT SEL.</li>
+<li>Press <strong>FD</strong>, then <strong>AP</strong>.</li>
+<li>Press <strong>HDG</strong> or <strong>NAV</strong>.</li>
+<li>Press <strong>IAS</strong> or <strong>VS</strong> for the climb, then <strong>ALT</strong> to capture.</li>
+</ul>
+<p><strong>NAV intercept</strong></p>
+<ul>
+<li>Confirm GTN CDI source (GPS or VLOC).</li>
+<li>Arm <strong>NAV</strong>. White triangle = armed; green = captured.</li>
+</ul>
+<p><strong>Approach</strong></p>
+<ul>
+<li>Load and activate the approach on the GTN.</li>
+<li>Tune VLOC / needles as required.</li>
+<li>Arm <strong>APR</strong>. Glideslope arms with the approach.</li>
+<li><strong>GA</strong> (or <strong>TO</strong> on the ground) for missed approach / go-around.</li>
+</ul>
+<p><strong>Upset recovery aid</strong></p>
+<ul>
+<li><strong>LVL</strong> — wings level, 0 FPM</li>
+<li><strong>AP DISC</strong> — hand fly</li>
+<li>Hold <strong>AP DISC</strong> 5 seconds to toggle ESP</li>
+<li><strong>ESP ON</strong> assists near envelope limits</li>
+</ul>
+<p><strong>Pitch</strong></p>
+<ul>
+<li>Wheel down = nose up; wheel up = nose down</li>
+<li><strong>VS</strong> holds vertical speed; <strong>IAS</strong> holds airspeed; <strong>VNAV</strong> couples GTN path</li>
+</ul>
+<h2 id="gtn-xi-flight-plan-direct-to-obs">GTN Xi flight plan, Direct-To, OBS</h2>
+<p><strong>Flight plan</strong></p>
+<ul>
+<li>HOME → Flight Plan</li>
+<li>Add waypoints in order</li>
+<li>Load procedure from PROC if needed</li>
+<li>Activate the desired leg</li>
+</ul>
+<p><strong>Direct-To</strong></p>
+<ul>
+<li>Tap <strong>D→</strong></li>
+<li>Enter ident, or pick FPL / nearest / recent</li>
+<li>Confirm course, then Direct-To</li>
+<li>Hold <strong>D→</strong> 2 seconds for Smart Glide</li>
+</ul>
+<p><strong>OBS</strong></p>
+<ul>
+<li>Activate OBS on the GTN or PFD</li>
+<li>Set CRS with the PFD knob or keypad</li>
+<li>Fly the selected course to or from the waypoint</li>
+<li>Suspend / unsuspend sequencing as required (Option+U on Mac)</li>
+</ul>
+<p><strong>Radios</strong></p>
+<ul>
+<li>Push the FMS knob to COM or NAV</li>
+<li>Outer MHz, inner kHz</li>
+<li>Flip-flop to make standby active</li>
+<li>Hold VOL/SQ for 121.500</li>
+</ul>
+<h2 id="gtx-345-squawk-and-ident">GTX 345 squawk and IDENT</h2>
+<ul>
+<li>Select <strong>ALT</strong> in flight (SBY on the ground if required)</li>
+<li>Enter four octal digits <strong>0–7</strong></li>
+<li>If ATC says &quot;squawk VFR&quot;, tap <strong>VFR</strong> for 1200; tap again to restore the previous code</li>
+<li><strong>IDNT</strong> when asked to ident; IDENT shows for 18 seconds</li>
+<li><strong>CLR</strong> short = backspace; hold = restart at digit 1</li>
+<li>Do not enter 8 or 9. Those keys step FUNC menus only when you are not typing a code</li>
+</ul>
+<p>Emergency codes (simulator practice): 7500, 7600, 7700.</p>
+<h2 id="common-atc-readback-templates">Common ATC readback templates</h2>
+<p>Use your callsign. Read back the parts ATC needs confirmed.</p>
+<p><strong>IFR clearance</strong></p>
+<blockquote>Cleared to [destination] via [route], climb and maintain [altitude], departure frequency [freq], squawk [code]. [Callsign]</blockquote>
+<p><strong>Taxi</strong></p>
+<blockquote>Runway [rw], taxi via [route], [Callsign]</blockquote>
+<p><strong>Takeoff / departure</strong></p>
+<blockquote>Runway [rw], cleared for takeoff, [Callsign]</blockquote>
+<blockquote>Contact departure [freq], [Callsign]</blockquote>
+<p><strong>Altitude / heading / speed</strong></p>
+<blockquote>Climb / descend and maintain [altitude], [Callsign]</blockquote>
+<blockquote>Turn left / right heading [hdg], [Callsign]</blockquote>
+<blockquote>Reduce / increase speed [ias], [Callsign]</blockquote>
+<p><strong>Approach</strong></p>
+<blockquote>Cleared [approach] runway [rw], [Callsign]</blockquote>
+<blockquote>Established, [Callsign]</blockquote>
+<p><strong>VFR</strong></p>
+<blockquote>[Callsign], [position], [altitude], landing / inbound with [ATIS]</blockquote>
+<blockquote>Squawk [code], [Callsign]</blockquote>
+<p><strong>Hold / unable</strong></p>
+<blockquote>Hold [fix] as published, [Callsign]</blockquote>
+<blockquote>Unable, [reason], [Callsign]</blockquote>
+<p>PTT: tap yoke <strong>PTT</strong> or the floating button; on Mac hold Spacebar. Hybrid PTT sends when you finish the call. Keep readbacks short: callsign, clearance limit, altitude, heading, squawk, frequency.</p>
+<h2 id="kneeboard">Kneeboard</h2>
+<p>The in-app Pilot&#x27;s Guide can share or print <strong>XAVIONICS-Kneeboard-QuickRef.pdf</strong>: X-Plane UDP setup, GFC 500 / GTN Xi / GTX 345 controls, and ATC PTT.</p></article>
+    </main>
+  </div>
+</body>
+</html>
