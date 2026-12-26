@@ -97,16 +97,24 @@ final class Cockpit: ObservableObject {
         fmsBridge.stop()
         didStartPanelSync = false
         didStartFMSBridge = false
-        if link.isBeaconListening {
-            link.stop()
-        }
+        link.isCompanionRelayed = false
+        link.onCompanionPress = nil
+        link.onCompanionSet = nil
+        link.onCompanionLevel = nil
+        link.onCompanionNudge = nil
+        link.onCompanionToggleTrack = nil
+        link.onCompanionToggleESP = nil
+        link.onCompanionSetESPInterrupted = nil
+        link.onCompanionToggleVFR = nil
+        link.stop()
     }
 
     func resumeLink(host: String) {
-        if FirstTimeSetupStore.shouldPresentSetup() || setup.isPresenting {
+        let setupActive = FirstTimeSetupStore.shouldPresentSetup() || setup.isPresenting
+        if setupActive {
             CockpitAudio.shared.setupMuted = setup.step != .aiATC && !setup.connectionOnly
             if FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(
-                setupPresenting: setup.isPresenting || FirstTimeSetupStore.shouldPresentSetup(),
+                setupPresenting: setupActive,
                 isScanning: setup.isScanning,
                 beaconListening: link.isBeaconListening,
                 isLive: link.isLive,
@@ -122,14 +130,27 @@ final class Cockpit: ObservableObject {
             }
         }
         startLocalNetworkServicesIfAllowed()
-        if setup.isPresenting,
-           !setup.choseLiveConnection,
-           !setup.choseCompanionPairing,
-           !setup.isScanning,
-           !link.isBeaconListening,
-           !(link.isLive && !link.isBench) {
-            if !link.isBench { link.startBenchPreview() }
-            return
+        if setupActive {
+            if setup.choseCompanionPairing {
+                return
+            }
+            if setup.choseLiveConnection {
+                let chosen = setup.chosenHost.isEmpty ? host : setup.chosenHost
+                link.resume(host: chosen)
+                return
+            }
+            if setup.isScanning {
+                if !link.isBeaconListening {
+                    link.beginUserDiscovery(host: setup.manualHost)
+                }
+                return
+            }
+            if !setup.choseBench,
+               !link.isBeaconListening,
+               !(link.isLive && !link.isBench) {
+                if !link.isBench { link.startBenchPreview() }
+                return
+            }
         }
         link.resume(host: host)
     }

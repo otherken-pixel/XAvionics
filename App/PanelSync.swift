@@ -226,10 +226,15 @@ final class PanelSync: ObservableObject {
     }
 
     func restart() {
+        let wasRelayed = link?.isCompanionRelayed == true
         stop()
         let isComp = (role == .companion)
         navigator?.isCompanionSlave = isComp
         configureLinkRelay(enabled: isComp)
+        // stop() clears the relay flag, so leaving Companion must restart the local X-Plane link here.
+        if wasRelayed && !isComp {
+            link?.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
+        }
 
         switch role {
         case .solo:
@@ -258,6 +263,21 @@ final class PanelSync: ObservableObject {
         lastTelemetrySnapshot = nil
         lastNavSnapshot = nil
         status = "Off"
+        clearCompanionRelay()
+    }
+
+    /// Companion relay blocks `link.start`, so stopping sync must return the link to local Bench / Connect.
+    private func clearCompanionRelay() {
+        guard let link else { return }
+        link.isCompanionRelayed = false
+        link.onCompanionPress = nil
+        link.onCompanionSet = nil
+        link.onCompanionLevel = nil
+        link.onCompanionNudge = nil
+        link.onCompanionToggleTrack = nil
+        link.onCompanionToggleESP = nil
+        link.onCompanionSetESPInterrupted = nil
+        link.onCompanionToggleVFR = nil
     }
 
     private func configureLinkRelay(enabled: Bool) {

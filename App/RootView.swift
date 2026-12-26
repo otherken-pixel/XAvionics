@@ -552,10 +552,13 @@ struct RootView: View {
         }
         .onChange(of: setup.isPresenting) { _, presenting in
             CockpitAudio.shared.setupMuted = presenting && !setup.connectionOnly && setup.step != .aiATC
-            if !presenting, setup.consumeBenchRestoreAfterConnectionOnlyScan(), !setup.choseLiveConnection {
+            if !presenting, setup.shouldRestoreBenchAfterConnectionOnlyDismiss() {
+                _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
                 bench = true
                 navigator.release()
                 link.start(host: host)
+            } else if !presenting {
+                _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
             }
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
@@ -577,13 +580,12 @@ struct RootView: View {
     private func beginSetupScan() {
         FirstTimeSetupStore.unlockLocalNetwork()
         cockpit.startLocalNetworkServicesIfAllowed()
-        if setup.connectionOnly {
-            setup.restoreBenchAfterConnectionOnlyScan = bench || (link.isBench && !link.isBenchPreview)
-        }
+        setup.rememberBenchRestoreIfNeeded(
+            persistedBench: bench,
+            liveBenchSession: link.isBench && !link.isBenchPreview
+        )
         bench = false
-        setup.choseBench = false
-        setup.isScanning = true
-        setup.scanStartedAt = Date()
+        setup.noteScanStarted()
         let generation = setup.nextScanGeneration()
         if link.isBenchPreview || link.isBench {
             link.stop()
@@ -593,6 +595,7 @@ struct RootView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(FirstTimeSetupStore.discoveryTimeout * 1_000_000_000))
             guard setup.scanGeneration == generation else { return }
+            setup.noteScanTimedOut()
             setup.objectWillChange.send()
             restoreBenchPreviewIfNeeded()
         }
@@ -606,8 +609,7 @@ struct RootView: View {
         bench = false
         host = chosen
         setup.manualHost = chosen
-        setup.choseLiveConnection = true
-        setup.choseBench = false
+        setup.noteLiveConnectionChosen()
         navigator.release()
         link.beginUserDiscovery(host: chosen)
         CockpitHaptics.modeEngage()
@@ -630,6 +632,9 @@ struct RootView: View {
     private func startBenchFromSetup() {
         setup.choseBench = true
         setup.choseLiveConnection = false
+        setup.choseCompanionPairing = false
+        setup.isScanning = false
+        setup.restoreBenchAfterConnectionOnlyScan = false
         bench = true
         navigator.release()
         link.start(host: host)
@@ -646,6 +651,9 @@ struct RootView: View {
         cockpit.startLocalNetworkServicesIfAllowed()
         cockpit.panelSync.role = .companion
         setup.choseCompanionPairing = true
+        setup.choseLiveConnection = false
+        setup.isScanning = false
+        setup.restoreBenchAfterConnectionOnlyScan = false
         CockpitHaptics.modeEngage()
         if setup.connectionOnly {
             setup.dismissConnectionOnly()
@@ -700,10 +708,7 @@ struct RootView: View {
 
     private func alreadyConnected(to host: String) -> Bool {
         guard link.isLive, !link.isBench else { return false }
-        let endpoint = link.session.connectedEndpoint
-        let chosen = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !chosen.isEmpty else { return false }
-        return endpoint == chosen || endpoint.hasPrefix(chosen + ":") || endpoint.hasPrefix(chosen)
+        return FirstTimeSetupStore.hostsMatch(endpoint: link.session.connectedEndpoint, chosen: host)
     }
 
     private func refreshConnectTipEligibility() {

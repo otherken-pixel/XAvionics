@@ -59,7 +59,8 @@ enum FirstTimeSetupStore {
         onRerun?()
     }
 
-    /// Scene reactivation must not cancel an in-progress scan or an already-live X-Plane session.
+    /// Scene reactivation must not cancel a beacon that is still listening or an already-live X-Plane session.
+    /// `isScanning` is UI state and can stay true after timeout or Connect, so it is not proof the link is running.
     static func shouldPreserveLinkOnSceneActivation(
         setupPresenting: Bool,
         isScanning: Bool,
@@ -68,9 +69,19 @@ enum FirstTimeSetupStore {
         isBench: Bool
     ) -> Bool {
         guard setupPresenting else { return false }
-        if isScanning || beaconListening { return true }
+        _ = isScanning
+        if beaconListening { return true }
         if isLive && !isBench { return true }
         return false
+    }
+
+    /// Exact host match after stripping an optional `:port`. Prefix matches such as
+    /// `192.168.1.2` against `192.168.1.20:49000` must not count as the same computer.
+    static func hostsMatch(endpoint: String, chosen: String) -> Bool {
+        let endpointHost = XPlaneLink.parseHostPort(endpoint).host
+        let chosenHost = XPlaneLink.parseHostPort(chosen).host
+        guard !chosenHost.isEmpty, !endpointHost.isEmpty else { return false }
+        return endpointHost.caseInsensitiveCompare(chosenHost) == .orderedSame
     }
 
     static func recordLaunch(defaults: UserDefaults = .standard) {
@@ -299,6 +310,43 @@ final class FirstTimeSetupController: ObservableObject {
         isPresenting = true
         pairingExpanded = false
         isScanning = false
+        scanStartedAt = nil
+        choseLiveConnection = false
+        choseCompanionPairing = false
+        restoreBenchAfterConnectionOnlyScan = false
+    }
+
+    /// A fresh Scan must not inherit an earlier Connect or Pair from this card.
+    func noteScanStarted() {
+        choseLiveConnection = false
+        choseCompanionPairing = false
+        choseBench = false
+        isScanning = true
+        scanStartedAt = Date()
+    }
+
+    func noteScanTimedOut() {
+        isScanning = false
+    }
+
+    func noteLiveConnectionChosen() {
+        choseLiveConnection = true
+        choseCompanionPairing = false
+        choseBench = false
+        isScanning = false
+        restoreBenchAfterConnectionOnlyScan = false
+    }
+
+    /// Remember Bench Mode across repeated connection-only scans until the card is dismissed or a live choice is made.
+    func rememberBenchRestoreIfNeeded(persistedBench: Bool, liveBenchSession: Bool) {
+        guard connectionOnly else { return }
+        if persistedBench || liveBenchSession {
+            restoreBenchAfterConnectionOnlyScan = true
+        }
+    }
+
+    func shouldRestoreBenchAfterConnectionOnlyDismiss() -> Bool {
+        restoreBenchAfterConnectionOnlyScan && !choseLiveConnection && !choseCompanionPairing
     }
 
     func presentFullAssistant(device: DeviceClass) {

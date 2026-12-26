@@ -244,6 +244,31 @@ final class FirstTimeSetupTests: XCTestCase {
                 isBench: true
             )
         )
+        XCTAssertFalse(
+            FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(
+                setupPresenting: true,
+                isScanning: true,
+                beaconListening: false,
+                isLive: false,
+                isBench: false
+            ),
+            "A stale scan flag must not preserve a link that backgrounding already stopped"
+        )
+    }
+
+    func testScanTimeoutAndConnectClearScanningFlag() {
+        let setup = FirstTimeSetupController()
+        setup.presentIfNeeded(device: .iPad)
+        setup.noteScanStarted()
+        XCTAssertTrue(setup.isScanning)
+        setup.noteScanTimedOut()
+        XCTAssertFalse(setup.isScanning)
+        XCTAssertNotNil(setup.scanStartedAt)
+
+        setup.noteScanStarted()
+        setup.noteLiveConnectionChosen()
+        XCTAssertFalse(setup.isScanning)
+        XCTAssertTrue(setup.choseLiveConnection)
     }
 
     func testConnectionOnlyScanRemembersBenchRestore() {
@@ -253,6 +278,62 @@ final class FirstTimeSetupTests: XCTestCase {
         setup.dismissConnectionOnly()
         XCTAssertTrue(setup.consumeBenchRestoreAfterConnectionOnlyScan())
         XCTAssertFalse(setup.consumeBenchRestoreAfterConnectionOnlyScan())
+    }
+
+    func testConnectionOnlyCardResetsEarlierConnectAndPairChoices() {
+        let setup = FirstTimeSetupController()
+        setup.choseLiveConnection = true
+        setup.choseCompanionPairing = true
+        setup.presentConnectionStep()
+        XCTAssertFalse(setup.choseLiveConnection)
+        XCTAssertFalse(setup.choseCompanionPairing)
+        XCTAssertFalse(setup.restoreBenchAfterConnectionOnlyScan)
+    }
+
+    func testSecondConnectionOnlyScanKeepsBenchRestore() {
+        let setup = FirstTimeSetupController()
+        setup.presentConnectionStep()
+        setup.rememberBenchRestoreIfNeeded(persistedBench: true, liveBenchSession: false)
+        XCTAssertTrue(setup.restoreBenchAfterConnectionOnlyScan)
+
+        setup.noteScanStarted()
+        setup.noteScanTimedOut()
+        setup.rememberBenchRestoreIfNeeded(persistedBench: false, liveBenchSession: false)
+        XCTAssertTrue(
+            setup.restoreBenchAfterConnectionOnlyScan,
+            "A second Scan must keep the original Bench restore until dismiss or Connect"
+        )
+        XCTAssertTrue(setup.shouldRestoreBenchAfterConnectionOnlyDismiss())
+    }
+
+    func testPairingAfterScanDoesNotRestoreBench() {
+        let setup = FirstTimeSetupController()
+        setup.presentConnectionStep()
+        setup.rememberBenchRestoreIfNeeded(persistedBench: true, liveBenchSession: true)
+        setup.choseCompanionPairing = true
+        XCTAssertFalse(setup.shouldRestoreBenchAfterConnectionOnlyDismiss())
+    }
+
+    func testHostMatchRequiresExactAddress() {
+        XCTAssertTrue(FirstTimeSetupStore.hostsMatch(endpoint: "192.168.1.20:49000", chosen: "192.168.1.20"))
+        XCTAssertTrue(FirstTimeSetupStore.hostsMatch(endpoint: "192.168.1.20:49000", chosen: "192.168.1.20:49000"))
+        XCTAssertFalse(FirstTimeSetupStore.hostsMatch(endpoint: "192.168.1.20:49000", chosen: "192.168.1.2"))
+        XCTAssertFalse(FirstTimeSetupStore.hostsMatch(endpoint: "192.168.1.2:49000", chosen: "192.168.1.20"))
+    }
+
+    func testStoppingCompanionSyncClearsRelayFlag() {
+        UserDefaults.standard.set(PanelSync.Role.solo.rawValue, forKey: "panelSyncRole")
+        let link = XPlaneLink()
+        let navigator = Navigator()
+        let sync = PanelSync()
+        sync.start(navigator: navigator, link: link)
+        link.isCompanionRelayed = true
+        XCTAssertTrue(link.isCompanionRelayed)
+        sync.stop()
+        XCTAssertFalse(link.isCompanionRelayed)
+        link.start(host: "")
+        XCTAssertFalse(link.isCompanionRelayed)
+        link.stop()
     }
 
     func testFinishDoesNotNeedToRestartAnAlreadyChosenHost() {

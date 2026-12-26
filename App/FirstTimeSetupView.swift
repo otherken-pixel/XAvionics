@@ -232,13 +232,13 @@ struct FirstTimeSetupOverlay: View {
                         .foregroundStyle(.white.opacity(0.9))
                 }
             } else {
-                Text(setup.isScanning ? "No beacon yet. You can enter the X-Plane IP or keep flying in Bench Mode." : "Scan when you are ready. Local Network is requested only after you tap Scan or Connect.")
+                Text(setup.scanTimedOut ? "No beacon yet. You can enter the X-Plane IP or keep flying in Bench Mode." : "Scan when you are ready. Local Network is requested only after you tap Scan or Connect.")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.8))
             }
 
             HStack(spacing: 8) {
-                Button(setup.isScanning ? "Scanning…" : "Scan") { onScan() }
+                Button(setup.isScanning && !setup.scanTimedOut ? "Scanning…" : "Scan") { onScan() }
                     .buttonStyle(.borderedProminent)
                     .tint(.cyan)
                     .disabled(setup.isScanning && !setup.scanTimedOut && discoveredHost == nil)
