@@ -19,6 +19,10 @@ protocol CloudProfileTransport: AnyObject {
     func savePresets(_ presets: [PanelPresetRecord]) async throws
     func fetchSessions() async throws -> [CoachingSessionRecord]
     func saveSessions(_ sessions: [CoachingSessionRecord]) async throws
+    func fetchTombstones() async throws -> [SyncTombstone]
+    func saveTombstones(_ tombstones: [SyncTombstone]) async throws
+    func deleteProfiles(_ ids: [UUID]) async throws
+    func deletePresets(_ ids: [UUID]) async throws
 }
 
 /// In-memory CloudKit stand-in so CI and simulator tests never need an iCloud account.
@@ -28,6 +32,7 @@ final class MockCloudProfileTransport: CloudProfileTransport {
     var profiles: [PilotProfile] = []
     var presets: [PanelPresetRecord] = []
     var sessions: [CoachingSessionRecord] = []
+    var tombstones: [SyncTombstone] = []
 
     var isAvailable: Bool { get async { available } }
 
@@ -75,6 +80,30 @@ final class MockCloudProfileTransport: CloudProfileTransport {
         self.sessions = Array(byID.values)
     }
 
+    func fetchTombstones() async throws -> [SyncTombstone] {
+        try throwIfNeeded()
+        return tombstones
+    }
+
+    func saveTombstones(_ tombstones: [SyncTombstone]) async throws {
+        try throwIfNeeded()
+        var byKey = Dictionary(uniqueKeysWithValues: self.tombstones.map { ("\($0.kind.rawValue).\($0.id.uuidString)", $0) })
+        for stone in tombstones {
+            byKey["\(stone.kind.rawValue).\(stone.id.uuidString)"] = stone
+        }
+        self.tombstones = Array(byKey.values)
+    }
+
+    func deleteProfiles(_ ids: [UUID]) async throws {
+        try throwIfNeeded()
+        profiles.removeAll { ids.contains($0.id) }
+    }
+
+    func deletePresets(_ ids: [UUID]) async throws {
+        try throwIfNeeded()
+        presets.removeAll { ids.contains($0.id) }
+    }
+
     private func throwIfNeeded() throws {
         if failNext {
             failNext = false
@@ -106,6 +135,10 @@ final class UnavailableCloudProfileTransport: CloudProfileTransport {
     func savePresets(_ presets: [PanelPresetRecord]) async throws {}
     func fetchSessions() async throws -> [CoachingSessionRecord] { [] }
     func saveSessions(_ sessions: [CoachingSessionRecord]) async throws {}
+    func fetchTombstones() async throws -> [SyncTombstone] { [] }
+    func saveTombstones(_ tombstones: [SyncTombstone]) async throws {}
+    func deleteProfiles(_ ids: [UUID]) async throws {}
+    func deletePresets(_ ids: [UUID]) async throws {}
 }
 
 /// CloudKit private database transport. Every call degrades when the user is signed out or offline.
@@ -160,17 +193,44 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
         try await save(sessions, recordType: "CoachingSessionRecord", name: { $0.sessionID.uuidString })
     }
 
+    func fetchTombstones() async throws -> [SyncTombstone] {
+        try await fetch("SyncTombstone")
+    }
+
+    func saveTombstones(_ tombstones: [SyncTombstone]) async throws {
+        try await save(tombstones, recordType: "SyncTombstone", name: { "\($0.kind.rawValue).\($0.id.uuidString)" })
+    }
+
+    func deleteProfiles(_ ids: [UUID]) async throws {
+        try await delete(ids.map(\.uuidString))
+    }
+
+    func deletePresets(_ ids: [UUID]) async throws {
+        try await delete(ids.map(\.uuidString))
+    }
+
     private func fetch<T: Decodable>(_ recordType: String) async throws -> [T] {
         let query = CKQuery(recordType: recordType, predicate: NSPredicate(value: true))
-        let (results, _) = try await database.records(matching: query)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         var items: [T] = []
-        for (_, result) in results {
-            guard case .success(let record) = result,
-                  let data = record["payload"] as? Data,
-                  let item = try? decoder.decode(T.self, from: data) else { continue }
-            items.append(item)
+        do {
+            var cursor: CKQueryOperation.Cursor?
+            var page = try await database.records(matching: query)
+            while true {
+                for (_, result) in page.0 {
+                    guard case .success(let record) = result,
+                          let data = record["payload"] as? Data,
+                          let item = try? decoder.decode(T.self, from: data) else { continue }
+                    items.append(item)
+                }
+                cursor = page.1
+                guard let cursor else { break }
+                page = try await database.records(continuingMatchFrom: cursor)
+            }
+        } catch let error as CKError where Self.isMissingSchema(error) {
+            // First sync: the record type does not exist until the first save creates it.
+            return []
         }
         return items
     }
@@ -185,7 +245,31 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
             records.append(record)
         }
         guard !records.isEmpty else { return }
-        _ = try await database.modifyRecords(saving: records, deleting: [], savePolicy: .changedKeys)
+        let batchSize = 350
+        var index = 0
+        while index < records.count {
+            let end = min(index + batchSize, records.count)
+            _ = try await database.modifyRecords(saving: Array(records[index..<end]), deleting: [], savePolicy: .changedKeys)
+            index = end
+        }
+    }
+
+    private func delete(_ recordNames: [String]) async throws {
+        guard !recordNames.isEmpty else { return }
+        let ids = recordNames.map { CKRecord.ID(recordName: $0) }
+        let batchSize = 350
+        var index = 0
+        while index < ids.count {
+            let end = min(index + batchSize, ids.count)
+            _ = try await database.modifyRecords(saving: [], deleting: Array(ids[index..<end]), savePolicy: .changedKeys)
+            index = end
+        }
+    }
+
+    static func isMissingSchema(_ error: CKError) -> Bool {
+        if error.code == .unknownItem { return true }
+        let message = error.localizedDescription.lowercased()
+        return message.contains("record type") || message.contains("unknown item")
     }
 }
 
@@ -236,12 +320,18 @@ final class CloudProfileSyncEngine: ObservableObject {
         }
         status = .syncing
         do {
+            profiles.captureActiveProfileFromRuntime()
+            let remoteTombstones = try await transport.fetchTombstones()
             let remoteProfiles = try await transport.fetchProfiles()
             let remotePresets = try await transport.fetchPresets()
             let remoteSessions = try await transport.fetchSessions()
+            profiles.mergeRemoteTombstones(remoteTombstones)
             profiles.mergeRemoteProfiles(remoteProfiles)
             profiles.mergeRemotePresets(remotePresets)
             coaching.unionMerge(remoteSessions)
+            try await transport.deleteProfiles(profiles.tombstonedProfileIDs())
+            try await transport.deletePresets(profiles.tombstonedPresetIDs())
+            try await transport.saveTombstones(profiles.tombstones)
             try await transport.saveProfiles(profiles.profiles)
             try await transport.savePresets(profiles.presets)
             try await transport.saveSessions(coaching.sessions)

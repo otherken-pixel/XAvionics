@@ -17,11 +17,17 @@ final class PilotProfileStore: ObservableObject {
     @Published private(set) var profiles: [PilotProfile] = []
     @Published private(set) var activeProfileID: UUID?
     @Published private(set) var presets: [PanelPresetRecord] = []
+    @Published private(set) var tombstones: [SyncTombstone] = []
 
     private let defaults: UserDefaults
     private let fileURL: URL
     private var applying = false
     private var didBootstrap = false
+    weak var atcEngine: ATCEngine?
+
+    func attach(atc: ATCEngine) {
+        atcEngine = atc
+    }
 
     var activeProfile: PilotProfile? {
         guard let activeProfileID else { return profiles.first }
@@ -48,11 +54,13 @@ final class PilotProfileStore: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         if loadFromDisk() {
-            applyActiveProfileToRuntime()
+            // Keep Settings edits that were written to defaults but not yet captured.
+            captureActiveProfileFromRuntime()
+            applyActiveProfileToRuntime(atc: atcEngine)
             return
         }
         migrateFromUserDefaultsIfNeeded()
-        applyActiveProfileToRuntime()
+        applyActiveProfileToRuntime(atc: atcEngine)
     }
 
     /// First launch after upgrade: copy the existing flat settings into one default profile.
@@ -106,18 +114,25 @@ final class PilotProfileStore: ObservableObject {
     func deleteProfile(_ id: UUID, atc: ATCEngine? = nil) {
         guard profiles.count > 1 else { return }
         profiles.removeAll { $0.id == id }
+        let removedPresets = presets.filter { $0.profileID == id }
         presets.removeAll { $0.profileID == id }
+        recordTombstone(id: id, kind: .profile)
+        for preset in removedPresets {
+            recordTombstone(id: preset.id, kind: .preset)
+        }
         if activeProfileID == id {
             activeProfileID = profiles.first?.id
-            applyActiveProfileToRuntime(atc: atc)
+            applyActiveProfileToRuntime(atc: atc ?? atcEngine)
         }
         persist()
     }
 
-    func updateActiveProfile(_ mutate: (inout PilotProfile) -> Void) {
+    func updateActiveProfile(_ mutate: (inout PilotProfile) -> Void, bumpProfileTimestamp: Bool = true) {
         guard let id = activeProfileID, let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         mutate(&profiles[index])
-        profiles[index].updatedAt = Date()
+        if bumpProfileTimestamp {
+            profiles[index].updatedAt = Date()
+        }
         persist()
     }
 
@@ -152,8 +167,11 @@ final class PilotProfileStore: ObservableObject {
                 ?? profile.atc.ttsVoiceEngine
         )
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
-            profiles[index] = profile
-            persist()
+            if profiles[index] != profile {
+                profile.updatedAt = Date()
+                profiles[index] = profile
+                persist()
+            }
         }
     }
 
@@ -193,7 +211,7 @@ final class PilotProfileStore: ObservableObject {
         }
         defaults.set(layout.splitOrFull == "full", forKey: SettingKey.gduFullPFD)
 
-        atc?.reloadPersistedSettings()
+        (atc ?? atcEngine)?.reloadPersistedSettings()
         NotificationCenter.default.post(name: .pilotProfileDidChange, object: profile.id)
     }
 
@@ -220,28 +238,31 @@ final class PilotProfileStore: ObservableObject {
     }
 
     func noteLastScreen(_ screen: Screen, device: DeviceClass = DeviceClass.current()) {
-        updateActiveProfile { profile in
-            var layout = profile.layout(for: device)
+        updateLayout(device: device) { layout in
             layout.lastScreen = screen.rawValue
-            profile.setLayout(layout, for: device)
         }
         defaults.set(screen.rawValue, forKey: SettingKey.screen)
     }
 
     func notePaneChoice(_ key: String, value: String, device: DeviceClass = DeviceClass.current()) {
-        updateActiveProfile { profile in
-            var layout = profile.layout(for: device)
+        updateLayout(device: device) { layout in
             layout.paneChoices[key] = value
-            profile.setLayout(layout, for: device)
         }
     }
 
     func noteSplitOrFull(_ value: String, device: DeviceClass = DeviceClass.current()) {
-        updateActiveProfile { profile in
-            var layout = profile.layout(for: device)
+        updateLayout(device: device) { layout in
             layout.splitOrFull = value
-            profile.setLayout(layout, for: device)
         }
+    }
+
+    private func updateLayout(device: DeviceClass, mutate: (inout DeviceLayoutPreference) -> Void) {
+        updateActiveProfile({ profile in
+            var layout = profile.layout(for: device)
+            mutate(&layout)
+            layout.updatedAt = Date()
+            profile.setLayout(layout, for: device)
+        }, bumpProfileTimestamp: false)
     }
 
     @discardableResult
@@ -283,6 +304,7 @@ final class PilotProfileStore: ObservableObject {
 
     func deletePreset(_ id: UUID) {
         presets.removeAll { $0.id == id }
+        recordTombstone(id: id, kind: .preset)
         persist()
     }
 
@@ -291,14 +313,30 @@ final class PilotProfileStore: ObservableObject {
         return presets.filter { $0.profileID == id && $0.deviceClass == device }
     }
 
+    func mergeRemoteTombstones(_ remote: [SyncTombstone]) {
+        var byKey = Dictionary(uniqueKeysWithValues: tombstones.map { ("\($0.kind.rawValue).\($0.id.uuidString)", $0) })
+        for incoming in remote {
+            let key = "\(incoming.kind.rawValue).\(incoming.id.uuidString)"
+            if let local = byKey[key] {
+                if incoming.deletedAt > local.deletedAt { byKey[key] = incoming }
+            } else {
+                byKey[key] = incoming
+            }
+        }
+        tombstones = Array(byKey.values)
+        profiles.removeAll { isTombstoned($0.id, kind: .profile, newerThan: $0.updatedAt) }
+        presets.removeAll { isTombstoned($0.id, kind: .preset, newerThan: $0.updatedAt) }
+        persist()
+    }
+
     /// Last-write-wins merge used by CloudKit sync.
     func mergeRemoteProfiles(_ remote: [PilotProfile]) {
+        captureActiveProfileFromRuntime()
         var byID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
         for incoming in remote {
+            if isTombstoned(incoming.id, kind: .profile, newerThan: incoming.updatedAt) { continue }
             if let local = byID[incoming.id] {
-                if incoming.updatedAt > local.updatedAt {
-                    byID[incoming.id] = incoming
-                }
+                byID[incoming.id] = mergeProfile(local: local, remote: incoming)
             } else {
                 byID[incoming.id] = incoming
             }
@@ -308,12 +346,13 @@ final class PilotProfileStore: ObservableObject {
             activeProfileID = profiles.first?.id
         }
         persist()
-        applyActiveProfileToRuntime()
+        applyActiveProfileToRuntime(atc: atcEngine)
     }
 
     func mergeRemotePresets(_ remote: [PanelPresetRecord]) {
         var byID = Dictionary(uniqueKeysWithValues: presets.map { ($0.id, $0) })
         for incoming in remote {
+            if isTombstoned(incoming.id, kind: .preset, newerThan: incoming.updatedAt) { continue }
             if let local = byID[incoming.id] {
                 if incoming.updatedAt > local.updatedAt {
                     byID[incoming.id] = incoming
@@ -324,6 +363,34 @@ final class PilotProfileStore: ObservableObject {
         }
         presets = Array(byID.values)
         persist()
+    }
+
+    func tombstonedProfileIDs() -> [UUID] {
+        tombstones.filter { $0.kind == .profile }.map(\.id)
+    }
+
+    func tombstonedPresetIDs() -> [UUID] {
+        tombstones.filter { $0.kind == .preset }.map(\.id)
+    }
+
+    private func mergeProfile(local: PilotProfile, remote: PilotProfile) -> PilotProfile {
+        var winner = remote.updatedAt > local.updatedAt ? remote : local
+        let other = remote.updatedAt > local.updatedAt ? local : remote
+        for device in DeviceClass.allCases {
+            let localLayout = local.layout(for: device)
+            let remoteLayout = remote.layout(for: device)
+            winner.setLayout(remoteLayout.updatedAt > localLayout.updatedAt ? remoteLayout : localLayout, for: device)
+        }
+        return winner
+    }
+
+    private func isTombstoned(_ id: UUID, kind: SyncTombstone.Kind, newerThan date: Date) -> Bool {
+        tombstones.contains { $0.id == id && $0.kind == kind && $0.deletedAt >= date }
+    }
+
+    private func recordTombstone(id: UUID, kind: SyncTombstone.Kind) {
+        tombstones.removeAll { $0.id == id && $0.kind == kind }
+        tombstones.append(SyncTombstone(id: id, kind: kind, deletedAt: Date()))
     }
 
     func replaceForTests(profiles: [PilotProfile], active: UUID, presets: [PanelPresetRecord] = []) {
@@ -339,11 +406,13 @@ final class PilotProfileStore: ObservableObject {
         if let id = activeProfileID {
             defaults.set(id.uuidString, forKey: Self.activeProfileDefaultsKey)
         }
+        ProviderKeychain.rememberProfileIDs(profiles.map(\.id))
         let archive = PilotProfileArchive(
             profiles: profiles,
             activeProfileID: activeProfileID ?? profiles.first?.id ?? UUID(),
             presets: presets,
-            migratedFromUserDefaults: defaults.bool(forKey: Self.migratedDefaultsKey)
+            migratedFromUserDefaults: defaults.bool(forKey: Self.migratedDefaultsKey),
+            tombstones: tombstones
         )
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -366,6 +435,7 @@ final class PilotProfileStore: ObservableObject {
         profiles = archive.profiles
         activeProfileID = archive.activeProfileID
         presets = archive.presets
+        tombstones = archive.tombstones
         if archive.migratedFromUserDefaults {
             defaults.set(true, forKey: Self.migratedDefaultsKey)
         }

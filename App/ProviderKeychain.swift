@@ -29,7 +29,8 @@ enum ProviderKeychain {
     static func isSessionOnly(_ slot: ProviderKeySlot) -> Bool {
         lock.withLock {
             if sessionKeys[slot.rawValue] != nil { return true }
-            if let id = activeProfileID, sessionKeys[accountName(for: slot, profileID: id)] != nil {
+            // Read the backing ID under the same lock. `activeProfileID` would re-enter `lock`.
+            if let id = storedActiveProfileID, sessionKeys[accountName(for: slot, profileID: id)] != nil {
                 return true
             }
             return false
@@ -122,22 +123,58 @@ enum ProviderKeychain {
     static func delete(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
         let resolved = profileID ?? activeProfileID
         lock.withLock {
-            sessionKeys[slot.rawValue] = nil
             if let resolved {
                 sessionKeys[accountName(for: slot, profileID: resolved)] = nil
+            } else {
+                sessionKeys[slot.rawValue] = nil
             }
         }
         var ok = true
         if let resolved {
             ok = deleteScoped(slot, profileID: resolved) && ok
+            // Keep the shared legacy fallback while any other profile still needs it.
+            if !otherProfileUsesFallback(slot, excluding: resolved) {
+                ok = clearLegacyFallback(slot) && ok
+            }
+            return ok
         }
+        return clearLegacyFallback(slot) && ok
+    }
+
+    /// True when another known profile still has its own scoped key for this provider.
+    private static func otherProfileUsesFallback(_ slot: ProviderKeySlot, excluding profileID: UUID) -> Bool {
+        let others = lock.withLock { knownProfileIDs.subtracting([profileID]) }
+        for id in others {
+            let account = accountName(for: slot, profileID: id)
+            if copyKey(service: service, account: account) != nil { return true }
+            if lock.withLock({ sessionKeys[account] }) != nil { return true }
+        }
+        // Other profiles with no scoped key still rely on the unscoped legacy item.
+        return !others.isEmpty
+    }
+
+    static func rememberProfileIDs(_ ids: [UUID]) {
+        lock.withLock { knownProfileIDs.formUnion(ids) }
+    }
+
+    private static func loadUnscopedIgnoringSessionMigration(_ slot: ProviderKeySlot) -> String? {
+        if copyKey(service: service, account: slot.rawValue) != nil { return "present" }
+        if slot == .gemini, copyKey(service: legacyGeminiService, account: legacyGeminiAccount) != nil {
+            return "present"
+        }
+        if lock.withLock({ sessionKeys[slot.rawValue] }) != nil { return "present" }
+        return nil
+    }
+
+    @discardableResult
+    private static func clearLegacyFallback(_ slot: ProviderKeySlot) -> Bool {
+        lock.withLock { sessionKeys[slot.rawValue] = nil }
         if slot == .gemini {
             UserDefaults.standard.removeObject(forKey: legacyPlaintextDefaultsKey)
             deleteItems(service: legacyGeminiService, account: legacyGeminiAccount)
             lock.withLock { legacyGeminiFallback = nil }
         }
-        // Clearing a key also drops the legacy unscoped item so fallback cannot revive it.
-        return deleteItems(service: service, account: slot.rawValue) && ok
+        return deleteItems(service: service, account: slot.rawValue)
     }
 
     static func hasKey(_ slot: ProviderKeySlot, profileID: UUID? = nil) -> Bool {
@@ -147,8 +184,9 @@ enum ProviderKeychain {
     /// Test helper: drop session copies and Keychain items created by this process.
     static func resetForTests() {
         let profileIDs = lock.withLock { knownProfileIDs }
+        activeProfileID = nil
         for slot in ProviderKeySlot.allCases {
-            delete(slot)
+            _ = clearLegacyFallback(slot)
             for id in profileIDs {
                 deleteItems(service: service, account: accountName(for: slot, profileID: id))
             }

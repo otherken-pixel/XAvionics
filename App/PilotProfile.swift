@@ -56,6 +56,8 @@ struct DeviceLayoutPreference: Codable, Equatable, Sendable {
     var paneChoices: [String: String]
     /// `"split"` or `"full"` for GDU / Duo layouts.
     var splitOrFull: String
+    /// Layout-only timestamp so panel changes do not decide profile-settings conflicts.
+    var updatedAt: Date
 
     static func defaults(for device: DeviceClass) -> DeviceLayoutPreference {
         let panel: String
@@ -69,9 +71,49 @@ struct DeviceLayoutPreference: Codable, Equatable, Sendable {
             defaultPanelOnOpen: panel,
             lastScreen: nil,
             paneChoices: [:],
-            splitOrFull: "split"
+            splitOrFull: "split",
+            updatedAt: Date.distantPast
         )
     }
+
+    enum CodingKeys: String, CodingKey {
+        case defaultPanelOnOpen, lastScreen, paneChoices, splitOrFull, updatedAt
+    }
+
+    init(
+        defaultPanelOnOpen: String,
+        lastScreen: String?,
+        paneChoices: [String: String],
+        splitOrFull: String,
+        updatedAt: Date = Date.distantPast
+    ) {
+        self.defaultPanelOnOpen = defaultPanelOnOpen
+        self.lastScreen = lastScreen
+        self.paneChoices = paneChoices
+        self.splitOrFull = splitOrFull
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        defaultPanelOnOpen = try container.decode(String.self, forKey: .defaultPanelOnOpen)
+        lastScreen = try container.decodeIfPresent(String.self, forKey: .lastScreen)
+        paneChoices = try container.decodeIfPresent([String: String].self, forKey: .paneChoices) ?? [:]
+        splitOrFull = try container.decodeIfPresent(String.self, forKey: .splitOrFull) ?? "split"
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date.distantPast
+    }
+}
+
+/// Remembers a deleted profile or preset so CloudKit merge cannot resurrect it.
+struct SyncTombstone: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case profile
+        case preset
+    }
+
+    var id: UUID
+    var kind: Kind
+    var deletedAt: Date
 }
 
 /// Named custom panel configuration for one profile and device class.
@@ -180,4 +222,32 @@ struct PilotProfileArchive: Codable, Equatable, Sendable {
     var activeProfileID: UUID
     var presets: [PanelPresetRecord]
     var migratedFromUserDefaults: Bool
+    var tombstones: [SyncTombstone]
+
+    enum CodingKeys: String, CodingKey {
+        case profiles, activeProfileID, presets, migratedFromUserDefaults, tombstones
+    }
+
+    init(
+        profiles: [PilotProfile],
+        activeProfileID: UUID,
+        presets: [PanelPresetRecord],
+        migratedFromUserDefaults: Bool,
+        tombstones: [SyncTombstone] = []
+    ) {
+        self.profiles = profiles
+        self.activeProfileID = activeProfileID
+        self.presets = presets
+        self.migratedFromUserDefaults = migratedFromUserDefaults
+        self.tombstones = tombstones
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        profiles = try container.decode([PilotProfile].self, forKey: .profiles)
+        activeProfileID = try container.decode(UUID.self, forKey: .activeProfileID)
+        presets = try container.decode([PanelPresetRecord].self, forKey: .presets)
+        migratedFromUserDefaults = try container.decode(Bool.self, forKey: .migratedFromUserDefaults)
+        tombstones = try container.decodeIfPresent([SyncTombstone].self, forKey: .tombstones) ?? []
+    }
 }

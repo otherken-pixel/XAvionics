@@ -649,7 +649,14 @@ extension ATCEngine {
             readbackAccuracy: pct,
             mistakes: notes,
             title: s.title,
-            route: s.routeBadge
+            route: s.routeBadge,
+            stepsCompleted: completed,
+            totalSteps: steps.count,
+            wrongFreqAttempts: wrongFreqAttempts,
+            cockpitChecksPassed: checksPassed,
+            cockpitChecksTotal: max(1, liveChecks.count),
+            highlights: notes,
+            deductions: scenarioDeductions
         )
         recordCoachingSession(
             scenarioID: s.id,
@@ -660,7 +667,14 @@ extension ATCEngine {
             readbackAccuracy: pct,
             mistakes: notes,
             title: s.title,
-            route: s.routeBadge
+            route: s.routeBadge,
+            stepsCompleted: completed,
+            totalSteps: steps.count,
+            wrongFreqAttempts: wrongFreqAttempts,
+            cockpitChecksPassed: checksPassed,
+            cockpitChecksTotal: max(1, liveChecks.count),
+            highlights: notes,
+            deductions: scenarioDeductions
         )
         // Badges use the best grade across the append-only session list.
         let best = CoachingSessionStore.shared.stats(

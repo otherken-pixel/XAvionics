@@ -24,6 +24,7 @@ final class Cockpit: ObservableObject {
 
     init() {
         PilotProfileStore.shared.bootstrap()
+        PilotProfileStore.shared.attach(atc: atc)
         if let profileID = PilotProfileStore.shared.activeProfileID {
             CoachingSessionStore.shared.bootstrap(profileID: profileID)
         }
@@ -129,6 +130,7 @@ struct AvionicsApp: App {
                 cockpit.link.resume(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
                 Task { await CloudProfileSyncEngine.shared.sync() }
             case .background:
+                PilotProfileStore.shared.captureActiveProfileFromRuntime()
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }
                 cockpit.navigator.release()

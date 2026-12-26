@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Device class
 
@@ -20,6 +23,20 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         if isMac { return .mac }
         if isDuoFolded { return .duoFolded }
         if isDuoUnfolded { return .duoUnfolded }
+        #if canImport(UIKit)
+        // Callers without posture metrics still need the true Duo class, not iPad.
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let size = UIScreen.main.bounds.size
+            let maxSide = max(size.width, size.height)
+            let minSide = min(size.width, size.height)
+            if size.width < 560 || (maxSide < 700 && minSide < 500) {
+                return .duoFolded
+            }
+            if maxSide <= 1020 && minSide >= 520 {
+                return .duoUnfolded
+            }
+        }
+        #endif
         return .iPad
     }
 

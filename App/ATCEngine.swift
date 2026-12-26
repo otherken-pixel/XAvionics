@@ -279,7 +279,10 @@ final class ATCEngine: ObservableObject {
            let pace = ControllerPace(rawValue: raw) { return pace }
         return .normal
     }() {
-        didSet { UserDefaults.standard.set(controllerPace.rawValue, forKey: "atcControllerPace") }
+        didSet {
+            UserDefaults.standard.set(controllerPace.rawValue, forKey: "atcControllerPace")
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
 
     /// Masks ATC clearance text until read back (or tapped to reveal) so pilots copy onto their own EFB scratchpad by ear.
@@ -290,7 +293,10 @@ final class ATCEngine: ObservableObject {
         let modeRaw = UserDefaults.standard.string(forKey: "radioCoachMode") ?? RadioCoachMode.guided.rawValue
         return modeRaw != RadioCoachMode.guided.rawValue
     }() {
-        didSet { UserDefaults.standard.set(copyByEarEnabled, forKey: "atcCopyByEar") }
+        didSet {
+            UserDefaults.standard.set(copyByEarEnabled, forKey: "atcCopyByEar")
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
 
     /// Optional auto-pause when an airborne clearance (hold / vectors / approach) is spoken so you can jot on your EFB.
@@ -322,7 +328,10 @@ final class ATCEngine: ObservableObject {
     @Published var customAircraftType: String = {
         UserDefaults.standard.string(forKey: SettingKey.customATCAircraftType) ?? ""
     }() {
-        didSet { UserDefaults.standard.set(customAircraftType.trimmingCharacters(in: .whitespaces), forKey: SettingKey.customATCAircraftType) }
+        didSet {
+            UserDefaults.standard.set(customAircraftType.trimmingCharacters(in: .whitespaces), forKey: SettingKey.customATCAircraftType)
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
 
     var activeAircraftTelephony: String {
@@ -390,7 +399,10 @@ final class ATCEngine: ObservableObject {
            let mode = GeminiATCPipelineMode(rawValue: raw) { return mode }
         return .structured
     }() {
-        didSet { UserDefaults.standard.set(aiPipelineMode.rawValue, forKey: "atcGeminiPipelineMode") }
+        didSet {
+            UserDefaults.standard.set(aiPipelineMode.rawValue, forKey: "atcGeminiPipelineMode")
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
     @Published var aiTTSQuality: GeminiTTSQuality = {
         if let raw = UserDefaults.standard.string(forKey: "atcGeminiTTSQuality"),
@@ -411,6 +423,7 @@ final class ATCEngine: ObservableObject {
             if aiProvider != .gemini {
                 liveSession.disconnect()
             }
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
         }
     }
     @Published var aiVoiceEngine: ATCVoiceEngine = {
@@ -418,7 +431,10 @@ final class ATCEngine: ObservableObject {
            let engine = ATCVoiceEngine(rawValue: raw) { return engine }
         return .appleOnDevice
     }() {
-        didSet { UserDefaults.standard.set(aiVoiceEngine.rawValue, forKey: "atcVoiceEngine") }
+        didSet {
+            UserDefaults.standard.set(aiVoiceEngine.rawValue, forKey: "atcVoiceEngine")
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
     @Published var elevenLabsQuality: ElevenLabsQuality = {
         if let raw = UserDefaults.standard.string(forKey: "atcElevenLabsQuality"),
@@ -435,7 +451,10 @@ final class ATCEngine: ObservableObject {
         UserDefaults.standard.object(forKey: "atcPartyLineEnabled") == nil
             ? true : UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")
     }() {
-        didSet { UserDefaults.standard.set(aiPartyLineEnabled, forKey: "atcPartyLineEnabled") }
+        didSet {
+            UserDefaults.standard.set(aiPartyLineEnabled, forKey: "atcPartyLineEnabled")
+            if !isReloadingProfile { PilotProfileStore.shared.captureActiveProfileFromRuntime() }
+        }
     }
     @Published var aiTestStatus: String? = nil
     @Published var aiIsTestingKey: Bool = false
@@ -505,16 +524,17 @@ final class ATCEngine: ObservableObject {
 
     func restoreCoachingHistory() {
         guard let profileID = PilotProfileStore.shared.activeProfileID else { return }
-        CoachingSessionStore.shared.bootstrap(profileID: profileID)
-        let stats = CoachingSessionStore.shared.stats(for: profileID)
-        if !stats.bestGrades.isEmpty {
-            completedScenarioGrades = stats.bestGrades
+        restoreCoachingHistory(from: .shared, profileID: profileID)
+    }
+
+    func restoreCoachingHistory(from store: CoachingSessionStore, profileID: UUID) {
+        store.bootstrap(profileID: profileID)
+        let stats = store.stats(for: profileID)
+        completedScenarioGrades = stats.bestGrades
+        if store === CoachingSessionStore.shared {
             UserDefaults.standard.set(completedScenarioGrades, forKey: "completedScenarioGrades")
         }
-        let restored = CoachingSessionStore.shared.debriefReports(for: profileID)
-        if !restored.isEmpty {
-            debriefReports = restored
-        }
+        debriefReports = store.debriefReports(for: profileID)
     }
 
     func recordCoachingSession(
@@ -526,7 +546,14 @@ final class ATCEngine: ObservableObject {
         readbackAccuracy: Int? = nil,
         mistakes: [String] = [],
         title: String? = nil,
-        route: String? = nil
+        route: String? = nil,
+        stepsCompleted: Int? = nil,
+        totalSteps: Int? = nil,
+        wrongFreqAttempts: Int? = nil,
+        cockpitChecksPassed: Int? = nil,
+        cockpitChecksTotal: Int? = nil,
+        highlights: [String]? = nil,
+        deductions: [DebriefDeduction]? = nil
     ) {
         guard let profileID = PilotProfileStore.shared.activeProfileID else { return }
         CoachingSessionStore.shared.bootstrap(profileID: profileID)
@@ -544,7 +571,14 @@ final class ATCEngine: ObservableObject {
                 mistakes: mistakes,
                 deviceClass: DeviceClass.current(),
                 title: title,
-                route: route
+                route: route,
+                stepsCompleted: stepsCompleted,
+                totalSteps: totalSteps,
+                wrongFreqAttempts: wrongFreqAttempts,
+                cockpitChecksPassed: cockpitChecksPassed,
+                cockpitChecksTotal: cockpitChecksTotal,
+                highlights: highlights,
+                deductions: deductions
             )
         )
         let stats = CoachingSessionStore.shared.stats(for: profileID)

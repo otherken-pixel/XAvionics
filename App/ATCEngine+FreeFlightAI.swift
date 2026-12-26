@@ -338,7 +338,14 @@ extension ATCEngine {
                 readbackAccuracy: rbPct,
                 mistakes: ifrDirector.debriefDeductions.map(\.pilotDid),
                 title: report.scenarioTitle,
-                route: report.route
+                route: report.route,
+                stepsCompleted: report.stepsCompleted,
+                totalSteps: report.totalSteps,
+                wrongFreqAttempts: report.wrongFreqAttempts,
+                cockpitChecksPassed: report.cockpitChecksPassed,
+                cockpitChecksTotal: report.cockpitChecksTotal,
+                highlights: report.highlights,
+                deductions: report.deductions
             )
         }
         filedIFRFlight = nil

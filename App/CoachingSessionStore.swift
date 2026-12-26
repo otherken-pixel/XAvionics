@@ -24,8 +24,59 @@ struct CoachingSessionRecord: Codable, Identifiable, Equatable, Sendable {
     /// Display helpers reconstructed into Instructor debrief cards. Not used for merge identity.
     var title: String?
     var route: String?
+    var stepsCompleted: Int?
+    var totalSteps: Int?
+    var wrongFreqAttempts: Int?
+    var cockpitChecksPassed: Int?
+    var cockpitChecksTotal: Int?
+    var highlights: [String]?
+    var deductions: [DebriefDeduction]?
 
     var id: UUID { sessionID }
+
+    init(
+        sessionID: UUID,
+        profileID: UUID,
+        timestamp: Date,
+        scenarioID: String,
+        kind: CoachingSessionKind,
+        overallScore: Int?,
+        grade: String,
+        categoryScores: [String: Int],
+        readbackAccuracy: Int?,
+        mistakes: [String],
+        deviceClass: DeviceClass,
+        title: String?,
+        route: String?,
+        stepsCompleted: Int? = nil,
+        totalSteps: Int? = nil,
+        wrongFreqAttempts: Int? = nil,
+        cockpitChecksPassed: Int? = nil,
+        cockpitChecksTotal: Int? = nil,
+        highlights: [String]? = nil,
+        deductions: [DebriefDeduction]? = nil
+    ) {
+        self.sessionID = sessionID
+        self.profileID = profileID
+        self.timestamp = timestamp
+        self.scenarioID = scenarioID
+        self.kind = kind
+        self.overallScore = overallScore
+        self.grade = grade
+        self.categoryScores = categoryScores
+        self.readbackAccuracy = readbackAccuracy
+        self.mistakes = mistakes
+        self.deviceClass = deviceClass
+        self.title = title
+        self.route = route
+        self.stepsCompleted = stepsCompleted
+        self.totalSteps = totalSteps
+        self.wrongFreqAttempts = wrongFreqAttempts
+        self.cockpitChecksPassed = cockpitChecksPassed
+        self.cockpitChecksTotal = cockpitChecksTotal
+        self.highlights = highlights
+        self.deductions = deductions
+    }
 }
 
 struct CoachingStats: Equatable, Sendable {
@@ -152,7 +203,12 @@ final class CoachingSessionStore: ObservableObject {
         }
 
         var missCounts: [String: Int] = [:]
+        let debriefScenarioIDs = Set(sessions.filter { $0.kind == .debrief }.map(\.scenarioID))
         for session in sessions {
+            // Scenario + debrief pairs describe the same flight; count mistakes once.
+            if session.kind == .scenario && debriefScenarioIDs.contains(session.scenarioID) {
+                continue
+            }
             for mistake in session.mistakes {
                 missCounts[mistake, default: 0] += 1
             }
@@ -189,22 +245,29 @@ final class CoachingSessionStore: ObservableObject {
     }
 
     func debriefReports(for profileID: UUID) -> [MissionDebriefReport] {
-        sessions(for: profileID)
-            .filter { $0.kind == .debrief || $0.kind == .scenario }
+        let profileSessions = sessions(for: profileID)
+        let debriefs = profileSessions.filter { $0.kind == .debrief }
+        let debriefKeys = Set(debriefs.map { "\($0.scenarioID)|\($0.timestamp.timeIntervalSince1970)" })
+        let scenarioOnly = profileSessions.filter { session in
+            session.kind == .scenario
+                && !debriefs.contains(where: { $0.scenarioID == session.scenarioID && abs($0.timestamp.timeIntervalSince(session.timestamp)) < 2 })
+                && !debriefKeys.contains("\(session.scenarioID)|\(session.timestamp.timeIntervalSince1970)")
+        }
+        return (debriefs + scenarioOnly)
             .sorted { $0.timestamp > $1.timestamp }
             .map { session in
                 MissionDebriefReport(
                     scenarioTitle: session.title ?? session.scenarioID,
                     route: session.route ?? "",
                     completedAt: session.timestamp,
-                    stepsCompleted: session.overallScore ?? 0,
-                    totalSteps: 0,
-                    wrongFreqAttempts: 0,
+                    stepsCompleted: session.stepsCompleted ?? 0,
+                    totalSteps: session.totalSteps ?? 0,
+                    wrongFreqAttempts: session.wrongFreqAttempts ?? 0,
                     readbackScorePct: session.readbackAccuracy,
-                    cockpitChecksPassed: 0,
-                    cockpitChecksTotal: 0,
+                    cockpitChecksPassed: session.cockpitChecksPassed ?? 0,
+                    cockpitChecksTotal: session.cockpitChecksTotal ?? 0,
                     grade: session.grade,
-                    highlights: session.mistakes,
+                    highlights: session.highlights ?? session.mistakes,
                     categoryScores: DebriefCategoryScores(
                         readbacksPct: session.categoryScores["readbacks"],
                         frequencyUsePct: session.categoryScores["frequencyUse"],
@@ -212,7 +275,7 @@ final class CoachingSessionStore: ObservableObject {
                         airspacePct: session.categoryScores["airspace"],
                         phraseologyPct: session.categoryScores["phraseology"]
                     ),
-                    deductions: []
+                    deductions: session.deductions ?? []
                 )
             }
     }

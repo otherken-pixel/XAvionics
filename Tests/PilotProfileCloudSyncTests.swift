@@ -1,4 +1,5 @@
 import XCTest
+import CloudKit
 @testable import XAvionics
 
 @MainActor
@@ -325,5 +326,151 @@ final class PilotProfileCloudSyncTests: XCTestCase {
         XCTAssertEqual(profiles.presets(for: .iPad).count, 1)
         XCTAssertEqual(profiles.applyPreset(preset!.id), .pfdGtn)
         XCTAssertEqual(defaults.string(forKey: SettingKey.screen), Screen.pfdGtn.rawValue)
+    }
+
+    func testIsSessionOnlyDoesNotDeadlockWhenProfileIsActive() {
+        let profileID = UUID()
+        ProviderKeychain.activeProfileID = profileID
+        _ = ProviderKeychain.save("session-or-keychain", slot: .gemini, profileID: profileID)
+        XCTAssertFalse(ProviderKeychain.isSessionOnly(.grok) && ProviderKeychain.load(.grok) != nil)
+        _ = ProviderKeychain.isSessionOnly(.gemini)
+        XCTAssertEqual(ProviderKeychain.load(.gemini, profileID: profileID), "session-or-keychain")
+    }
+
+    func testDeletingOneProfileKeyKeepsLegacyFallbackForOtherProfiles() {
+        let profileA = UUID()
+        let profileB = UUID()
+        ProviderKeychain.rememberProfileIDs([profileA, profileB])
+        ProviderKeychain.activeProfileID = nil
+        _ = ProviderKeychain.save("legacy-shared", slot: .gemini)
+        _ = ProviderKeychain.save("key-a", slot: .gemini, profileID: profileA)
+        ProviderKeychain.delete(.gemini, profileID: profileA)
+        XCTAssertEqual(ProviderKeychain.load(.gemini, profileID: profileB), "legacy-shared")
+        XCTAssertEqual(ProviderKeychain.loadUnscoped(.gemini), "legacy-shared")
+    }
+
+    func testDuoDeviceClassIsNotClassifiedAsIPadWhenFlagsAreSet() {
+        XCTAssertEqual(DeviceClass.current(isMac: false, isDuoFolded: true, isDuoUnfolded: false), .duoFolded)
+        XCTAssertEqual(DeviceClass.current(isMac: false, isDuoFolded: false, isDuoUnfolded: true), .duoUnfolded)
+        profiles.replaceForTests(profiles: [PilotProfile.makeDefault(from: defaults)], active: profiles.activeProfileID ?? UUID())
+        let profile = profiles.migrateFromUserDefaultsIfNeeded()
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        profiles.noteLastScreen(.duoStack, device: .duoUnfolded)
+        profiles.noteLastScreen(.pfd, device: .iPad)
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .duoUnfolded).lastScreen, Screen.duoStack.rawValue)
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .iPad).lastScreen, Screen.pfd.rawValue)
+    }
+
+    func testDeletedProfilesAndPresetsStayDeletedAfterRemoteMerge() {
+        var first = PilotProfile.makeDefault(name: "Keep", from: defaults)
+        var second = PilotProfile.makeDefault(name: "Delete Me", from: defaults)
+        profiles.replaceForTests(profiles: [first, second], active: first.id)
+        let preset = profiles.savePreset(name: "Gone", screen: .mfd, device: .iPad)!
+        profiles.deletePreset(preset.id)
+        profiles.deleteProfile(second.id)
+        XCTAssertEqual(profiles.profiles.map(\.name), ["Keep"])
+
+        profiles.mergeRemoteTombstones([])
+        profiles.mergeRemoteProfiles([first, second])
+        profiles.mergeRemotePresets([preset])
+        XCTAssertFalse(profiles.profiles.contains { $0.id == second.id })
+        XCTAssertFalse(profiles.presets.contains { $0.id == preset.id })
+    }
+
+    func testRestoredDebriefsAreDeduplicatedAndKeepFlightDetails() {
+        let profileID = UUID()
+        defaults.set(true, forKey: CoachingSessionStore.importedDefaultsKey)
+        coaching.bootstrap(profileID: profileID)
+        let stamp = Date(timeIntervalSince1970: 1_000)
+        let deduction = DebriefDeduction(
+            category: .readbacks,
+            atcSaid: "Cleared ILS",
+            pilotDid: "Roger",
+            correctResponse: "Cleared ILS 18C"
+        )
+        coaching.append(CoachingSessionRecord(
+            sessionID: UUID(), profileID: profileID, timestamp: stamp, scenarioID: "kjqf",
+            kind: .scenario, overallScore: 90, grade: "PASS · GOOD COMMS",
+            categoryScores: ["readbacks": 90], readbackAccuracy: 90, mistakes: ["readbacks"],
+            deviceClass: .iPad, title: "Hop", route: "A-B",
+            stepsCompleted: 8, totalSteps: 10, deductions: [deduction]
+        ))
+        coaching.append(CoachingSessionRecord(
+            sessionID: UUID(), profileID: profileID, timestamp: stamp, scenarioID: "kjqf",
+            kind: .debrief, overallScore: 90, grade: "PASS · GOOD COMMS",
+            categoryScores: ["readbacks": 90], readbackAccuracy: 90, mistakes: ["readbacks"],
+            deviceClass: .iPad, title: "Hop", route: "A-B",
+            stepsCompleted: 8, totalSteps: 10, highlights: ["Completed 8/10"], deductions: [deduction]
+        ))
+        let reports = coaching.debriefReports(for: profileID)
+        XCTAssertEqual(reports.count, 1)
+        XCTAssertEqual(reports.first?.stepsCompleted, 8)
+        XCTAssertEqual(reports.first?.totalSteps, 10)
+        XCTAssertEqual(reports.first?.deductions.count, 1)
+        XCTAssertEqual(coaching.stats(for: profileID).weakSpots.filter { $0 == "readbacks" }.count, 1)
+    }
+
+    func testSwitchingToEmptyProfileClearsPreviousCoachingHistory() {
+        let first = PilotProfile.makeDefault(name: "Has History", from: defaults)
+        let second = PilotProfile.makeDefault(name: "Empty", from: defaults)
+        profiles.replaceForTests(profiles: [first, second], active: first.id)
+        defaults.set(true, forKey: CoachingSessionStore.importedDefaultsKey)
+        CoachingSessionStore.shared.replaceForTests([
+            CoachingSessionRecord(
+                sessionID: UUID(), profileID: first.id, timestamp: Date(), scenarioID: "demo",
+                kind: .debrief, overallScore: 80, grade: "PASS · GOOD COMMS",
+                categoryScores: [:], readbackAccuracy: 80, mistakes: [],
+                deviceClass: .iPad, title: "Demo", route: nil
+            )
+        ])
+        coaching.append(CoachingSessionRecord(
+            sessionID: UUID(), profileID: first.id, timestamp: Date(), scenarioID: "demo",
+            kind: .debrief, overallScore: 80, grade: "PASS · GOOD COMMS",
+            categoryScores: [:], readbackAccuracy: 80, mistakes: [],
+            deviceClass: .iPad, title: "Demo", route: nil
+        ))
+        let atc = ATCEngine()
+        atc.restoreCoachingHistory(from: coaching, profileID: first.id)
+        XCTAssertFalse(atc.debriefReports.isEmpty)
+        XCTAssertEqual(atc.completedScenarioGrades["demo"], "PASS · GOOD COMMS")
+
+        atc.restoreCoachingHistory(from: coaching, profileID: second.id)
+        XCTAssertTrue(atc.debriefReports.isEmpty)
+        XCTAssertTrue(atc.completedScenarioGrades.isEmpty)
+    }
+
+    func testCaptureBumpsUpdatedAtAndLaunchKeepsUncommittedDefaults() {
+        var profile = PilotProfile.makeDefault(name: "Local", from: defaults, now: Date(timeIntervalSince1970: 10))
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        defaults.set("N999ZZ", forKey: "practiceTailNumber")
+        defaults.set("10.0.0.9", forKey: SettingKey.host)
+        profiles.captureActiveProfileFromRuntime()
+        XCTAssertEqual(profiles.activeProfile?.tailNumber, "N999ZZ")
+        XCTAssertGreaterThan(profiles.activeProfile!.updatedAt, Date(timeIntervalSince1970: 10))
+
+        let captured = profiles.activeProfile!
+        var remote = captured
+        remote.tailNumber = "NOLD"
+        remote.updatedAt = Date(timeIntervalSince1970: 11)
+        defaults.set("N999ZZ", forKey: "practiceTailNumber")
+        profiles.mergeRemoteProfiles([remote])
+        XCTAssertEqual(profiles.activeProfile?.tailNumber, "N999ZZ")
+    }
+
+    func testPanelChangeDoesNotBumpProfileTimestamp() {
+        let profile = PilotProfile.makeDefault(name: "Layout", from: defaults, now: Date(timeIntervalSince1970: 50))
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        let before = profiles.activeProfile!.updatedAt
+        profiles.noteLastScreen(.mfd, device: .iPad)
+        profiles.notePaneChoice("duoSplitRightPane", value: "ATC", device: .duoUnfolded)
+        profiles.noteSplitOrFull("full", device: .iPad)
+        XCTAssertEqual(profiles.activeProfile?.updatedAt, before)
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .iPad).lastScreen, Screen.mfd.rawValue)
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .duoUnfolded).paneChoices["duoSplitRightPane"], "ATC")
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .iPad).splitOrFull, "full")
+    }
+
+    func testMissingCloudKitSchemaIsTreatedAsEmptyRemote() {
+        XCTAssertTrue(CloudKitPrivateTransport.isMissingSchema(CKError(.unknownItem)))
     }
 }
