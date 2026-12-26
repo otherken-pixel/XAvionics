@@ -48,10 +48,11 @@ python3 tools/build_obstacles.py path/to/DOF.CSV 300
    DEVELOPMENT_TEAM = YOURTEAMID
    PRODUCT_BUNDLE_IDENTIFIER = com.yourname.XAVIONICS
    ```
-3. Choose **My Mac (Designed for iPad)** or an iPad (iPadOS 17+) and press **Run**.
-4. In X-Plane 12 → **Settings → Network**, leave UDP receive port at **`49000`** with incoming connections enabled. Leave Host blank in XAVIONICS for automatic `BECN` discovery (or enter `127.0.0.1` on the same Mac).
-5. Allow macOS/iPadOS **Local Network** access when prompted.
+3. Choose **My Mac (Designed for iPad)** or an iPad (iPadOS 17+) and press **Run**. First launch shows a three-step setup card over a live Bench Mode PFD. **Explore in Bench Mode** works with no X-Plane.
+4. In X-Plane 12 → **Settings → Network**, leave UDP receive port at **`49000`** with incoming connections enabled. On the setup card, tap **Scan** or **Connect** (or leave Host blank later for automatic `BECN` discovery; use `127.0.0.1` on the same Mac).
+5. Allow macOS/iPadOS **Local Network** access when the setup card asks — the prompt is deferred until Connect, Scan, or PanelSync pairing.
 6. On an iPad, automatic discovery needs Apple's multicast entitlement (`com.apple.developer.networking.multicast`), which Apple grants on request to a paid developer team. Without it, enter the X-Plane computer's IP address as the host.
+7. Open **Settings → Pilot's Guide** or the cockpit **?** button for the offline manual. Source chapters live in `docs/manual/`. A static web copy is `docs/manual/web/index.html`; regenerate it with `python3 tools/build_manual_web.py`.
 
 ## Panel packs (StoreKit 2)
 

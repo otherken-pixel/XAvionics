@@ -135,6 +135,30 @@ extension ATCEngine {
         }
     }
 
+    /// Setup Radio Check: plays a VHF-filtered phrase on the selected TTS engine, then Apple speech if needed.
+    func playSetupRadioCheck() async -> String {
+        let phrase = "radio check, loud and clear"
+        let wasMuted = CockpitAudio.shared.setupMuted
+        CockpitAudio.shared.setupMuted = false
+        defer { CockpitAudio.shared.setupMuted = wasMuted }
+        await prepareHybridTTSConsent()
+        if aiVoiceEngine != .appleOnDevice {
+            if let wav = await atcTTSRouter.synthesize(
+                engine: aiVoiceEngine,
+                text: phrase,
+                facilityRole: "tower",
+                pace: controllerPace,
+                geminiQuality: aiTTSQuality,
+                elevenLabsQuality: elevenLabsQuality
+            ) {
+                CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
+                return "Radio check played on \(aiVoiceEngine.displayName)"
+            }
+        }
+        CockpitAudio.shared.speakRadio(phrase)
+        return "Radio check played on Apple On-Device"
+    }
+
     /// Live diagnostic ping for the selected provider key. Gemini still checks TTS when that voice is selected.
     func testSelectedProviderKey() {
         testProviderKey(aiProvider)

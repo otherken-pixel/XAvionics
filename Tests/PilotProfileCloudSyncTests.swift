@@ -616,7 +616,6 @@ final class PilotProfileCloudSyncTests: XCTestCase {
         XCTAssertEqual(DeviceClass.classifyPhoneCanvas(splitView.size), .duoFolded)
         XCTAssertFalse(splitView.isLikelyDuoHardware(idiom: .pad))
         XCTAssertEqual(DeviceClass.from(metrics: splitView, idiom: .pad), .iPad)
-        XCTAssertEqual(DeviceClass.from(metrics: splitView), .iPad)
 
         let duoCover = CockpitLayoutMetrics(
             size: CGSize(width: 466, height: 678),

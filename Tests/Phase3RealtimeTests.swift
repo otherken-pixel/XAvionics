@@ -737,6 +737,30 @@ final class Phase3RealtimeTests: XCTestCase {
         session.disconnect()
     }
 
+    func testQueuedToolOutputStillSendsWhenActiveResponseAdvances() async throws {
+        let socket = PausableSendRealtimeSocket()
+        let session = OpenAIRealtimeATCSession(socket: socket)
+        try await session.connect(apiKey: "ok", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_tool"}}"#)
+
+        socket.pauseSends = true
+        session.sendSilentContext("{\"hold\":true}")
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        session.ingestServerEventForTests(#"{"type":"response.function_call_arguments.done","response_id":"resp_tool","call_id":"call_queued","name":"commit_clearance","arguments":"{\"assignedAltFt\":4000}"}"#)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_followup"}}"#)
+        socket.resumeSends()
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        let outputs = socket.sentObjects().filter {
+            ($0["type"] as? String) == "conversation.item.create"
+                && (($0["item"] as? [String: Any])?["type"] as? String) == "function_call_output"
+        }
+        XCTAssertFalse(outputs.isEmpty, "Queued tool output must still send when the turn stays active after the response ID advances")
+        session.disconnect()
+    }
+
     func testLateUserTranscriptFromPreviousTurnIsIgnored() async throws {
         let socket = MockRealtimeSocket()
         let session = GrokRealtimeATCSession(socket: socket)

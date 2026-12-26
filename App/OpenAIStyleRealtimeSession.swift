@@ -273,7 +273,6 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
 
     private struct SendTurnGuard {
         var turn: Int
-        var responseId: String?
         var noteResponseCreate: Bool
     }
 
@@ -285,7 +284,7 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         sendTail = Task { @MainActor [weak self] in
             _ = await previous.result
             guard let self, self.isConnected, !Task.isCancelled else { return }
-            if let turnGuard, !self.isCurrentTurnActive(turnGuard.turn, responseId: turnGuard.responseId) {
+            if let turnGuard, !self.isTurnStillOpen(turnGuard.turn) {
                 return
             }
             var notedResponseCreate = false
@@ -294,7 +293,7 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
                 notedResponseCreate = true
             }
             for event in events {
-                if let turnGuard, !self.isCurrentTurnActive(turnGuard.turn, responseId: turnGuard.responseId) {
+                if let turnGuard, !self.isTurnStillOpen(turnGuard.turn) {
                     if notedResponseCreate {
                         self.pendingResponseCreateTurns.removeAll { $0 == turnGuard.turn }
                     }
@@ -546,10 +545,9 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         }
         let shouldRequestFollowUp = !turnHasSpokenOutput
         let turn = turnGeneration
-        let responseId = activeResponseId
         Task { @MainActor [weak self] in
-            guard let self, self.isCurrentTurnActive(turn, responseId: responseId) else { return }
-            let turnGuard = SendTurnGuard(turn: turn, responseId: responseId, noteResponseCreate: false)
+            guard let self, self.isTurnStillOpen(turn) else { return }
+            let turnGuard = SendTurnGuard(turn: turn, noteResponseCreate: false)
             self.enqueueSend(
                 [
                     OpenAIStyleRealtimeMapper.functionCallOutputEvent(
@@ -559,21 +557,19 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
                 ],
                 requiringActiveTurn: turnGuard
             )
-            guard self.isCurrentTurnActive(turn, responseId: responseId) else { return }
+            guard self.isTurnStillOpen(turn) else { return }
             if shouldRequestFollowUp {
                 self.enqueueSend(
                     [OpenAIStyleRealtimeMapper.responseCreateEvent(turn: turn)],
-                    requiringActiveTurn: SendTurnGuard(turn: turn, responseId: responseId, noteResponseCreate: true)
+                    requiringActiveTurn: SendTurnGuard(turn: turn, noteResponseCreate: true)
                 )
             }
         }
     }
 
-    private func isCurrentTurnActive(_ turn: Int, responseId: String?) -> Bool {
-        guard isConnected, turn == turnGeneration, !cancelledTurns.contains(turn) else { return false }
-        if let responseId, ignoredResponseIds.contains(responseId) { return false }
-        if let activeResponseId, let responseId, activeResponseId != responseId { return false }
-        return acceptingResponseEvents || activeResponseId == responseId
+    /// Queued tool payloads stay valid while the turn is live, even if `activeResponseId` advances.
+    private func isTurnStillOpen(_ turn: Int) -> Bool {
+        isConnected && turn == turnGeneration && !cancelledTurns.contains(turn)
     }
 
     private func finalizeTurnIfNeeded() {

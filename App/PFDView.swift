@@ -165,6 +165,14 @@ struct PFDView: View {
             if let activePad = keypad { keypadOverlay(activePad) }
         }
         .overlay { Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false) }
+        .overlay(alignment: .bottomTrailing) {
+            Color.clear
+                .frame(width: 44, height: 44)
+                .padding(.trailing, 18)
+                .padding(.bottom, 18)
+                .cockpitTip(SplitFullPFDTip(), arrowEdge: .top)
+                .allowsHitTesting(false)
+        }
         .task {
             runways = await NavLibrary.runways()
         }
