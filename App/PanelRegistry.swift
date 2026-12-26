@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Device class
 
@@ -20,6 +23,33 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         if isMac { return .mac }
         if isDuoFolded { return .duoFolded }
         if isDuoUnfolded { return .duoUnfolded }
+        #if canImport(UIKit)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let bounds = UIScreen.main.bounds
+            return inferred(
+                isMac: false,
+                idiomIsPhone: true,
+                screenMinSide: min(bounds.width, bounds.height),
+                screenMaxSide: max(bounds.width, bounds.height)
+            )
+        }
+        #endif
+        return .iPad
+    }
+
+    /// Pure classifier used by tests and by `current()` when posture flags are unknown.
+    static func inferred(
+        isMac: Bool,
+        idiomIsPhone: Bool,
+        screenMinSide: CGFloat,
+        screenMaxSide: CGFloat
+    ) -> DeviceClass {
+        if isMac { return .mac }
+        if idiomIsPhone {
+            if screenMinSide < 560 { return .duoFolded }
+            if screenMaxSide <= 1020 && screenMinSide >= 520 { return .duoUnfolded }
+            return .duoFolded
+        }
         return .iPad
     }
 
@@ -30,6 +60,15 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         case .duoLandscape, .duoPortrait, .flexTabletop: return .duoUnfolded
         case .tabletOrDesktop: return .iPad
         }
+    }
+
+    /// Setup defaults must not treat an iPad Split View as a folded Duo cover.
+    static func setupDevice(metrics: CockpitLayoutMetrics) -> DeviceClass {
+        if metrics.isMac { return .mac }
+        #if canImport(UIKit)
+        if UIDevice.current.userInterfaceIdiom == .pad { return .iPad }
+        #endif
+        return from(metrics: metrics)
     }
 }
 

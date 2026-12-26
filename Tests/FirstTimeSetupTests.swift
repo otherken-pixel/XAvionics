@@ -118,4 +118,104 @@ final class FirstTimeSetupTests: XCTestCase {
         XCTAssertEqual(CockpitConnectionStatus.from(isLive: true, isBench: true).rawValue, "BENCH")
         XCTAssertEqual(CockpitConnectionStatus.from(isLive: false, isBench: false).rawValue, "NO X-PLANE")
     }
+
+    func testConnectionOnlyContinueDoesNotAdvanceIntoFullSetup() {
+        FirstTimeSetupStore.complete()
+        let setup = FirstTimeSetupController()
+        setup.presentConnectionStep()
+        setup.manualHost = "192.168.1.20"
+        setup.advance()
+        XCTAssertFalse(setup.isPresenting)
+        XCTAssertFalse(setup.connectionOnly)
+        XCTAssertEqual(setup.step, .connect)
+        XCTAssertTrue(FirstTimeSetupStore.hasCompleted())
+    }
+
+    func testTypedHostIsRetainedForFinish() {
+        let setup = FirstTimeSetupController()
+        setup.presentIfNeeded(device: .iPad)
+        setup.manualHost = " 192.168.1.44 "
+        XCTAssertEqual(setup.chosenHost, "192.168.1.44")
+        setup.advance()
+        XCTAssertEqual(setup.step, .aircraft)
+        XCTAssertEqual(setup.chosenHost, "192.168.1.44")
+    }
+
+    func testScanExitsPersistedBenchModeBeforeDiscovery() {
+        UserDefaults.standard.set(true, forKey: SettingKey.bench)
+        FirstTimeSetupStore.unlockLocalNetwork()
+        let link = XPlaneLink()
+        link.start(host: "")
+        XCTAssertTrue(link.isBench)
+        link.beginUserDiscovery(host: "192.168.1.20", probeMacLocalhost: false)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: SettingKey.bench))
+        XCTAssertFalse(link.isBench)
+        XCTAssertTrue(link.isBeaconListening)
+        link.stop()
+    }
+
+    func testDuoDeviceClassInferenceAndDefaults() {
+        XCTAssertEqual(
+            DeviceClass.inferred(isMac: false, idiomIsPhone: true, screenMinSide: 466, screenMaxSide: 678),
+            .duoFolded
+        )
+        XCTAssertEqual(
+            DeviceClass.inferred(isMac: false, idiomIsPhone: true, screenMinSide: 626, screenMaxSide: 890),
+            .duoUnfolded
+        )
+        XCTAssertEqual(
+            DeviceClass.inferred(isMac: false, idiomIsPhone: false, screenMinSide: 820, screenMaxSide: 1180),
+            .iPad
+        )
+        XCTAssertEqual(FirstTimeSetupStore.factoryDefaultPanel(for: .duoFolded), .gi275)
+        XCTAssertEqual(FirstTimeSetupStore.panelChoices(for: .duoFolded), [.gi275])
+
+        let setup = FirstTimeSetupController()
+        setup.presentIfNeeded(device: .duoFolded)
+        XCTAssertEqual(setup.defaultPanel, .gi275)
+        setup.updateDeviceClass(.duoUnfolded)
+        XCTAssertEqual(setup.defaultPanel, .duoStack)
+    }
+
+    func testSecondWindowDoesNotResetInProgressSetup() {
+        let setup = FirstTimeSetupController()
+        setup.presentIfNeeded(device: .iPad)
+        setup.skipStep()
+        setup.tailNumber = "N99ZZ"
+        setup.selectedProfileID = AircraftProfile.c172S.id
+        setup.presentIfNeeded(device: .iPad)
+        XCTAssertEqual(setup.step, .aircraft)
+        XCTAssertEqual(setup.tailNumber, "N99ZZ")
+        XCTAssertEqual(setup.selectedProfileID, AircraftProfile.c172S.id)
+        XCTAssertTrue(setup.isPresenting)
+    }
+
+    func testLaunchCountIncrementsOncePerProcess() {
+        FirstTimeSetupStore.complete()
+        XCTAssertEqual(FirstTimeSetupStore.launchCount(), 1)
+        let setup = FirstTimeSetupController()
+        setup.presentIfNeeded(device: .iPad)
+        setup.presentIfNeeded(device: .iPad)
+        XCTAssertEqual(FirstTimeSetupStore.launchCount(), 1)
+    }
+
+    func testRerunClearsLocalNetworkUnlock() {
+        FirstTimeSetupStore.complete()
+        XCTAssertTrue(FirstTimeSetupStore.allowsLocalNetwork())
+        FirstTimeSetupStore.resetForRerun()
+        XCTAssertFalse(FirstTimeSetupStore.hasCompleted())
+        XCTAssertFalse(FirstTimeSetupStore.allowsLocalNetwork())
+    }
+
+    func testBenchPreviewStopsAPreviousLiveDiscoverySocket() {
+        FirstTimeSetupStore.unlockLocalNetwork()
+        let link = XPlaneLink()
+        link.beginUserDiscovery(host: "", probeMacLocalhost: false)
+        XCTAssertTrue(link.isBeaconListening)
+        link.startBenchPreview()
+        XCTAssertTrue(link.isBench)
+        XCTAssertTrue(link.isBenchPreview)
+        XCTAssertFalse(link.isBeaconListening)
+        link.stop()
+    }
 }

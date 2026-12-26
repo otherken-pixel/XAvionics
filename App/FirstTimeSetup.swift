@@ -47,17 +47,31 @@ enum FirstTimeSetupStore {
     static func complete(defaults: UserDefaults = .standard) {
         defaults.set(true, forKey: SettingKey.hasCompletedFirstTimeSetup)
         defaults.set(true, forKey: SettingKey.localNetworkDiscoveryUnlocked)
-        recordLaunch(defaults: defaults)
+        recordLaunchOnce(defaults: defaults)
     }
 
     static func resetForRerun(defaults: UserDefaults = .standard) {
         defaults.set(false, forKey: SettingKey.hasCompletedFirstTimeSetup)
+        defaults.set(false, forKey: SettingKey.localNetworkDiscoveryUnlocked)
     }
 
     static func recordLaunch(defaults: UserDefaults = .standard) {
         let next = defaults.integer(forKey: SettingKey.cockpitLaunchCount) + 1
         defaults.set(next, forKey: SettingKey.cockpitLaunchCount)
     }
+
+    /// Records one cockpit launch for this process. Later windows must not increment again.
+    static func recordLaunchOnce(defaults: UserDefaults = .standard) {
+        guard !didRecordLaunchThisProcess else { return }
+        didRecordLaunchThisProcess = true
+        recordLaunch(defaults: defaults)
+    }
+
+    static func resetProcessFlagsForTests() {
+        didRecordLaunchThisProcess = false
+    }
+
+    private static var didRecordLaunchThisProcess = false
 
     static func launchCount(defaults: UserDefaults = .standard) -> Int {
         defaults.integer(forKey: SettingKey.cockpitLaunchCount)
@@ -156,6 +170,7 @@ enum FirstTimeSetupStore {
         ] {
             defaults.removeObject(forKey: key)
         }
+        resetProcessFlagsForTests()
     }
 }
 
@@ -225,21 +240,37 @@ final class FirstTimeSetupController: ObservableObject {
     @Published var manualHost = ""
     @Published var pairingExpanded = false
     @Published var radioCheckStatus: String?
-    private static var didRecordLaunchThisProcess = false
+    @Published var scanGeneration = 0
+    private var didSeedPresentation = false
+    private(set) var activeDevice: DeviceClass = .iPad
+    private var pausedTrainerForReduceMotion = false
 
     func presentIfNeeded(device: DeviceClass) {
         FirstTimeSetupStore.migrateIfNeeded()
+        activeDevice = device
+        if isPresenting, !connectionOnly {
+            refreshDefaultPanelIfNeeded(for: device)
+            return
+        }
         defaultPanel = FirstTimeSetupStore.resolvedDefaultPanel(for: device)
         selectedProfileID = UserDefaults.standard.string(forKey: SettingKey.aircraftProfile) ?? AircraftProfile.sr22G1.id
         tailNumber = UserDefaults.standard.string(forKey: "practiceTailNumber") ?? FirstTimeSetupStore.defaultTailNumber
         if FirstTimeSetupStore.shouldPresentSetup() {
             connectionOnly = false
-            step = .connect
+            if !didSeedPresentation {
+                step = .connect
+                didSeedPresentation = true
+            }
             isPresenting = true
-        } else if FirstTimeSetupStore.hasCompleted(), !Self.didRecordLaunchThisProcess {
-            Self.didRecordLaunchThisProcess = true
-            FirstTimeSetupStore.recordLaunch()
+        } else if FirstTimeSetupStore.hasCompleted() {
+            FirstTimeSetupStore.recordLaunchOnce()
         }
+    }
+
+    func updateDeviceClass(_ device: DeviceClass) {
+        activeDevice = device
+        guard isPresenting else { return }
+        refreshDefaultPanelIfNeeded(for: device)
     }
 
     func presentConnectionStep() {
@@ -258,15 +289,49 @@ final class FirstTimeSetupController: ObservableObject {
         choseLiveConnection = false
         choseCompanionPairing = false
         showAISetup = false
+        didSeedPresentation = true
+        activeDevice = device
         defaultPanel = FirstTimeSetupStore.resolvedDefaultPanel(for: device)
+        selectedProfileID = UserDefaults.standard.string(forKey: SettingKey.aircraftProfile) ?? AircraftProfile.sr22G1.id
+        tailNumber = UserDefaults.standard.string(forKey: "practiceTailNumber") ?? FirstTimeSetupStore.defaultTailNumber
         isPresenting = true
     }
 
     func advance() {
+        if connectionOnly {
+            dismissConnectionOnly()
+            return
+        }
         switch step {
         case .connect: step = .aircraft
         case .aircraft: step = .aiATC
         case .aiATC: finish()
+        }
+    }
+
+    func notePausedTrainerForReduceMotion() {
+        pausedTrainerForReduceMotion = true
+    }
+
+    func consumePausedTrainerForReduceMotion() -> Bool {
+        let paused = pausedTrainerForReduceMotion
+        pausedTrainerForReduceMotion = false
+        return paused
+    }
+
+    func nextScanGeneration() -> Int {
+        scanGeneration += 1
+        return scanGeneration
+    }
+
+    var chosenHost: String {
+        manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func refreshDefaultPanelIfNeeded(for device: DeviceClass) {
+        let choices = FirstTimeSetupStore.panelChoices(for: device)
+        if !choices.contains(defaultPanel) {
+            defaultPanel = FirstTimeSetupStore.resolvedDefaultPanel(for: device)
         }
     }
 
@@ -286,12 +351,14 @@ final class FirstTimeSetupController: ObservableObject {
         connectionOnly = false
         isScanning = false
         showAISetup = false
+        didSeedPresentation = false
     }
 
     func dismissConnectionOnly() {
         isPresenting = false
         connectionOnly = false
         isScanning = false
+        step = .connect
     }
 
     var scanTimedOut: Bool {

@@ -195,9 +195,17 @@ struct FirstTimeSetupOverlay: View {
                     .foregroundStyle(.white.opacity(0.8))
                 Spacer()
                 if discoveredHost != nil || !setup.manualHost.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Button("Continue") { setup.advance() }
-                        .font(.headline)
-                        .foregroundStyle(.cyan)
+                    Button("Continue") {
+                        let typed = setup.manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let chosen = discoveredHost ?? typed
+                        if !chosen.isEmpty {
+                            onConnect(chosen)
+                        } else if setup.connectionOnly {
+                            setup.dismissConnectionOnly()
+                        }
+                    }
+                    .font(.headline)
+                    .foregroundStyle(.cyan)
                 }
             }
         }

@@ -19,6 +19,7 @@ final class Cockpit: ObservableObject {
     let setup = FirstTimeSetupController()
     nonisolated(unsafe) private var tick: Timer?
     private var didStartFMSBridge = false
+    private var didStartPanelSync = false
 
     deinit {
         tick?.invalidate()
@@ -62,7 +63,6 @@ final class Cockpit: ObservableObject {
         // Closed while training, and since switched back to X-Plane.
         if !UserDefaults.standard.bool(forKey: SettingKey.bench) { navigator.restoreLivePlan() }
         connext.start(navigator: navigator, link: link)
-        panelSync.start(navigator: navigator, link: link, atc: atc)
         startLocalNetworkServicesIfAllowed()
         midi.start(link: link, navigator: navigator, atc: atc)
         keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
@@ -77,23 +77,33 @@ final class Cockpit: ObservableObject {
         }
     }
 
-    /// BECN, FMS UDP, and related LAN sockets stay down until setup finishes or the pilot taps Connect / Scan / Pair.
+    /// BECN, FMS UDP, PanelSync Bonjour, and related LAN sockets stay down until setup finishes or the pilot taps Connect / Scan / Pair.
     func startLocalNetworkServicesIfAllowed() {
         guard FirstTimeSetupStore.allowsLocalNetwork() else { return }
+        if !didStartPanelSync {
+            didStartPanelSync = true
+            panelSync.start(navigator: navigator, link: link, atc: atc)
+        }
         guard !didStartFMSBridge else { return }
         didStartFMSBridge = true
         fmsBridge.start(navigator: navigator, link: link)
     }
 
     func resumeLink(host: String) {
-        if FirstTimeSetupStore.shouldPresentSetup(), !FirstTimeSetupStore.allowsLocalNetwork() {
-            CockpitAudio.shared.setupMuted = true
-            if !link.isBench {
-                link.startBenchPreview()
+        if FirstTimeSetupStore.shouldPresentSetup() {
+            CockpitAudio.shared.setupMuted = setup.step != .aiATC
+            if !FirstTimeSetupStore.allowsLocalNetwork() {
+                if !link.isBench {
+                    link.startBenchPreview()
+                }
+                return
             }
-            return
         }
         startLocalNetworkServicesIfAllowed()
+        if setup.isPresenting, !setup.choseLiveConnection, !setup.choseCompanionPairing {
+            if !link.isBench { link.startBenchPreview() }
+            return
+        }
         link.resume(host: host)
     }
 }

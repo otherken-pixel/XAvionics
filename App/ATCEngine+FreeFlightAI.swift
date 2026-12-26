@@ -134,6 +134,9 @@ extension ATCEngine {
     /// Setup Radio Check: plays a VHF-filtered phrase on the selected TTS engine, then Apple speech if needed.
     func playSetupRadioCheck() async -> String {
         let phrase = "radio check, loud and clear"
+        let wasMuted = CockpitAudio.shared.setupMuted
+        CockpitAudio.shared.setupMuted = false
+        defer { CockpitAudio.shared.setupMuted = wasMuted }
         await prepareHybridTTSConsent()
         if aiVoiceEngine != .appleOnDevice {
             if let wav = await atcTTSRouter.synthesize(

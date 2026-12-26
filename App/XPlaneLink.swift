@@ -229,6 +229,7 @@ final class XPlaneLink: ObservableObject {
     /// Starts BECN discovery after the pilot taps Connect or Scan. Safe to call more than once.
     func beginUserDiscovery(host: String, probeMacLocalhost: Bool = ProcessInfo.processInfo.isiOSAppOnMac) {
         FirstTimeSetupStore.unlockLocalNetwork()
+        UserDefaults.standard.set(false, forKey: SettingKey.bench)
         isBenchPreview = false
         start(host: host)
         if probeMacLocalhost {
@@ -236,9 +237,18 @@ final class XPlaneLink: ObservableObject {
         }
     }
 
+    /// Starts only the BECN listener so the dimmed bench preview can keep flying during Scan.
+    func startBeaconDiscoveryPreservingPreview() {
+        FirstTimeSetupStore.unlockLocalNetwork()
+        startBeaconListener()
+    }
+
     /// Gentle Bench Mode flight behind the first-launch card. Does not persist the bench preference.
     func startBenchPreview() {
-        if isBench { return }
+        if isBenchPreview && isBench { return }
+        if !isBench {
+            stop()
+        }
         isBenchPreview = true
         startBench()
     }

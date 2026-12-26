@@ -317,6 +317,9 @@ struct RootView: View {
                 .onChange(of: metrics.isDuoUnfolded, initial: true) { _, isDuo in
                     applyDefaultDuoScreenIfNeeded(isDuo: isDuo)
                 }
+                .onChange(of: metrics.posture, initial: true) { _, _ in
+                    setup.updateDeviceClass(DeviceClass.setupDevice(metrics: metrics))
+                }
 
                 // Slide-over ATC Coach drawer with tap-outside backdrop (works in Live X-Plane 12 & Offline Bench Mode)
                 if showATC && screen != .atcCoach && !usingSplit {
@@ -467,15 +470,15 @@ struct RootView: View {
                         setup: setup,
                         session: session,
                         metrics: metrics,
-                        device: DeviceClass.from(metrics: metrics),
+                        device: DeviceClass.setupDevice(metrics: metrics),
                         discoveredHost: session.discoveredHost ?? (session.isLive && !session.isBench ? (session.connectedEndpoint.split(separator: ":").first.map(String.init)) : nil),
                         localNetworkDeniedHint: setup.scanTimedOut && session.discoveredHost == nil && !session.isLive,
                         onScan: { beginSetupScan() },
                         onConnect: { connectFromSetup($0) },
                         onBench: { startBenchFromSetup() },
                         onPairCompanion: { pairCompanionFromSetup() },
-                        onApplyAircraft: { applySetupAircraftAndPanel(device: DeviceClass.from(metrics: metrics)) },
-                        onStartFlying: { finishSetup(device: DeviceClass.from(metrics: metrics)) },
+                        onApplyAircraft: { applySetupAircraftAndPanel(device: DeviceClass.setupDevice(metrics: metrics)) },
+                        onStartFlying: { finishSetup(device: DeviceClass.setupDevice(metrics: metrics)) },
                         onRadioCheck: {
                             Task { @MainActor in
                                 setup.radioCheckStatus = await cockpit.atc.playSetupRadioCheck()
@@ -503,6 +506,7 @@ struct RootView: View {
             SettingsView(host: host, screen: screen, bench: bench, discoveredHost: session.discoveredHost, onRunSetupAgain: {
                 showSettings = false
                 setup.presentFullAssistant(device: DeviceClass.current())
+                CockpitAudio.shared.setupMuted = true
                 if !link.isBench { link.startBenchPreview() }
             }) { newHost, newScreen, newBench in
                 bench = newBench
@@ -527,18 +531,27 @@ struct RootView: View {
             }
             setup.presentIfNeeded(device: DeviceClass.current())
             if setup.isPresenting {
-                CockpitAudio.shared.setupMuted = true
+                CockpitAudio.shared.setupMuted = setup.step != .aiATC && !setup.connectionOnly
                 if !link.isBench { link.startBenchPreview() }
-                if reduceMotion && !cockpit.simulator.isPaused { cockpit.simulator.togglePause() }
+                if reduceMotion && !cockpit.simulator.isPaused {
+                    cockpit.simulator.togglePause()
+                    setup.notePausedTrainerForReduceMotion()
+                }
             }
             refreshConnectTipEligibility()
+        }
+        .onChange(of: setup.step) { _, step in
+            if setup.isPresenting {
+                CockpitAudio.shared.setupMuted = step != .aiATC && !setup.connectionOnly
+                restoreBenchPreviewIfNeeded()
+            }
         }
         .onChange(of: screen) { _, new in
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
             if new == .atcCoach { showATC = false }
         }
         .onChange(of: setup.isPresenting) { _, presenting in
-            CockpitAudio.shared.setupMuted = presenting && !setup.connectionOnly
+            CockpitAudio.shared.setupMuted = presenting && !setup.connectionOnly && setup.step != .aiATC
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
     }
@@ -546,6 +559,9 @@ struct RootView: View {
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
         guard isDuo, !didApplyDefaultDuoScreen else { return }
         didApplyDefaultDuoScreen = true
+        let launch = FirstTimeSetupStore.launchScreen(device: .duoUnfolded)
+        // Secondary windows are opened for a specific Screen and must keep that choice.
+        guard screen == launch || screen == .duoStack || screen == .pfd else { return }
         if FirstTimeSetupStore.storedDefaultPanel(for: .duoUnfolded) != nil {
             screen = FirstTimeSetupStore.resolvedDefaultPanel(for: .duoUnfolded)
         } else if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
@@ -556,28 +572,32 @@ struct RootView: View {
     private func beginSetupScan() {
         FirstTimeSetupStore.unlockLocalNetwork()
         cockpit.startLocalNetworkServicesIfAllowed()
+        bench = false
+        setup.choseBench = false
         setup.isScanning = true
         setup.scanStartedAt = Date()
-        if link.isBenchPreview {
+        let generation = setup.nextScanGeneration()
+        if link.isBenchPreview || link.isBench {
             link.stop()
         }
         link.beginUserDiscovery(host: setup.manualHost)
         CockpitHaptics.softkeyTap()
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(FirstTimeSetupStore.discoveryTimeout * 1_000_000_000))
+            guard setup.scanGeneration == generation else { return }
             setup.objectWillChange.send()
-            if setup.isPresenting, setup.step == .connect, session.discoveredHost == nil, !session.isLive, !setup.choseBench {
-                link.startBenchPreview()
-            }
+            restoreBenchPreviewIfNeeded()
         }
     }
 
     private func connectFromSetup(_ rawHost: String) {
         let chosen = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !chosen.isEmpty else { return }
         FirstTimeSetupStore.unlockLocalNetwork()
         cockpit.startLocalNetworkServicesIfAllowed()
         bench = false
         host = chosen
+        setup.manualHost = chosen
         setup.choseLiveConnection = true
         setup.choseBench = false
         navigator.release()
@@ -587,6 +607,15 @@ struct RootView: View {
             setup.dismissConnectionOnly()
         } else {
             setup.advance()
+        }
+    }
+
+    private func restoreBenchPreviewIfNeeded() {
+        guard setup.isPresenting else { return }
+        guard !setup.choseLiveConnection, !setup.choseCompanionPairing else { return }
+        guard session.discoveredHost == nil, !session.isLive || session.isBench else { return }
+        if !link.isBench {
+            link.startBenchPreview()
         }
     }
 
@@ -630,19 +659,32 @@ struct RootView: View {
         if setup.step == .aircraft || setup.step == .aiATC {
             applySetupAircraftAndPanel(device: device)
         }
+        let typedHost = setup.chosenHost
+        if !setup.choseLiveConnection, !typedHost.isEmpty {
+            host = typedHost
+            setup.choseLiveConnection = true
+            bench = false
+        }
         if setup.choseBench {
             bench = true
             if !link.isBench { link.start(host: host) }
         } else if setup.choseLiveConnection || setup.choseCompanionPairing {
             bench = false
+            if setup.choseLiveConnection, !host.isEmpty {
+                link.beginUserDiscovery(host: host)
+            }
         } else if link.isBenchPreview {
             link.stop()
         }
+        let shouldResumeTrainer = setup.consumePausedTrainerForReduceMotion()
         setup.finish()
         CockpitAudio.shared.setupMuted = false
         cockpit.startLocalNetworkServicesIfAllowed()
         if !setup.choseBench && !link.isBench {
             cockpit.resumeLink(host: host)
+        }
+        if shouldResumeTrainer, cockpit.simulator.isPaused, bench || link.isBench {
+            cockpit.simulator.togglePause()
         }
         refreshConnectTipEligibility()
         CockpitHaptics.modeEngage()
