@@ -69,6 +69,10 @@ final class IFRControllerDirector {
     private(set) var ctafCallGrades: [CTAFCallGrade] = []
     private(set) var flightFollowingState: FlightFollowingState = .none
     private(set) var activeLightGunSignal: LightGunSignal? = nil
+    private(set) var releaseStatus: IFRReleaseStatus = .none
+    private(set) var activeHold: HoldingClearance? = nil
+    private(set) var lostCommsExpectation: LostCommsExpectation? = nil
+    private(set) var noGyroActive: Bool = false
 
     /// Optional overrides for deterministic terrain/obstacle/airspace testing.
     var terrainElevationFtProvider: ((GeoPoint) -> Double?)? = nil
@@ -133,6 +137,10 @@ final class IFRControllerDirector {
         ctafCallGrades = []
         flightFollowingState = .none
         activeLightGunSignal = nil
+        releaseStatus = .none
+        activeHold = nil
+        lostCommsExpectation = nil
+        noGyroActive = false
         expectedReadbackItems = []
         lastATCSpokenText = nil
         lastATCNumbersSummary = nil
@@ -650,6 +658,45 @@ final class IFRControllerDirector {
             items.append(.frequency(h.frequencyKhz))
         }
         return items
+    }
+
+    /// Issues an explicit holding clearance per FAA JO 7110.65BB 4-6-1..4-6-4 (Spec Phase 4).
+    func issueHoldingClearance(
+        _ hold: HoldingClearance,
+        snapshot: IFRWorldSnapshot,
+        coachMode: RadioCoachMode
+    ) -> GeminiATCResponse {
+        activeHold = hold
+        let station = clearance.activeFacilityName.isEmpty ? snapshot.currentARTCC.name : clearance.activeFacilityName
+        let role = clearance.activeFacilityRole
+        let text = hold.spokenPhraseology(callsign: snapshot.shortCallsign)
+        let delta = ActiveClearanceDelta(
+            assignedAltFt: hold.altitudeFt,
+            holdInstruction: text
+        )
+        return GeminiATCResponse(
+            shouldRespond: true, stationName: station, facilityRole: role,
+            spokenText: text,
+            clearanceSegments: [text],
+            numbersSummary: "Hold \(hold.cardinalDirection) of \(hold.fix), \(String(format: "%03d", hold.radialDeg)) radial, \(hold.altitudeFt), EFC \(hold.efcUTC)Z.",
+            maskInTranscript: true, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+            pilotSuggestion: coachMode == .checkride ? nil : "Hold \(hold.cardinalDirection) of \(hold.fix) on the \(String(format: "%03d", hold.radialDeg)) radial, maintain \(hold.altitudeFt), EFC \(hold.efcUTC) Zulu, \(snapshot.shortCallsign)."
+        )
+    }
+
+    /// Evaluates 14 CFR § 91.185 lost comms expectations whenever squawk 7600 or COM1 failure occurs.
+    @discardableResult
+    func evaluateLostCommsState(snapshot: IFRWorldSnapshot, meaFt: Int? = nil) -> LostCommsExpectation? {
+        let is7600 = snapshot.radios.squawk == 7600
+        let comFailed = snapshot.activeFailures.contains("COM1_FAILURE")
+        guard is7600 || comFailed else { return nil }
+        let exp = LostCommsExpectation.compute(
+            clearance: clearance,
+            filedRoute: snapshot.filedPlan.routeString,
+            meaFt: meaFt ?? snapshot.estimatedMVA?.estimatedMvaFt
+        )
+        lostCommsExpectation = exp
+        return exp
     }
 
     // MARK: - Closed-Loop 1 Hz Compliance & Milestone Monitor
@@ -1301,7 +1348,31 @@ final class IFRControllerDirector {
         }
 
         if low.contains("cancel ifr") || low.contains("canceling ifr") || low.contains("cancelling ifr") {
-            let delta = ActiveClearanceDelta(assignedSquawk: 1200)
+            // FAA JO 7110.65BB 4-2-10: Airborne IFR cancellation only when in VMC; always allowed on the ground!
+            let inIMC: Bool = {
+                if snapshot.position.onGround { return false }
+                if let tw = trainerWeather {
+                    if let ceil = tw.ceilingFtAGL, ceil < 1000 { return true }
+                    if tw.visibilitySM < 3.0 { return true }
+                }
+                return false
+            }()
+            if inIMC {
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(shortCS), unable to cancel IFR in IMC — advise when VFR and clear of clouds.",
+                    clearanceSegments: ["\(shortCS), unable, advise when in VMC."],
+                    numbersSummary: nil, maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                )
+            }
+            let delta = ActiveClearanceDelta(
+                flightRules: .vfr,
+                assignedSquawk: 1200,
+                radarContact: false,
+                clearApproach: true,
+                clearHold: true
+            )
+            activeHold = nil
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: role,
                 spokenText: "\(shortCS), IFR cancellation received, radar service terminated, squawk VFR, frequency change approved.",
@@ -1309,6 +1380,123 @@ final class IFRControllerDirector {
                 numbersSummary: "Squawk 1200.",
                 maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
                 pilotSuggestion: coachMode == .checkride ? nil : "Squawk VFR, frequency change approved, \(shortCS)."
+            )
+        }
+
+        // Equipment failure / No-gyro vectors (JO 7110.65BB 5-6-2 / 5-10-3, Spec Phase 4)
+        if low.contains("no gyro") || low.contains("no-gyro") || low.contains("lost heading") || low.contains("ahrs fail")
+            || snapshot.activeFailures.contains("HEADING_FAILURE") || snapshot.activeFailures.contains("AHARS_FAILURE") {
+            if low.contains("no gyro") || low.contains("no-gyro") || low.contains("lost heading") || low.contains("ahrs fail") || low.contains("vectors") {
+                let firstTime = !noGyroActive
+                noGyroActive = true
+                let desired = snapshot.tacticalGeometry?.interceptHeadingMag ?? clearance.assignedHdgMag ?? snapshot.position.hdgMag
+                let text = NoGyroVectorEngine.instruction(
+                    callsign: shortCS,
+                    currentTrackMag: snapshot.position.hdgMag,
+                    desiredHeadingMag: desired,
+                    initialCall: firstTime
+                )
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: text,
+                    clearanceSegments: [text],
+                    numbersSummary: "No-gyro vector.",
+                    maskInTranscript: false, updatedClearance: ActiveClearanceDelta(assignedHdgMag: desired),
+                    handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                )
+            }
+        }
+
+        // Amended route / Diversion clearance (JO 7110.65BB 4-2-5, Spec Phase 4)
+        if low.contains("divert") || low.contains("diversion") || low.contains("amend route") || low.contains("reroute") || low.contains("new destination") {
+            let words = rawPilot.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            let newDest = words.last(where: { $0.count == 4 && ($0.hasPrefix("K") || $0.hasPrefix("P")) && $0 != dep && $0 != dst })
+                ?? snapshot.filedPlan.alternate ?? dep
+            let alt = max(clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt, snapshot.estimatedMVA?.estimatedMvaFt ?? 3000)
+            let delta = ActiveClearanceDelta(
+                clearanceLimit: newDest,
+                route: "Direct \(newDest)",
+                assignedAltFt: alt,
+                clearedDirectFix: newDest,
+                clearApproach: true,
+                clearHold: true
+            )
+            activeHold = nil
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), cleared to \(newDest) airport via direct \(newDest), maintain \(alt), altimeter \(altimeter). Read back full clearance.",
+                clearanceSegments: [
+                    "\(cs), cleared to \(newDest) airport via direct \(newDest),",
+                    "maintain \(alt), altimeter \(altimeter)."
+                ],
+                numbersSummary: "Cleared to \(newDest), maintain \(alt).",
+                maskInTranscript: true, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Cleared to \(newDest) direct, maintain \(alt), \(shortCS)."
+            )
+        }
+
+        // Hold request or holding release ("request hold" / "established in the hold" / "ready to leave hold")
+        if low.contains("request hold") || low.contains("expect holding") {
+            let fix = snapshot.filedPlan.activeFix ?? snapshot.tacticalGeometry?.fafIdent ?? dst
+            let alt = clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt
+            let hold = HoldingClearance(
+                fix: fix, radialDeg: 240, rightTurns: true, legMinutes: 1, legNm: nil,
+                altitudeFt: alt, efcUTC: ATCEngine.utcClockTime(minutesFromNow: 15), isPublished: false
+            )
+            return issueHoldingClearance(hold, snapshot: snapshot, coachMode: coachMode)
+        }
+        if activeHold != nil && (low.contains("established in the hold") || low.contains("leave the hold") || low.contains("depart the hold")) {
+            let fix = activeHold!.fix
+            activeHold = nil
+            let delta = ActiveClearanceDelta(clearedDirectFix: dst, clearHold: true)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(shortCS), roger established at \(fix), cleared out of the hold, proceed direct \(dst), expect approach.",
+                clearanceSegments: ["\(shortCS), cleared out of the hold, direct \(dst)."],
+                numbersSummary: "Cleared out of hold, direct \(dst).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Cleared out of the hold direct \(dst), \(shortCS)."
+            )
+        }
+
+        // Release request when holding for release at an untowered airport (JO 7110.65BB 4-3-4)
+        if releaseStatus == .holdForRelease && (low.contains("number one") || low.contains("ready for release") || low.contains("request release")) {
+            releaseStatus = .released
+            let voidStr = ATCEngine.utcClockTime(minutesFromNow: 10)
+            let nowStr = ATCEngine.utcClockTime(minutesFromNow: 0)
+            let delta = ActiveClearanceDelta(isReleasedForTakeoff: true, voidTimeUTC: "\(voidStr)Z")
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(cs), released for departure, clearance void if not off by \(voidStr) Zulu, if not off by \(voidStr) Zulu advise \(station) not later than \(voidStr) Zulu of intentions, time \(nowStr) Zulu.",
+                clearanceSegments: ["\(cs), released for departure, clearance void if not off by \(voidStr) Zulu, time \(nowStr) Zulu."],
+                numbersSummary: "Released, void \(voidStr)Z.",
+                maskInTranscript: true, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                pilotSuggestion: coachMode == .checkride ? nil : "Released for departure, void \(voidStr) Zulu, \(shortCS)."
+            )
+        }
+
+        // Climb via / Descend via / Resume own navigation (JO 7110.65BB 4-5-7)
+        if low.contains("climb via") || low.contains("descend via") {
+            let isClimb = low.contains("climb via")
+            let rest: AltitudeRestriction = isClimb ? .climbVia : .descendVia
+            let delta = ActiveClearanceDelta(altitudeRestriction: rest, resumeOwnNavigation: true)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(shortCS), \(isClimb ? "climb via" : "descend via") the published procedure, altimeter \(altimeter).",
+                clearanceSegments: ["\(shortCS), \(isClimb ? "climb via" : "descend via") published procedure."],
+                numbersSummary: "Altimeter \(altimeter).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+            )
+        }
+        if low.contains("resume own navigation") || low.contains("direct ") {
+            let fix = snapshot.filedPlan.activeFix ?? dst
+            let delta = ActiveClearanceDelta(clearedDirectFix: fix, resumeOwnNavigation: true)
+            return GeminiATCResponse(
+                shouldRespond: true, stationName: station, facilityRole: role,
+                spokenText: "\(shortCS), cleared direct \(fix), resume own navigation.",
+                clearanceSegments: ["\(shortCS), cleared direct \(fix), resume own navigation."],
+                numbersSummary: "Direct \(fix).",
+                maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
             )
         }
 
@@ -1429,10 +1617,26 @@ final class IFRControllerDirector {
                     numbersSummary: nil, maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
                 )
             }
+            // Post-landing runway exit on Tower -> hand off to Destination Ground (Spec Phase 4)
+            if role == "tower" && low.contains("clear of") {
+                if let gnd = snapshot.nearbyFacilities.first(where: { $0.airport == dst && $0.role == "ground" })
+                    ?? snapshot.nearbyFacilities.first(where: { $0.airport == dep && $0.role == "ground" }) {
+                    let freqStr = String(format: "%.3f", Double(gnd.frequencyKhz) / 1000.0)
+                    let handoff = FacilityHandoff(stationName: gnd.name, frequencyKhz: gnd.frequencyKhz, facilityRole: "ground")
+                    return GeminiATCResponse(
+                        shouldRespond: true, stationName: station, facilityRole: "tower",
+                        spokenText: "\(shortCS), contact \(gnd.name) on \(freqStr).",
+                        clearanceSegments: ["\(shortCS), contact \(gnd.name) on \(freqStr)."],
+                        numbersSummary: "\(gnd.name) \(freqStr).",
+                        maskInTranscript: false, updatedClearance: nil, handoff: handoff, readbackAudit: nil,
+                        pilotSuggestion: coachMode == .checkride ? nil : "Ground \(freqStr), \(shortCS)."
+                    )
+                }
+            }
             let rwy = snapshot.weather.activeDepRunway ?? snapshot.weather.activeDstRunway
-            let twy = Self.spokenTaxiRoute(from: snapshot.depTaxiways.isEmpty ? snapshot.dstTaxiways : snapshot.depTaxiways)
+            let twy = Self.spokenTaxiRoute(from: snapshot.dstTaxiways.isEmpty ? snapshot.depTaxiways : snapshot.dstTaxiways)
             let viaClause = twy.map { " via \($0)" } ?? ""
-            let target = low.contains("taxi back") && rwy != nil ? "to runway \(ReadbackItem.displayRunway(rwy!))" : "to the ramp"
+            let target = low.contains("taxi back") && rwy != nil ? "to runway \(ReadbackItem.displayRunway(rwy!))" : "to parking"
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: role == "tower" ? "ground" : role,
                 spokenText: "\(shortCS), taxi \(target)\(viaClause).",
@@ -1612,20 +1816,23 @@ final class IFRControllerDirector {
             let gnd = snapshot.nearbyFacilities.first(where: { $0.airport == dep && $0.role == "ground" })
             let hasTower = snapshot.nearbyFacilities.contains(where: { $0.airport == dep && $0.role == "tower" })
 
-            // Untowered airport: include FAA 7110.65BB 4-3-4 release & UTC clearance void time
+            // Untowered airport: support hold-for-release or immediate release with UTC void time (JO 7110.65BB 4-3-4)
             let voidClause: String
             let voidUTC: String?
             if !hasTower {
-                let now = Date()
-                let voidDate = now.addingTimeInterval(10 * 60)
-                let fmt = DateFormatter()
-                fmt.dateFormat = "HHmm"
-                fmt.timeZone = TimeZone(identifier: "UTC")
-                let voidStr = fmt.string(from: voidDate)
-                let nowStr = fmt.string(from: now)
-                voidUTC = "\(voidStr)Z"
-                voidClause = " Released for departure, clearance void if not off by \(voidStr) Zulu, if not off by \(voidStr) Zulu advise \(station) not later than \(voidStr) Zulu of intentions, time \(nowStr) Zulu."
+                if low.contains("at the ramp") || low.contains("hold for release") {
+                    releaseStatus = .holdForRelease
+                    voidUTC = nil
+                    voidClause = " Hold for release, advise number one for departure."
+                } else {
+                    releaseStatus = .released
+                    let voidStr = ATCEngine.utcClockTime(minutesFromNow: 10)
+                    let nowStr = ATCEngine.utcClockTime(minutesFromNow: 0)
+                    voidUTC = "\(voidStr)Z"
+                    voidClause = " Released for departure, clearance void if not off by \(voidStr) Zulu, if not off by \(voidStr) Zulu advise \(station) not later than \(voidStr) Zulu of intentions, time \(nowStr) Zulu."
+                }
             } else {
+                releaseStatus = .none
                 voidUTC = nil
                 voidClause = ""
             }
@@ -1712,7 +1919,8 @@ final class IFRControllerDirector {
         // Priority 11: Tower pattern entry & landing clearance — ONLY in reply to matching request, airborne, with Tower (Spec 1.7 & 3.4)
         if role == "tower" && !snapshot.position.onGround {
             // Initial inbound VFR callout (e.g., "10 miles north inbound for landing") -> pattern entry + two-way Class D comms
-            if (low.contains("miles") || low.contains("inbound")) && !low.contains("final") && !low.contains("base") && !low.contains("downwind") && clearance.clearedApproach == nil {
+            let isInstrumentInbound = low.contains("ils") || low.contains("rnav") || low.contains("localizer") || low.contains("vor") || low.contains("full stop")
+            if (low.contains("miles") || low.contains("inbound")) && !isInstrumentInbound && !low.contains("final") && !low.contains("base") && !low.contains("downwind") && clearance.clearedApproach == nil {
                 if let rwy = clearance.clearedRunway ?? snapshot.weather.activeDstRunway {
                     let rwyDisplay = ReadbackItem.displayRunway(rwy)
                     let delta = ActiveClearanceDelta(clearedRunway: rwy, airspacePermission: .twoWayEstablished)
@@ -1734,24 +1942,97 @@ final class IFRControllerDirector {
             }
         }
 
-        // Priority 12: Approach request
+        // Priority 12: Approach request (vectors, own nav via transition, visual, contact, circling, equipment-aware — Spec Phase 4)
         if !snapshot.position.onGround &&
-           (low.contains("approach") || low.contains("ils") || low.contains("rnav") || low.contains("vectors") || low.contains("localizer")) {
-            if let hint = snapshot.tacticalGeometry {
-                return makeApproachVectorResponse(hint: hint, cs: cs, shortCS: shortCS, station: station, role: role, coachMode: coachMode)
-            } else if let app = snapshot.availableApproaches.first {
-                let spokenApp = Self.spokenApproachName(approachTitle: app.name, runway: app.runway)
-                let currentAlt = clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt
-                let safeAlt = app.minSafeAltFt.map { min($0, currentAlt) } ?? currentAlt
-                let delta = ActiveClearanceDelta(assignedAltFt: safeAlt, clearedRunway: app.runway)
+           (low.contains("approach") || low.contains("ils") || low.contains("rnav") || low.contains("vor") || low.contains("vectors") || low.contains("localizer") || low.contains("visual") || low.contains("contact") || low.contains("circle") || low.contains("airport in sight")) {
+            let selection = IFRApproachSelector.selectApproach(
+                available: snapshot.availableApproaches,
+                activeRunway: snapshot.weather.activeDstRunway,
+                ceilingFtAGL: trainerWeather?.ceilingFtAGL,
+                visibilitySM: trainerWeather?.visibilitySM,
+                activeFailures: snapshot.activeFailures,
+                pilotRequest: rawPilot
+            )
+            if let denial = selection.denialReason {
                 return GeminiATCResponse(
                     shouldRespond: true, stationName: station, facilityRole: role,
-                    spokenText: "\(cs), expect vectors \(spokenApp), maintain \(safeAlt), altimeter \(altimeter).",
-                    clearanceSegments: ["\(cs), expect vectors \(spokenApp), maintain \(safeAlt)."],
-                    numbersSummary: "Expect \(spokenApp), maintain \(safeAlt).",
-                    maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
-                    pilotSuggestion: coachMode == .checkride ? nil : "Expect \(spokenApp), maintain \(safeAlt), \(shortCS)."
+                    spokenText: "\(shortCS), \(denial)",
+                    clearanceSegments: ["\(shortCS), \(denial)"],
+                    numbersSummary: nil, maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
                 )
+            }
+            switch selection.kind {
+            case .contact:
+                let delta = ActiveClearanceDelta(clearedApproach: "Contact Approach", clearedRunway: snapshot.weather.activeDstRunway)
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(cs), cleared contact approach to \(dst) airport, altimeter \(altimeter).",
+                    clearanceSegments: ["\(cs), cleared contact approach to \(dst) airport."],
+                    numbersSummary: "Cleared contact approach.",
+                    maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                )
+            case .visual:
+                guard clearance.flightRules == .ifr else { break } // Visual approach is IFR-only (7110.65BB 7-4-1)
+                let rwy = selection.circlingRunway ?? snapshot.weather.activeDstRunway
+                let rwyStr = rwy.map { " runway \(ReadbackItem.displayRunway($0))" } ?? ""
+                let delta = ActiveClearanceDelta(clearedApproach: "Visual\(rwyStr)", clearedRunway: rwy)
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(cs), cleared visual approach\(rwyStr) to \(dst), altimeter \(altimeter).",
+                    clearanceSegments: ["\(cs), cleared visual approach\(rwyStr)."],
+                    numbersSummary: "Cleared visual approach\(rwyStr).",
+                    maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                )
+            case .circling:
+                if let app = selection.approach {
+                    let spokenApp = Self.spokenApproachName(approachTitle: app.name, runway: app.runway)
+                    let circleRwy = selection.circlingRunway ?? app.runway
+                    let delta = ActiveClearanceDelta(clearedApproach: app.name, clearedRunway: circleRwy)
+                    return GeminiATCResponse(
+                        shouldRespond: true, stationName: station, facilityRole: role,
+                        spokenText: "\(cs), cleared \(spokenApp), circle to land runway \(ReadbackItem.displayRunway(circleRwy)), altimeter \(altimeter).",
+                        clearanceSegments: ["\(cs), cleared \(spokenApp), circle to land runway \(ReadbackItem.displayRunway(circleRwy))."],
+                        numbersSummary: "Cleared \(spokenApp), circle runway \(ReadbackItem.displayRunway(circleRwy)).",
+                        maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                    )
+                }
+            case .ownNavTransition:
+                if let app = selection.approach, let trans = selection.transitionFix {
+                    let spokenApp = Self.spokenApproachName(approachTitle: app.name, runway: app.runway)
+                    let currentAlt = clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt
+                    let crossAlt = app.minSafeAltFt.map { min($0, currentAlt) } ?? currentAlt
+                    let delta = ActiveClearanceDelta(
+                        assignedAltFt: crossAlt,
+                        altitudeRestriction: .atOrAbove,
+                        clearedDirectFix: trans,
+                        clearedApproach: app.name,
+                        clearedRunway: app.runway
+                    )
+                    return GeminiATCResponse(
+                        shouldRespond: true, stationName: station, facilityRole: role,
+                        spokenText: "\(cs), cleared direct \(trans), cross \(trans) at or above \(crossAlt), cleared \(spokenApp).",
+                        clearanceSegments: ["\(cs), cleared direct \(trans), cross \(trans) at or above \(crossAlt), cleared \(spokenApp)."],
+                        numbersSummary: "Direct \(trans), at or above \(crossAlt), cleared \(spokenApp).",
+                        maskInTranscript: true, updatedClearance: delta, handoff: nil, readbackAudit: nil, pilotSuggestion: nil
+                    )
+                }
+            case .vectorsPTAC:
+                if let hint = snapshot.tacticalGeometry {
+                    return makeApproachVectorResponse(hint: hint, cs: cs, shortCS: shortCS, station: station, role: role, coachMode: coachMode)
+                } else if let app = selection.approach {
+                    let spokenApp = Self.spokenApproachName(approachTitle: app.name, runway: app.runway)
+                    let currentAlt = clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt
+                    let safeAlt = app.minSafeAltFt.map { min($0, currentAlt) } ?? currentAlt
+                    let delta = ActiveClearanceDelta(assignedAltFt: safeAlt, clearedRunway: app.runway)
+                    return GeminiATCResponse(
+                        shouldRespond: true, stationName: station, facilityRole: role,
+                        spokenText: "\(cs), expect vectors \(spokenApp), maintain \(safeAlt), altimeter \(altimeter).",
+                        clearanceSegments: ["\(cs), expect vectors \(spokenApp), maintain \(safeAlt)."],
+                        numbersSummary: "Expect \(spokenApp), maintain \(safeAlt).",
+                        maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                        pilotSuggestion: coachMode == .checkride ? nil : "Expect \(spokenApp), maintain \(safeAlt), \(shortCS)."
+                    )
+                }
             }
         }
 

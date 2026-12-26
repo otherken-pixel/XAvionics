@@ -200,7 +200,7 @@ struct IFRWorldSnapshot: Codable {
         let runwayMismatchWarning: String?
     }
 
-    struct AvailableApproach: Codable {
+    struct AvailableApproach: Codable, Equatable {
         let name: String
         let runway: String
         let transitions: [String]
