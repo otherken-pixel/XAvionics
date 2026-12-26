@@ -473,4 +473,83 @@ final class PilotProfileCloudSyncTests: XCTestCase {
     func testMissingCloudKitSchemaIsTreatedAsEmptyRemote() {
         XCTAssertTrue(CloudKitPrivateTransport.isMissingSchema(CKError(.unknownItem)))
     }
+
+    func testDefaultPanelAndPresetBumpLayoutTimestamp() {
+        let profile = PilotProfile.makeDefault(name: "Layout", from: defaults)
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        let before = profiles.activeProfile!.layout(for: .iPad).updatedAt
+        profiles.setDefaultPanelOnOpen(.mfd, device: .iPad)
+        XCTAssertGreaterThan(profiles.activeProfile!.layout(for: .iPad).updatedAt, before)
+        let preset = profiles.savePreset(name: "Night", screen: .pfdGtn, device: .iPad)!
+        let mid = profiles.activeProfile!.layout(for: .iPad).updatedAt
+        _ = profiles.applyPreset(preset.id)
+        XCTAssertGreaterThanOrEqual(profiles.activeProfile!.layout(for: .iPad).updatedAt, mid)
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .iPad).lastScreen, Screen.pfdGtn.rawValue)
+    }
+
+    func testApplyingProfileDoesNotRewriteLayoutsFromObservers() {
+        var profile = PilotProfile.makeDefault(from: defaults)
+        var duo = profile.layout(for: .duoUnfolded)
+        duo.paneChoices["duoSplitRightPane"] = "ATC"
+        duo.updatedAt = Date(timeIntervalSince1970: 10)
+        profile.setLayout(duo, for: .duoUnfolded)
+        var ipad = profile.layout(for: .iPad)
+        ipad.splitOrFull = "full"
+        ipad.updatedAt = Date(timeIntervalSince1970: 11)
+        profile.setLayout(ipad, for: .iPad)
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        profiles.applyActiveProfileToRuntime()
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .duoUnfolded).paneChoices["duoSplitRightPane"], "ATC")
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .iPad).splitOrFull, "full")
+        XCTAssertEqual(profiles.activeProfile?.layout(for: .duoUnfolded).updatedAt, Date(timeIntervalSince1970: 10))
+    }
+
+    func testDeletedProfileKeyDoesNotFallBackToLegacy() {
+        let profileA = UUID()
+        let profileB = UUID()
+        ProviderKeychain.rememberProfileIDs([profileA, profileB])
+        ProviderKeychain.activeProfileID = nil
+        _ = ProviderKeychain.save("legacy-shared", slot: .gemini)
+        _ = ProviderKeychain.save("key-a", slot: .gemini, profileID: profileA)
+        ProviderKeychain.delete(.gemini, profileID: profileA)
+        XCTAssertNil(ProviderKeychain.load(.gemini, profileID: profileA))
+        XCTAssertEqual(ProviderKeychain.load(.gemini, profileID: profileB), "legacy-shared")
+        ProviderKeychain.forgetProfileID(profileA)
+        XCTAssertEqual(ProviderKeychain.load(.gemini, profileID: profileB), "legacy-shared")
+    }
+
+    func testSyncUnionsRemoteCoachingBeforeReloadingATC() async {
+        let profile = profiles.migrateFromUserDefaultsIfNeeded()
+        defaults.set(true, forKey: CoachingSessionStore.importedDefaultsKey)
+        coaching.bootstrap(profileID: profile.id)
+        let mock = MockCloudProfileTransport()
+        let remoteSession = CoachingSessionRecord(
+            sessionID: UUID(),
+            profileID: profile.id,
+            timestamp: Date(),
+            scenarioID: "remote-flight",
+            kind: .debrief,
+            overallScore: 91,
+            grade: "CHECKRIDE PASS · SHARP",
+            categoryScores: ["readbacks": 91],
+            readbackAccuracy: 91,
+            mistakes: [],
+            deviceClass: .iPad,
+            title: "Remote hop",
+            route: "A-B",
+            stepsCompleted: 9,
+            totalSteps: 10
+        )
+        mock.sessions = [remoteSession]
+        let atc = ATCEngine()
+        profiles.attach(atc: atc)
+        let sync = CloudProfileSyncEngine.testing(profiles: profiles, coaching: coaching, transport: mock)
+        await sync.sync()
+        XCTAssertEqual(sync.status, .synced)
+        XCTAssertTrue(coaching.sessions.contains { $0.sessionID == remoteSession.sessionID })
+        atc.restoreCoachingHistory(from: coaching, profileID: profile.id)
+        XCTAssertEqual(atc.completedScenarioGrades["remote-flight"], "CHECKRIDE PASS · SHARP")
+        XCTAssertEqual(atc.debriefReports.first?.scenarioTitle, "Remote hop")
+        XCTAssertEqual(atc.debriefReports.first?.totalSteps, 10)
+    }
 }

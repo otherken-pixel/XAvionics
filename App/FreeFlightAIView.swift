@@ -170,20 +170,24 @@ struct FreeFlightAIView: View {
                 }
             }
 
-            if atc.aiProvider == .gemini {
+            if ATCRealtimeCapability.supportsRealtimeVoice(atc.aiProvider) {
                 Picker("Voice Mode", selection: $atc.aiPipelineMode) {
                     ForEach(GeminiATCPipelineMode.allCases) { mode in
-                        Text(mode.shortLabel).tag(mode)
+                        Text(mode.transportLabel).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: atc.aiPipelineMode) { _, mode in
-                    if mode == .liveRealtime && atc.aiProvider == .gemini && ProviderKeychain.hasKey(.gemini) && atc.filedIFRFlight != nil {
-                        Task { await atc.connectGeminiLiveSession() }
+                    if mode == .liveRealtime && ProviderKeychain.hasKey(atc.aiProvider.keySlot) && atc.filedIFRFlight != nil {
+                        Task { await atc.connectRealtimeSession() }
                     } else {
-                        atc.liveSession.disconnect()
+                        atc.disconnectAllRealtimeSessions()
                     }
                 }
+            } else {
+                Text("Claude is Hybrid PTT only (no API audio).")
+                    .font(.caption2)
+                    .foregroundStyle(.gray)
             }
 
             Picker("Controller Voice", selection: $atc.aiVoiceEngine) {

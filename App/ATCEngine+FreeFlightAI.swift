@@ -50,8 +50,12 @@ extension ATCEngine {
         ProviderKeychain.delete(provider.keySlot)
         refreshOnlineAIKeyState()
         aiTestStatus = nil
-        if provider == .gemini || aiProvider == provider {
-            liveSession.disconnect()
+        if provider == aiProvider || provider == .gemini {
+            disconnectAllRealtimeSessions()
+        } else if provider == .grok {
+            grokRealtimeSession.disconnect()
+        } else if provider == .openai {
+            openaiRealtimeSession.disconnect()
         }
         if !hasActiveProviderKey {
             aiUsingOfflineFallback = true
@@ -240,11 +244,10 @@ extension ATCEngine {
             // Real weather for ATIS and the runway in use; the monitor fetches it.
             lastMetarFetch = .distantPast
 
-            // Live 1 is Gemini-only. Other providers use the hybrid PTT path.
-            if aiPipelineMode == .liveRealtime && aiProvider == .gemini && ProviderKeychain.hasKey(.gemini) {
-                await connectGeminiLiveSession()
+            if usesRealtimeVoice && ProviderKeychain.hasKey(aiProvider.keySlot) {
+                await connectRealtimeSession()
             } else {
-                liveSession.disconnect()
+                disconnectAllRealtimeSessions()
             }
 
             refreshFreeFlightLiveChecks()
@@ -283,7 +286,7 @@ extension ATCEngine {
         beginAISession()
         cancelMicStart()
         _ = stopFreeFlightMicCapture()
-        liveSession.disconnect()
+        disconnectAllRealtimeSessions()
         if let flight = filedIFRFlight {
             let scores = ifrDirector.buildDebriefCategoryScores()
             let rbPct = scores.readbacksPct
@@ -416,22 +419,30 @@ extension ATCEngine {
         frequencyWarning = nil
         hasUnreadATC = false
 
-        if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected {
+        if usesRealtimeVoice, let realtime = activeRealtimeProvider, realtime.isConnected {
+            guard AIThirdPartyConsent.hasConsented(aiProvider) else {
+                disconnectAllRealtimeSessions()
+                finishMicStart(start)
+                return
+            }
             let snap = ifrDirector.buildSnapshot(
                 callsign: tailNumber, link: link, navigator: navigator,
                 book: book, triggerReason: "pilot_transmission"
             )
-            // Apply the exact same frequency check & two-state handoffs before Live 1 PTT (Spec 2.5)
+            // Apply the exact same frequency check & two-state handoffs before realtime PTT (Spec 2.5)
             guard gateFrequencyForPilotTransmission(snapshot: snap, pilotText: nil) else {
                 finishMicStart(start)
                 return
             }
             if let snapJSON = try? String(data: JSONEncoder().encode(snap), encoding: .utf8) {
-                liveSession.sendSilentContext(snapJSON)
+                realtime.sendSilentContext(snapJSON)
             }
             livePendingPCMChunks.removeAll(keepingCapacity: true)
             livePendingDelta = nil
-            liveSession.beginPTT()
+            realtimeReplyBuffer.reset()
+            realtimeTurnFinalized = false
+            realtimeTurnAccepted = false
+            realtime.beginPTT()
         }
         Task { @MainActor in
             await startFreeFlightMicCaptureAsync(start: start)
@@ -443,14 +454,14 @@ extension ATCEngine {
         if isStartingMic {
             // Let go before the microphone opened: nothing was said.
             cancelMicStart()
-            if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected { liveSession.endPTT() }
+            if usesRealtimeVoice, let realtime = activeRealtimeProvider, realtime.isConnected { realtime.endPTT() }
             return
         }
         guard isListeningMic else { return }
         let (wavData, localTranscript) = stopFreeFlightMicCapture()
 
-        if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected {
-            liveSession.endPTT()
+        if usesRealtimeVoice, let realtime = activeRealtimeProvider, realtime.isConnected {
+            realtime.endPTT()
             return
         }
 
@@ -476,7 +487,7 @@ extension ATCEngine {
         frequencyWarning = nil
         hasUnreadATC = false
 
-        if aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected {
+        if usesRealtimeVoice, let realtime = activeRealtimeProvider, realtime.isConnected {
             let snap = ifrDirector.buildSnapshot(
                 callsign: tailNumber, link: link, navigator: navigator,
                 book: book, triggerReason: "pilot_transmission"
@@ -491,11 +502,14 @@ extension ATCEngine {
                 needsReadbackCorrection = audit.requiresCorrection
             }
             if let snapJSON = try? String(data: JSONEncoder().encode(snap), encoding: .utf8) {
-                liveSession.sendSilentContext(snapJSON)
+                realtime.sendSilentContext(snapJSON)
             }
             livePendingPCMChunks.removeAll(keepingCapacity: true)
             livePendingDelta = nil
-            liveSession.sendTextTurn(trimmed, immediate: true)
+            realtimeReplyBuffer.reset()
+            realtimeTurnFinalized = false
+            realtimeTurnAccepted = false
+            realtime.sendTextTurn(trimmed, immediate: true)
             broadcastATCSync()
             return
         }
@@ -905,14 +919,40 @@ extension ATCEngine {
         }
     }
 
-    // MARK: - Gemini Live 1 Connection
+    // MARK: - Realtime Voice Connection (Gemini Live / Grok / OpenAI)
 
     func connectGeminiLiveSession() async {
-        guard aiProvider == .gemini, ProviderKeychain.hasKey(.gemini), filedIFRFlight != nil else { return }
-        guard await ensureProviderConsent(.gemini) else {
-            aiStatusLine = "Consent required before Gemini Live 1"
+        await connectRealtimeSession()
+    }
+
+    func connectRealtimeSession() async {
+        guard usesRealtimeVoice, filedIFRFlight != nil else { return }
+        let provider = aiProvider
+        let session = aiSession
+        guard ProviderKeychain.hasKey(provider.keySlot) else {
+            aiStatusLine = "\(provider.displayName) API key not configured"
             return
         }
+        // Guideline 5.1.2(i): consent before any realtime WebSocket leaves the device.
+        guard await ensureProviderConsent(provider) else {
+            aiStatusLine = "Consent required before \(provider.displayName) realtime voice"
+            return
+        }
+        // Consent can take arbitrarily long; re-check the live session before opening a socket.
+        guard session == aiSession,
+              filedIFRFlight != nil,
+              usesRealtimeVoice,
+              aiProvider == provider,
+              ProviderKeychain.hasKey(provider.keySlot),
+              AIThirdPartyConsent.hasConsented(provider) else { return }
+        guard ATCRealtimeConnectGate.canOpenSocket(
+            provider: provider,
+            hasKey: true,
+            hasConsent: AIThirdPartyConsent.hasConsented(provider)
+        ) else { return }
+        guard let apiKey = ProviderKeychain.load(provider.keySlot), !apiKey.isEmpty else { return }
+        guard let realtime = activeRealtimeProvider, realtime.id == provider else { return }
+
         let snap = ifrDirector.buildSnapshot(
             callsign: tailNumber,
             link: link,
@@ -921,9 +961,45 @@ extension ATCEngine {
             triggerReason: "session_init"
         )
         let snapJSON = (try? String(data: JSONEncoder().encode(snap), encoding: .utf8)) ?? "{}"
-        let voice = GeminiATCClient.voiceName(for: activeIFRClearance.activeFacilityRole)
+        bindRealtimeCallbacks(realtime)
+        if provider == .openai {
+            openaiRealtimeSession.selectModel(openaiRealtimeModel)
+        }
+        do {
+            if provider == .gemini {
+                let voice = GeminiATCClient.voiceName(for: activeIFRClearance.activeFacilityRole)
+                try await liveSession.connect(
+                    voice: voice,
+                    systemInstruction: GeminiATCClient.ifrSystemInstruction(coachMode: coachMode),
+                    initialSnapshotJSON: snapJSON,
+                    apiKey: apiKey
+                )
+            } else {
+                try await realtime.connect(
+                    apiKey: apiKey,
+                    systemInstruction: GeminiATCClient.ifrSystemInstruction(coachMode: coachMode),
+                    snapshotJSON: snapJSON
+                )
+            }
+            guard session == aiSession,
+                  filedIFRFlight != nil,
+                  usesRealtimeVoice,
+                  aiProvider == provider,
+                  AIThirdPartyConsent.hasConsented(provider) else {
+                disconnectAllRealtimeSessions()
+                return
+            }
+            aiStatusLine = "\(provider.displayName) Realtime Ready · \(activeIFRClearance.activeFacilityName)"
+        } catch {
+            guard session == aiSession, !(error is CancellationError) else { return }
+            if liveReconnect != nil { return }
+            frequencyWarning = "\(provider.displayName) realtime failed (\(error.localizedDescription)) — using Hybrid PTT pipeline."
+            aiPipelineMode = .structured
+        }
+    }
 
-        liveSession.onUserTranscript = { [weak self] text in
+    private func bindRealtimeCallbacks(_ realtime: any ATCRealtimeProvider) {
+        realtime.onUserTranscript = { [weak self] text in
             guard let self, !text.isEmpty else { return }
             self.appendLog(.pilot, station: self.currentTxBadge(), text: text, badge: "LIVE")
             if let audit = self.ifrDirector.gradePendingReadback(pilotText: text) {
@@ -932,108 +1008,115 @@ extension ATCEngine {
             }
             self.broadcastATCSync()
         }
-        liveSession.onAudioPCM24k = { [weak self] pcm in
-            // Buffer Live 1 audio until transcript passes ATCReplyValidator (Spec 2.5: checks finish before audio plays)
+        realtime.onAudioPCM = { [weak self] pcm in
+            // Buffer realtime audio until transcript passes ATCReplyValidator (Spec 2.5).
+            self?.realtimeReplyBuffer.appendAudio(pcm)
             self?.livePendingPCMChunks.append(pcm)
         }
-        liveSession.onClearanceUpdate = { [weak self] delta in
-            // Hold delta until validated with the final transcript
-            self?.livePendingDelta = delta
-        }
-        liveSession.onModelTranscript = { [weak self] text, isFinal in
-            guard let self, isFinal, !text.isEmpty else { return }
-            let currentSnap = self.ifrDirector.buildSnapshot(
-                callsign: self.tailNumber, link: self.link, navigator: self.navigator,
-                book: self.book, triggerReason: "live_validation"
-            )
-            let candidate = GeminiATCResponse(
-                shouldRespond: true,
-                stationName: self.activeIFRClearance.activeFacilityName,
-                facilityRole: self.activeIFRClearance.activeFacilityRole,
-                spokenText: text,
-                clearanceSegments: [text],
-                numbersSummary: nil,
-                maskInTranscript: self.livePendingDelta != nil,
-                updatedClearance: self.livePendingDelta,
-                handoff: nil,
-                readbackAudit: nil,
-                pilotSuggestion: nil
-            )
-            let check = ATCReplyValidator.validate(response: candidate, snapshot: currentSnap)
-            let bufferedAudio = self.livePendingPCMChunks
-            self.livePendingPCMChunks.removeAll(keepingCapacity: true)
-            self.livePendingDelta = nil
-
-            if check.isValid {
-                self.ifrDirector.apply(candidate)
-                self.activeIFRClearance = self.ifrDirector.clearance
-                self.appendLog(
-                    .atc,
-                    station: candidate.stationName,
-                    text: text,
-                    badge: "LIVE 1",
-                    isMasked: self.copyByEarEnabled && candidate.maskInTranscript
-                )
-                for chunk in bufferedAudio {
-                    CockpitAudio.shared.enqueueLiveRadioPCM(chunk, distanceFactor: 0.10)
+        realtime.onClearanceUpdate = { [weak self] delta in
+            guard let self else { return }
+            if self.realtimeTurnFinalized {
+                // Late commit_clearance after the spoken turn: apply only if that turn was accepted.
+                if self.realtimeTurnAccepted {
+                    self.ifrDirector.applyClearanceDelta(delta)
+                    self.activeIFRClearance = self.ifrDirector.clearance
+                    self.refreshFreeFlightLiveChecks()
+                    self.broadcastATCSync()
                 }
-            } else {
-                // Rejected Live 1 reply: drop buffered audio, log rejection, speak deterministic offline reply
-                self.ifrDirector.recordRejection(RejectedReplyRecord(
-                    timestamp: Date(), attempt: 1, spokenText: text, reasons: check.reasons
-                ))
-                Log.ai.warning("Live 1 reply rejected: \(check.reasons.joined(separator: " "), privacy: .public)")
-                let safe = self.ifrDirector.offlineFallbackResponse(snapshot: currentSnap, pilotText: nil, coachMode: self.coachMode)
-                self.ifrDirector.apply(safe)
-                self.activeIFRClearance = self.ifrDirector.clearance
-                self.appendLog(
-                    .atc,
-                    station: safe.stationName,
-                    text: safe.spokenText,
-                    badge: "OFFLINE",
-                    isMasked: self.copyByEarEnabled && safe.maskInTranscript
-                )
-                self.speakFreeFlightText(safe.spokenText, facilityRole: safe.facilityRole, slower: false)
+                return
             }
-            self.refreshFreeFlightLiveChecks()
-            self.broadcastATCSync()
+            self.realtimeReplyBuffer.holdClearance(delta)
+            self.livePendingDelta = delta
+        }
+        realtime.onModelTranscript = { [weak self] text, isFinal in
+            guard let self, isFinal, !text.isEmpty else { return }
+            self.finishRealtimeControllerTurn(transcript: text)
+        }
+        realtime.onError = { error in
+            Log.ai.error("Realtime session error: \(error.localizedDescription, privacy: .public)")
         }
         liveSession.onTurnIdle = nil
         liveSession.onConnectionLost = { [weak self] in self?.reconnectLiveSession() }
-        let session = aiSession
+        grokRealtimeSession.onConnectionLost = { [weak self] in self?.reconnectLiveSession() }
+        openaiRealtimeSession.onConnectionLost = { [weak self] in self?.reconnectLiveSession() }
+    }
 
-        do {
-            try await liveSession.connect(
-                voice: voice,
-                systemInstruction: GeminiATCClient.ifrSystemInstruction(coachMode: coachMode),
-                initialSnapshotJSON: snapJSON
-            )
-            aiStatusLine = "Live 1 Ready · \(activeIFRClearance.activeFacilityName)"
-        } catch {
-            guard session == aiSession, !(error is CancellationError) else { return }
-            if liveReconnect != nil { return }   // Tried again below.
-            frequencyWarning = "Live 1 failed (\(error.localizedDescription)) — using Precision IFR pipeline."
-            aiPipelineMode = .structured
+    /// Applies a validated realtime reply, or falls back to the deterministic offline director.
+    func finishRealtimeControllerTurn(transcript: String) {
+        let currentSnap = ifrDirector.buildSnapshot(
+            callsign: tailNumber, link: link, navigator: navigator,
+            book: book, triggerReason: "live_validation"
+        )
+        if livePendingDelta != nil, realtimeReplyBuffer.pendingDelta == nil {
+            realtimeReplyBuffer.holdClearance(livePendingDelta!)
         }
+        if realtimeReplyBuffer.pcmChunks.isEmpty {
+            for chunk in livePendingPCMChunks {
+                realtimeReplyBuffer.appendAudio(chunk)
+            }
+        }
+        let decision = realtimeReplyBuffer.evaluate(
+            transcript: transcript,
+            snapshot: currentSnap,
+            stationName: activeIFRClearance.activeFacilityName,
+            facilityRole: activeIFRClearance.activeFacilityRole
+        )
+        livePendingPCMChunks.removeAll(keepingCapacity: true)
+        livePendingDelta = nil
+        realtimeTurnFinalized = true
+        realtimeTurnAccepted = decision.accepted
+
+        if decision.accepted {
+            ifrDirector.apply(decision.candidate)
+            activeIFRClearance = ifrDirector.clearance
+            appendLog(
+                .atc,
+                station: decision.candidate.stationName,
+                text: transcript,
+                badge: "LIVE",
+                isMasked: copyByEarEnabled && decision.candidate.maskInTranscript
+            )
+            for chunk in decision.audioToPlay {
+                CockpitAudio.shared.enqueueLiveRadioPCM(chunk, distanceFactor: 0.10)
+            }
+        } else {
+            ifrDirector.recordRejection(RejectedReplyRecord(
+                timestamp: Date(), attempt: 1, spokenText: transcript, reasons: decision.reasons
+            ))
+            Log.ai.warning("Realtime reply rejected: \(decision.reasons.joined(separator: " "), privacy: .public)")
+            let safe = ifrDirector.offlineFallbackResponse(snapshot: currentSnap, pilotText: nil, coachMode: coachMode)
+            ifrDirector.apply(safe)
+            activeIFRClearance = ifrDirector.clearance
+            appendLog(
+                .atc,
+                station: safe.stationName,
+                text: safe.spokenText,
+                badge: "OFFLINE",
+                isMasked: copyByEarEnabled && safe.maskInTranscript
+            )
+            speakFreeFlightText(safe.spokenText, facilityRole: safe.facilityRole, slower: false)
+        }
+        refreshFreeFlightLiveChecks()
+        broadcastATCSync()
     }
 
     /// A dropped session starts again with the current clearance. Meanwhile, and when it does not come
-    /// back, push-to-talk uses the Precision IFR pipeline.
+    /// back, push-to-talk uses the Hybrid PTT pipeline.
     private func reconnectLiveSession() {
-        guard aiPipelineMode == .liveRealtime, filedIFRFlight != nil, liveReconnect == nil else { return }
+        guard usesRealtimeVoice, filedIFRFlight != nil, liveReconnect == nil else { return }
         let session = aiSession
-        aiStatusLine = "Live 1 lost · reconnecting"
+        aiStatusLine = "\(aiProvider.displayName) realtime lost · reconnecting"
         liveReconnect = Task { @MainActor in
             defer { liveReconnect = nil }
-            Log.ai.notice("Live session lost, reconnecting")
+            Log.ai.notice("Realtime session lost, reconnecting")
             for delay in [1, 3, 8] {
                 try? await Task.sleep(for: .seconds(delay))
-                guard !Task.isCancelled, session == aiSession, aiPipelineMode == .liveRealtime else { return }
-                await connectGeminiLiveSession()
-                if liveSession.isConnected { return }
+                guard !Task.isCancelled, session == aiSession, usesRealtimeVoice else { return }
+                await connectRealtimeSession()
+                if isRealtimeSessionConnected { return }
             }
             guard session == aiSession else { return }
-            frequencyWarning = "Live 1 did not come back — using Precision IFR pipeline."
+            frequencyWarning = "\(aiProvider.displayName) realtime did not come back — using Hybrid PTT pipeline."
             aiPipelineMode = .structured
         }
     }
@@ -1310,7 +1393,7 @@ extension ATCEngine {
             }
         }
 
-        let isLiveMode = (aiPipelineMode == .liveRealtime && aiProvider == .gemini && liveSession.isConnected)
+        let isLiveMode = usesRealtimeVoice && isRealtimeSessionConnected
         var lastMeterUpdate: CFTimeInterval = 0
         var lastQuantizedLevel: Float = -1
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
@@ -1357,7 +1440,7 @@ extension ATCEngine {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if isLiveMode {
-                        self.liveSession.appendPCM16k(chunk)
+                        self.activeRealtimeProvider?.appendPCM16k(chunk)
                     } else {
                         self.freeFlightPCM16Buffer.append(chunk)
                     }

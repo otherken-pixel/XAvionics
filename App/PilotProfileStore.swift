@@ -25,6 +25,9 @@ final class PilotProfileStore: ObservableObject {
     private var didBootstrap = false
     weak var atcEngine: ATCEngine?
 
+    /// True while a profile is being written into defaults so UI observers do not treat that as a user layout edit.
+    var isApplyingProfile: Bool { applying }
+
     func attach(atc: ATCEngine) {
         atcEngine = atc
     }
@@ -117,6 +120,7 @@ final class PilotProfileStore: ObservableObject {
         let removedPresets = presets.filter { $0.profileID == id }
         presets.removeAll { $0.profileID == id }
         recordTombstone(id: id, kind: .profile)
+        ProviderKeychain.forgetProfileID(id)
         for preset in removedPresets {
             recordTombstone(id: preset.id, kind: .preset)
         }
@@ -178,7 +182,12 @@ final class PilotProfileStore: ObservableObject {
     func applyActiveProfileToRuntime(atc: ATCEngine? = nil) {
         guard let profile = activeProfile else { return }
         applying = true
-        defer { applying = false }
+        defer {
+            // SwiftUI observers can fire after this method returns; keep write-back suppressed until then.
+            DispatchQueue.main.async { [weak self] in
+                self?.applying = false
+            }
+        }
 
         defaults.set(profile.id.uuidString, forKey: Self.activeProfileDefaultsKey)
         ProviderKeychain.activeProfileID = profile.id
@@ -230,10 +239,8 @@ final class PilotProfileStore: ObservableObject {
     }
 
     func setDefaultPanelOnOpen(_ screen: Screen, device: DeviceClass = DeviceClass.current()) {
-        updateActiveProfile { profile in
-            var layout = profile.layout(for: device)
+        updateLayout(device: device) { layout in
             layout.defaultPanelOnOpen = screen.rawValue
-            profile.setLayout(layout, for: device)
         }
     }
 
@@ -287,12 +294,10 @@ final class PilotProfileStore: ObservableObject {
 
     func applyPreset(_ id: UUID) -> Screen? {
         guard let preset = presets.first(where: { $0.id == id }) else { return nil }
-        updateActiveProfile { profile in
-            var layout = profile.layout(for: preset.deviceClass)
+        updateLayout(device: preset.deviceClass) { layout in
             layout.lastScreen = preset.screen
             layout.paneChoices = preset.paneChoices
             layout.splitOrFull = preset.splitOrFull
-            profile.setLayout(layout, for: preset.deviceClass)
         }
         if let pane = preset.paneChoices["duoSplitRightPane"] {
             defaults.set(pane, forKey: SettingKey.duoSplitRightPane)
@@ -330,7 +335,7 @@ final class PilotProfileStore: ObservableObject {
     }
 
     /// Last-write-wins merge used by CloudKit sync.
-    func mergeRemoteProfiles(_ remote: [PilotProfile]) {
+    func mergeRemoteProfiles(_ remote: [PilotProfile], reloadATC: Bool = true) {
         captureActiveProfileFromRuntime()
         var byID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
         for incoming in remote {
@@ -346,7 +351,9 @@ final class PilotProfileStore: ObservableObject {
             activeProfileID = profiles.first?.id
         }
         persist()
-        applyActiveProfileToRuntime(atc: atcEngine)
+        if reloadATC {
+            applyActiveProfileToRuntime(atc: atcEngine)
+        }
     }
 
     func mergeRemotePresets(_ remote: [PanelPresetRecord]) {

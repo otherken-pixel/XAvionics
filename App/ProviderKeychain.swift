@@ -63,6 +63,10 @@ enum ProviderKeychain {
             if let session = lock.withLock({ sessionKeys[account] }), !session.isEmpty {
                 return session
             }
+            // An explicit clear must not revive the shared legacy fallback for this profile.
+            if isExplicitlyCleared(slot, profileID: resolved) {
+                return nil
+            }
         }
         return loadUnscoped(slot)
     }
@@ -107,6 +111,9 @@ enum ProviderKeychain {
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return true }
 
         let account = resolved.map { accountName(for: slot, profileID: $0) } ?? slot.rawValue
+        if let resolved {
+            clearExplicitDeletion(slot, profileID: resolved)
+        }
         if write(data, account: account) {
             if slot == .gemini { clearLegacyGeminiCopies() }
             return true
@@ -132,6 +139,7 @@ enum ProviderKeychain {
         var ok = true
         if let resolved {
             ok = deleteScoped(slot, profileID: resolved) && ok
+            markExplicitlyCleared(slot, profileID: resolved)
             // Keep the shared legacy fallback while any other profile still needs it.
             if !otherProfileUsesFallback(slot, excluding: resolved) {
                 ok = clearLegacyFallback(slot) && ok
@@ -155,6 +163,53 @@ enum ProviderKeychain {
 
     static func rememberProfileIDs(_ ids: [UUID]) {
         lock.withLock { knownProfileIDs.formUnion(ids) }
+    }
+
+    static func forgetProfileID(_ id: UUID) {
+        lock.withLock {
+            knownProfileIDs.remove(id)
+            for slot in ProviderKeySlot.allCases {
+                clearedProfileSlots.remove(clearedKey(slot, profileID: id))
+                sessionKeys[accountName(for: slot, profileID: id)] = nil
+            }
+        }
+        for slot in ProviderKeySlot.allCases {
+            deleteItems(service: service, account: accountName(for: slot, profileID: id))
+        }
+    }
+
+    private static var clearedProfileSlots: Set<String> = []
+    private static let clearedDefaultsKey = "providerKeychain.clearedProfileSlots"
+
+    private static func clearedKey(_ slot: ProviderKeySlot, profileID: UUID) -> String {
+        "\(slot.rawValue).\(profileID.uuidString)"
+    }
+
+    private static func markExplicitlyCleared(_ slot: ProviderKeySlot, profileID: UUID) {
+        let key = clearedKey(slot, profileID: profileID)
+        lock.withLock { clearedProfileSlots.insert(key) }
+        persistClearedSlots()
+    }
+
+    private static func clearExplicitDeletion(_ slot: ProviderKeySlot, profileID: UUID) {
+        let key = clearedKey(slot, profileID: profileID)
+        lock.withLock { clearedProfileSlots.remove(key) }
+        persistClearedSlots()
+    }
+
+    private static func isExplicitlyCleared(_ slot: ProviderKeySlot, profileID: UUID) -> Bool {
+        loadClearedSlots()
+        return lock.withLock { clearedProfileSlots.contains(clearedKey(slot, profileID: profileID)) }
+    }
+
+    private static func persistClearedSlots() {
+        let values = lock.withLock { Array(clearedProfileSlots) }
+        UserDefaults.standard.set(values, forKey: clearedDefaultsKey)
+    }
+
+    private static func loadClearedSlots() {
+        let stored = UserDefaults.standard.stringArray(forKey: clearedDefaultsKey) ?? []
+        lock.withLock { clearedProfileSlots.formUnion(stored) }
     }
 
     private static func loadUnscopedIgnoringSessionMigration(_ slot: ProviderKeySlot) -> String? {
@@ -195,7 +250,9 @@ enum ProviderKeychain {
         lock.withLock {
             knownProfileIDs = []
             sessionKeys = [:]
+            clearedProfileSlots = []
         }
+        UserDefaults.standard.removeObject(forKey: clearedDefaultsKey)
     }
 
     private static var knownProfileIDs: Set<UUID> = []

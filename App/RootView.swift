@@ -520,9 +520,11 @@ struct RootView: View {
             if new == .atcCoach { showATC = false }
         }
         .onChange(of: duoSplitRightPane) { _, new in
-            PilotProfileStore.shared.notePaneChoice("duoSplitRightPane", value: new, device: .duoUnfolded)
+            guard !PilotProfileStore.shared.isApplyingProfile else { return }
+            PilotProfileStore.shared.notePaneChoice("duoSplitRightPane", value: new)
         }
         .onChange(of: gduFullPFD) { _, full in
+            guard !PilotProfileStore.shared.isApplyingProfile else { return }
             PilotProfileStore.shared.noteSplitOrFull(full ? "full" : "split")
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
