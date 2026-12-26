@@ -16,7 +16,9 @@ final class Cockpit: ObservableObject {
     let simulator = FlightSimulator()
     let atc = ATCEngine()
     let keyboard = KeyboardShortcutManager()
+    let setup = FirstTimeSetupController()
     private var tick: Timer?
+    private var didStartFMSBridge = false
 
     init() {
         navigator.attach(link)
@@ -57,7 +59,7 @@ final class Cockpit: ObservableObject {
         if !UserDefaults.standard.bool(forKey: SettingKey.bench) { navigator.restoreLivePlan() }
         connext.start(navigator: navigator, link: link)
         panelSync.start(navigator: navigator, link: link, atc: atc)
-        fmsBridge.start(navigator: navigator, link: link)
+        startLocalNetworkServicesIfAllowed()
         midi.start(link: link, navigator: navigator, atc: atc)
         keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
         rsgGfc500.start(link: link, navigator: navigator)
@@ -70,6 +72,26 @@ final class Cockpit: ObservableObject {
             }
         }
     }
+
+    /// BECN, FMS UDP, and related LAN sockets stay down until setup finishes or the pilot taps Connect / Scan / Pair.
+    func startLocalNetworkServicesIfAllowed() {
+        guard FirstTimeSetupStore.allowsLocalNetwork() else { return }
+        guard !didStartFMSBridge else { return }
+        didStartFMSBridge = true
+        fmsBridge.start(navigator: navigator, link: link)
+    }
+
+    func resumeLink(host: String) {
+        if FirstTimeSetupStore.shouldPresentSetup(), !FirstTimeSetupStore.allowsLocalNetwork() {
+            CockpitAudio.shared.setupMuted = true
+            if !link.isBench {
+                link.startBenchPreview()
+            }
+            return
+        }
+        startLocalNetworkServicesIfAllowed()
+        link.resume(host: host)
+    }
 }
 
 @main
@@ -78,6 +100,11 @@ struct AvionicsApp: App {
     @StateObject private var entitlements = EntitlementManager()
     @StateObject private var demoMode = DemoModeManager()
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        CockpitTips.configure()
+        FirstTimeSetupStore.migrateIfNeeded()
+    }
 
     var body: some Scene {
         // One window per screen; asking for one that is open brings it forward.
@@ -102,17 +129,13 @@ struct AvionicsApp: App {
                     cockpit.connext.handleIncomingFile(url)
                 }
         } defaultValue: {
-            if let saved = UserDefaults.standard.string(forKey: SettingKey.screen),
-               let screen = Screen(rawValue: saved) {
-                return screen
-            }
-            return ProcessInfo.processInfo.isiOSAppOnMac ? .quad : .pfd
+            return FirstTimeSetupStore.launchScreen()
         }
         .commands { CockpitCommands(link: cockpit.link, navigator: cockpit.navigator, simulator: cockpit.simulator, atc: cockpit.atc) }
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:
-                cockpit.link.resume(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
+                cockpit.resumeLink(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
             case .background:
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }

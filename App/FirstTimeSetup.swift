@@ -1,0 +1,299 @@
+import Foundation
+import SwiftUI
+
+/// Persisted first-launch gating, existing-user migration, per-device default panel,
+/// and deferred Local Network / BECN discovery.
+enum FirstTimeSetupStore {
+    static let defaultTailNumber = "N224SR"
+    static let discoveryTimeout: TimeInterval = 6
+
+    /// Existing installs that already saved a host or a bench preference skip the card.
+    static func migrateIfNeeded(defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: SettingKey.hasCompletedFirstTimeSetup) == nil else { return }
+        let host = (defaults.string(forKey: SettingKey.host) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSavedHost = !host.isEmpty
+        let hasBenchPreference = defaults.object(forKey: SettingKey.bench) != nil
+        if hasSavedHost || hasBenchPreference {
+            defaults.set(true, forKey: SettingKey.hasCompletedFirstTimeSetup)
+            defaults.set(true, forKey: SettingKey.localNetworkDiscoveryUnlocked)
+        } else {
+            defaults.set(false, forKey: SettingKey.hasCompletedFirstTimeSetup)
+        }
+    }
+
+    static func hasCompleted(defaults: UserDefaults = .standard) -> Bool {
+        migrateIfNeeded(defaults: defaults)
+        return defaults.bool(forKey: SettingKey.hasCompletedFirstTimeSetup)
+    }
+
+    static func shouldPresentSetup(defaults: UserDefaults = .standard) -> Bool {
+        !hasCompleted(defaults: defaults)
+    }
+
+    /// Local Network (BECN, FMS UDP, PanelSync pairing) stays off until setup finishes
+    /// or the pilot explicitly taps Connect, Scan, or Pair.
+    static func allowsLocalNetwork(defaults: UserDefaults = .standard) -> Bool {
+        migrateIfNeeded(defaults: defaults)
+        if defaults.bool(forKey: SettingKey.hasCompletedFirstTimeSetup) { return true }
+        return defaults.bool(forKey: SettingKey.localNetworkDiscoveryUnlocked)
+    }
+
+    static func unlockLocalNetwork(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: SettingKey.localNetworkDiscoveryUnlocked)
+    }
+
+    static func complete(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: SettingKey.hasCompletedFirstTimeSetup)
+        defaults.set(true, forKey: SettingKey.localNetworkDiscoveryUnlocked)
+        recordLaunch(defaults: defaults)
+    }
+
+    static func resetForRerun(defaults: UserDefaults = .standard) {
+        defaults.set(false, forKey: SettingKey.hasCompletedFirstTimeSetup)
+    }
+
+    static func recordLaunch(defaults: UserDefaults = .standard) {
+        let next = defaults.integer(forKey: SettingKey.cockpitLaunchCount) + 1
+        defaults.set(next, forKey: SettingKey.cockpitLaunchCount)
+    }
+
+    static func launchCount(defaults: UserDefaults = .standard) -> Int {
+        defaults.integer(forKey: SettingKey.cockpitLaunchCount)
+    }
+
+    static func cockpitTipsEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: SettingKey.showCockpitTips) == nil { return true }
+        return defaults.bool(forKey: SettingKey.showCockpitTips)
+    }
+
+    static func defaultPanelKey(for device: DeviceClass) -> String {
+        switch device {
+        case .mac: return SettingKey.defaultPanelMac
+        case .iPad: return SettingKey.defaultPanelIPad
+        case .duoUnfolded: return SettingKey.defaultPanelDuoUnfolded
+        case .duoFolded: return SettingKey.defaultPanelDuoFolded
+        }
+    }
+
+    static func factoryDefaultPanel(for device: DeviceClass) -> Screen {
+        switch device {
+        case .mac: return .quad
+        case .iPad: return .pfd
+        case .duoUnfolded: return .duoStack
+        case .duoFolded: return .gi275
+        }
+    }
+
+    static func panelChoices(for device: DeviceClass) -> [Screen] {
+        switch device {
+        case .mac: return [.quad, .pfd, .pfdGtn, .pfdMfd, .panel]
+        case .iPad: return [.pfd, .pfdGtn, .pfdMfd, .quad]
+        case .duoUnfolded: return [.duoStack, .duoSplit, .pfd, .pfdGtn]
+        case .duoFolded: return [.gi275]
+        }
+    }
+
+    static func storedDefaultPanel(for device: DeviceClass, defaults: UserDefaults = .standard) -> Screen? {
+        guard let raw = defaults.string(forKey: defaultPanelKey(for: device)),
+              let screen = Screen(rawValue: raw) else { return nil }
+        return screen
+    }
+
+    static func resolvedDefaultPanel(for device: DeviceClass, defaults: UserDefaults = .standard) -> Screen {
+        storedDefaultPanel(for: device, defaults: defaults) ?? factoryDefaultPanel(for: device)
+    }
+
+    static func saveDefaultPanel(_ screen: Screen, for device: DeviceClass, defaults: UserDefaults = .standard) {
+        defaults.set(screen.rawValue, forKey: defaultPanelKey(for: device))
+        defaults.set(screen.rawValue, forKey: SettingKey.screen)
+        if device == .duoFolded {
+            defaults.set(CoverTab.gi275.rawValue, forKey: SettingKey.coverTab)
+        }
+    }
+
+    /// Cold-launch screen: per-device default when saved, otherwise the previous last-screen restore.
+    static func launchScreen(defaults: UserDefaults = .standard, device: DeviceClass = DeviceClass.current()) -> Screen {
+        if let stored = storedDefaultPanel(for: device, defaults: defaults) {
+            return stored
+        }
+        if let saved = defaults.string(forKey: SettingKey.screen),
+           let screen = Screen(rawValue: saved) {
+            return screen
+        }
+        return factoryDefaultPanel(for: device)
+    }
+
+    static func applyAircraft(_ profile: AircraftProfile, defaults: UserDefaults = .standard) {
+        profile.apply()
+        defaults.set(profile.id, forKey: SettingKey.aircraftProfile)
+    }
+
+    @MainActor
+    static func applyTailNumber(_ raw: String, atc: ATCEngine) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        atc.tailNumber = trimmed.isEmpty ? defaultTailNumber : trimmed
+    }
+
+    static func resetForTests(defaults: UserDefaults = .standard) {
+        for key in [
+            SettingKey.hasCompletedFirstTimeSetup,
+            SettingKey.localNetworkDiscoveryUnlocked,
+            SettingKey.showCockpitTips,
+            SettingKey.cockpitLaunchCount,
+            SettingKey.defaultPanelMac,
+            SettingKey.defaultPanelIPad,
+            SettingKey.defaultPanelDuoUnfolded,
+            SettingKey.defaultPanelDuoFolded,
+            SettingKey.host,
+            SettingKey.bench,
+            SettingKey.screen,
+            SettingKey.aircraftProfile,
+            SettingKey.coverTab,
+            "practiceTailNumber",
+        ] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}
+
+enum FirstTimeSetupStep: Int, CaseIterable, Identifiable {
+    case connect = 1
+    case aircraft = 2
+    case aiATC = 3
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .connect: return "Connect to X-Plane 12"
+        case .aircraft: return "Aircraft & Default Panel"
+        case .aiATC: return "AI ATC & Radio Voice"
+        }
+    }
+
+    var announcement: String {
+        "Step \(rawValue) of 3, \(title)"
+    }
+}
+
+enum CockpitConnectionStatus: String, Equatable {
+    case live = "LIVE"
+    case bench = "BENCH"
+    case none = "NO X-PLANE"
+
+    static func from(isLive: Bool, isBench: Bool) -> CockpitConnectionStatus {
+        if isBench { return .bench }
+        if isLive { return .live }
+        return .none
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .live: return "Live, connected to X-Plane"
+        case .bench: return "Bench Mode, offline trainer"
+        case .none: return "No X-Plane connected"
+        }
+    }
+
+    var dotColor: Color {
+        switch self {
+        case .live: return .green
+        case .bench: return .cyan
+        case .none: return .orange
+        }
+    }
+}
+
+/// Shared UI state for the first-launch card and the status-pill connection re-entry.
+@MainActor
+final class FirstTimeSetupController: ObservableObject {
+    @Published var isPresenting = false
+    @Published var connectionOnly = false
+    @Published var step: FirstTimeSetupStep = .connect
+    @Published var choseBench = false
+    @Published var choseLiveConnection = false
+    @Published var choseCompanionPairing = false
+    @Published var selectedProfileID = AircraftProfile.sr22G1.id
+    @Published var tailNumber = FirstTimeSetupStore.defaultTailNumber
+    @Published var defaultPanel: Screen = .pfd
+    @Published var showAISetup = false
+    @Published var isScanning = false
+    @Published var scanStartedAt: Date?
+    @Published var manualHost = ""
+    @Published var pairingExpanded = false
+    @Published var radioCheckStatus: String?
+    private static var didRecordLaunchThisProcess = false
+
+    func presentIfNeeded(device: DeviceClass) {
+        FirstTimeSetupStore.migrateIfNeeded()
+        defaultPanel = FirstTimeSetupStore.resolvedDefaultPanel(for: device)
+        selectedProfileID = UserDefaults.standard.string(forKey: SettingKey.aircraftProfile) ?? AircraftProfile.sr22G1.id
+        tailNumber = UserDefaults.standard.string(forKey: "practiceTailNumber") ?? FirstTimeSetupStore.defaultTailNumber
+        if FirstTimeSetupStore.shouldPresentSetup() {
+            connectionOnly = false
+            step = .connect
+            isPresenting = true
+        } else if FirstTimeSetupStore.hasCompleted(), !Self.didRecordLaunchThisProcess {
+            Self.didRecordLaunchThisProcess = true
+            FirstTimeSetupStore.recordLaunch()
+        }
+    }
+
+    func presentConnectionStep() {
+        connectionOnly = true
+        step = .connect
+        isPresenting = true
+        pairingExpanded = false
+        isScanning = false
+    }
+
+    func presentFullAssistant(device: DeviceClass) {
+        FirstTimeSetupStore.resetForRerun()
+        connectionOnly = false
+        step = .connect
+        choseBench = false
+        choseLiveConnection = false
+        choseCompanionPairing = false
+        showAISetup = false
+        defaultPanel = FirstTimeSetupStore.resolvedDefaultPanel(for: device)
+        isPresenting = true
+    }
+
+    func advance() {
+        switch step {
+        case .connect: step = .aircraft
+        case .aircraft: step = .aiATC
+        case .aiATC: finish()
+        }
+    }
+
+    func skipStep() {
+        if connectionOnly {
+            dismissConnectionOnly()
+            return
+        }
+        if step != .aiATC {
+            advance()
+        }
+    }
+
+    func finish() {
+        FirstTimeSetupStore.complete()
+        isPresenting = false
+        connectionOnly = false
+        isScanning = false
+        showAISetup = false
+    }
+
+    func dismissConnectionOnly() {
+        isPresenting = false
+        connectionOnly = false
+        isScanning = false
+    }
+
+    var scanTimedOut: Bool {
+        guard let scanStartedAt else { return false }
+        return Date().timeIntervalSince(scanStartedAt) >= FirstTimeSetupStore.discoveryTimeout
+    }
+}

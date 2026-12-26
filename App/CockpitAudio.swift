@@ -14,6 +14,8 @@ final class CockpitAudio: ObservableObject {
     @Published var voiceEnabled: Bool {
         didSet { UserDefaults.standard.set(voiceEnabled, forKey: "cockpitVoiceEnabled") }
     }
+    /// First-launch setup keeps the demo flight quiet and avoids simulator audio-engine deadlocks.
+    var setupMuted = false
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -56,7 +58,7 @@ final class CockpitAudio: ObservableObject {
     }
 
     private func ensureRunning() -> Bool {
-        guard enabled, !isUnitTest else { return false }
+        guard enabled, !setupMuted, !isUnitTest else { return false }
         setupEngine()
         if !engine.isRunning {
             engineReady = (try? engine.start()) != nil
@@ -137,7 +139,7 @@ final class CockpitAudio: ObservableObject {
     func speakRadioSegments(_ segments: [String], pitch: Float = 1.0, rate: Float = 0.50,
                             pauseSeconds: TimeInterval = 0.55, interrupt: Bool = true) {
         let nonEmpty = segments.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard enabled, voiceEnabled, !nonEmpty.isEmpty, !isUnitTest else { return }
+        guard enabled, voiceEnabled, !setupMuted, !nonEmpty.isEmpty, !isUnitTest else { return }
         if interrupt && radioSpeech.isSpeaking {
             radioSpeech.stopSpeaking(at: .immediate)
         }
@@ -174,7 +176,7 @@ final class CockpitAudio: ObservableObject {
         interrupt: Bool = true,
         onFinished: (() -> Void)? = nil
     ) {
-        guard enabled, voiceEnabled else {
+        guard enabled, voiceEnabled, !setupMuted else {
             onFinished?()
             return
         }
@@ -263,7 +265,7 @@ final class CockpitAudio: ObservableObject {
     }
 
     private func speak(_ phrase: String, key: String, cooldown: TimeInterval) {
-        guard enabled, voiceEnabled, !isUnitTest else { return }
+        guard enabled, voiceEnabled, !setupMuted, !isUnitTest else { return }
         let now = Date()
         if let prev = lastCallout[key], now.timeIntervalSince(prev) < cooldown { return }
         lastCallout[key] = now

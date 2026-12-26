@@ -99,6 +99,7 @@ struct GI275View: View {
         .foregroundStyle(.white)
         .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
         .onAppear { refreshBatteryAndFaults() }
+        .cockpitTip(GI275MenuTip(), arrowEdge: .bottom)
         .onChange(of: onBattery) { _, _ in refreshBatteryAndFaults() }
         .onChange(of: primaryPFDFault) { _, fault in
             if fault { page = .adi }

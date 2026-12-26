@@ -76,6 +76,7 @@ struct FloatingPTTButton: View {
             .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
         }
         .position(pos)
+        .cockpitTip(HoldToTalkTip(), arrowEdge: .bottom)
         .onTapGesture {
             guard !isDragging else { return }
             CockpitHaptics.modeEngage()

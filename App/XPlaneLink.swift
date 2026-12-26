@@ -131,6 +131,10 @@ final class XPlaneLink: ObservableObject {
     @Published private(set) var discoveredHost: String? {
         didSet { if session.discoveredHost != discoveredHost { session.discoveredHost = discoveredHost } }
     }
+    /// True while the BECN multicast socket is open. Used to prove first-launch discovery stays deferred.
+    var isBeaconListening: Bool { beaconFD >= 0 }
+    /// Setup preview runs Bench Mode without writing the persisted bench preference.
+    private(set) var isBenchPreview = false
 
     /// Optional callback fired whenever TO/GA is pressed so Navigator can activate missed approach.
     var onGoAround: (() -> Void)?
@@ -193,10 +197,36 @@ final class XPlaneLink: ObservableObject {
     private func isRunning(host: String) -> Bool {
         if isCompanionRelayed { return !isBench && socketFD < 0 && beaconFD < 0 }
         let wantsBench = UserDefaults.standard.bool(forKey: SettingKey.bench)
-        if wantsBench || isBench { return wantsBench && isBench }
+        if wantsBench || isBench { return (wantsBench || isBenchPreview) && isBench }
         guard requestedHost == host.trimmingCharacters(in: .whitespaces) else { return false }
         // Without an address yet, waiting for the beacon is all there is to do.
         return socketFD >= 0 || (beaconFD >= 0 && currentHost.isEmpty && discoveredHost == nil)
+    }
+
+    /// Starts BECN discovery after the pilot taps Connect or Scan. Safe to call more than once.
+    func beginUserDiscovery(host: String, probeMacLocalhost: Bool = ProcessInfo.processInfo.isiOSAppOnMac) {
+        FirstTimeSetupStore.unlockLocalNetwork()
+        isBenchPreview = false
+        start(host: host)
+        if probeMacLocalhost {
+            probeLocalXPlane()
+        }
+    }
+
+    /// Gentle Bench Mode flight behind the first-launch card. Does not persist the bench preference.
+    func startBenchPreview() {
+        if isBench { return }
+        isBenchPreview = true
+        startBench()
+    }
+
+    /// On Mac, X-Plane often runs on this same computer. Probe 127.0.0.1:49000 after Scan.
+    func probeLocalXPlane() {
+        guard ProcessInfo.processInfo.isiOSAppOnMac else { return }
+        guard !isBench, !isCompanionRelayed else { return }
+        if socketFD < 0 {
+            connectSocket(to: "127.0.0.1", port: 49000)
+        }
     }
 
     /// Whether an address is the X-Plane computer: this device, the host in Settings or the one discovered.
@@ -320,10 +350,6 @@ final class XPlaneLink: ObservableObject {
         isLive = true
         beginPowerUpPFT()
         espEnabled = true
-        if let onBenchStateChange {
-            onBenchStateChange(true)
-            return
-        }
         values = [
             .latitude: 34.9878, .longitude: -81.0572, .elevation: 203.0, .altitude: 666, .altitudeHoldFt: 3000,
             .radioAltitude: 0, .turnRate: 0,
@@ -348,6 +374,7 @@ final class XPlaneLink: ObservableObject {
             2: Target(lat: 34.985, lon: -80.985, elevation: 900, verticalSpeed: 650, track: 310),
         ]
         syncPanelTelemetry(force: true)
+        onBenchStateChange?(true)
     }
 
     // MARK: - Offline Simulator Bridge (used by FlightSimulator & Navigator loopback)
@@ -400,6 +427,7 @@ final class XPlaneLink: ObservableObject {
         if isBench {
             onBenchStateChange?(false)
             isBench = false
+            isBenchPreview = false
             isLive = false
             values = [:]
             traffic = [:]

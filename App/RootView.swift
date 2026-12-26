@@ -47,8 +47,10 @@ struct RootView: View {
     /// Plain reference to the shared cockpit so RootView never re-evaluates on 20–30 Hz telemetry ticks.
     let cockpit: Cockpit
     @ObservedObject private var session: CockpitSessionState
+    @ObservedObject private var setup: FirstTimeSetupController
     @EnvironmentObject private var entitlements: EntitlementManager
     @EnvironmentObject private var demoMode: DemoModeManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showSettings = false
     @State private var showStore = false
@@ -66,6 +68,7 @@ struct RootView: View {
         self._screen = screen
         self.cockpit = cockpit
         self._session = ObservedObject(wrappedValue: cockpit.link.session)
+        self._setup = ObservedObject(wrappedValue: cockpit.setup)
     }
 
     private var link: XPlaneLink { cockpit.link }
@@ -269,6 +272,7 @@ struct RootView: View {
                             onOpenScenarios: { showScenarios = true },
                             onOpenInstructor: { showInstructor = true },
                             onOpenSettings: { showSettings = true },
+                            onOpenConnection: { setup.presentConnectionStep() },
                             onCollapseBar: { withAnimation(.easeInOut(duration: 0.18)) { trainerBarCollapsed = true } },
                             onOpenWindow: { openWindow(value: $0) }
                         )
@@ -347,6 +351,10 @@ struct RootView: View {
                 // Compact floating top-trailing pill when NOT in Offline Trainer mode (or when Trainer bar is collapsed)
                 if !dockedTrainerBar {
                     HStack(spacing: 4) {
+                        CockpitStatusPill(status: CockpitConnectionStatus.from(isLive: session.isLive && !session.isBench, isBench: session.isBench)) {
+                            setup.presentConnectionStep()
+                            CockpitHaptics.softkeyTap()
+                        }
                         if session.isBench && metrics.posture != .compactCover {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) { trainerBarCollapsed = false }
@@ -397,7 +405,7 @@ struct RootView: View {
                 }
 
                 // 1-Tap Quick-Launch Offline Trainer pill when disconnected from X-Plane
-                if !session.isLive && !session.isBench && metrics.posture != .compactCover {
+                if !setup.isPresenting && !session.isLive && !session.isBench && metrics.posture != .compactCover {
                     VStack {
                         Spacer()
                         Button {
@@ -431,6 +439,31 @@ struct RootView: View {
                 }
 
                 NavigatorAlertsHost(navigator: navigator)
+
+                if setup.isPresenting {
+                    FirstTimeSetupOverlay(
+                        setup: setup,
+                        session: session,
+                        metrics: metrics,
+                        device: DeviceClass.from(metrics: metrics),
+                        discoveredHost: session.discoveredHost ?? (session.isLive && !session.isBench ? (session.connectedEndpoint.split(separator: ":").first.map(String.init)) : nil),
+                        localNetworkDeniedHint: setup.scanTimedOut && session.discoveredHost == nil && !session.isLive,
+                        onScan: { beginSetupScan() },
+                        onConnect: { connectFromSetup($0) },
+                        onBench: { startBenchFromSetup() },
+                        onPairCompanion: { pairCompanionFromSetup() },
+                        onApplyAircraft: { applySetupAircraftAndPanel(device: DeviceClass.from(metrics: metrics)) },
+                        onStartFlying: { finishSetup(device: DeviceClass.from(metrics: metrics)) },
+                        onRadioCheck: {
+                            Task { @MainActor in
+                                setup.radioCheckStatus = await cockpit.atc.playSetupRadioCheck()
+                            }
+                        }
+                    )
+                    .environmentObject(cockpit.atc)
+                    .environmentObject(cockpit.panelSync)
+                    .transition(reduceMotion ? .opacity : .opacity)
+                }
             }
         }
         .statusBarHidden()
@@ -444,11 +477,17 @@ struct RootView: View {
                 .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsView(host: host, screen: screen, bench: bench, discoveredHost: session.discoveredHost) { newHost, newScreen, newBench in
+            SettingsView(host: host, screen: screen, bench: bench, discoveredHost: session.discoveredHost, onRunSetupAgain: {
+                showSettings = false
+                setup.presentFullAssistant(device: DeviceClass.current())
+                if !link.isBench { link.startBenchPreview() }
+            }) { newHost, newScreen, newBench in
                 bench = newBench
                 host = newHost
                 screen = newScreen
                 navigator.release()
+                FirstTimeSetupStore.unlockLocalNetwork()
+                cockpit.startLocalNetworkServicesIfAllowed()
                 link.start(host: newHost)
             }
             .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
@@ -463,11 +502,20 @@ struct RootView: View {
             cockpit.keyboard.onToggleATCDrawer = {
                 withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
             }
-            if host.isEmpty && !bench && session.discoveredHost == nil { showSettings = true }
+            setup.presentIfNeeded(device: DeviceClass.current())
+            if setup.isPresenting {
+                CockpitAudio.shared.setupMuted = true
+                if !link.isBench { link.startBenchPreview() }
+                if reduceMotion && !cockpit.simulator.isPaused { cockpit.simulator.togglePause() }
+            }
+            refreshConnectTipEligibility()
         }
         .onChange(of: screen) { _, new in
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
             if new == .atcCoach { showATC = false }
+        }
+        .onChange(of: setup.isPresenting) { _, presenting in
+            CockpitAudio.shared.setupMuted = presenting && !setup.connectionOnly
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
     }
@@ -475,9 +523,113 @@ struct RootView: View {
     private func applyDefaultDuoScreenIfNeeded(isDuo: Bool) {
         guard isDuo, !didApplyDefaultDuoScreen else { return }
         didApplyDefaultDuoScreen = true
-        if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
+        if FirstTimeSetupStore.storedDefaultPanel(for: .duoUnfolded) != nil {
+            screen = FirstTimeSetupStore.resolvedDefaultPanel(for: .duoUnfolded)
+        } else if UserDefaults.standard.string(forKey: SettingKey.screen) == nil {
             screen = .duoStack
         }
+    }
+
+    private func beginSetupScan() {
+        FirstTimeSetupStore.unlockLocalNetwork()
+        cockpit.startLocalNetworkServicesIfAllowed()
+        setup.isScanning = true
+        setup.scanStartedAt = Date()
+        if link.isBenchPreview {
+            link.stop()
+        }
+        link.beginUserDiscovery(host: setup.manualHost)
+        CockpitHaptics.softkeyTap()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(FirstTimeSetupStore.discoveryTimeout * 1_000_000_000))
+            setup.objectWillChange.send()
+            if setup.isPresenting, setup.step == .connect, session.discoveredHost == nil, !session.isLive, !setup.choseBench {
+                link.startBenchPreview()
+            }
+        }
+    }
+
+    private func connectFromSetup(_ rawHost: String) {
+        let chosen = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        FirstTimeSetupStore.unlockLocalNetwork()
+        cockpit.startLocalNetworkServicesIfAllowed()
+        bench = false
+        host = chosen
+        setup.choseLiveConnection = true
+        setup.choseBench = false
+        navigator.release()
+        link.beginUserDiscovery(host: chosen)
+        CockpitHaptics.modeEngage()
+        if setup.connectionOnly {
+            setup.dismissConnectionOnly()
+        } else {
+            setup.advance()
+        }
+    }
+
+    private func startBenchFromSetup() {
+        setup.choseBench = true
+        setup.choseLiveConnection = false
+        bench = true
+        navigator.release()
+        link.start(host: host)
+        CockpitHaptics.modeEngage()
+        if setup.connectionOnly {
+            setup.dismissConnectionOnly()
+        } else {
+            setup.advance()
+        }
+    }
+
+    private func pairCompanionFromSetup() {
+        FirstTimeSetupStore.unlockLocalNetwork()
+        cockpit.startLocalNetworkServicesIfAllowed()
+        cockpit.panelSync.role = .companion
+        setup.choseCompanionPairing = true
+        CockpitHaptics.modeEngage()
+        if setup.connectionOnly {
+            setup.dismissConnectionOnly()
+        } else {
+            setup.advance()
+        }
+    }
+
+    private func applySetupAircraftAndPanel(device: DeviceClass) {
+        FirstTimeSetupStore.applyAircraft(AircraftProfile.forID(setup.selectedProfileID))
+        FirstTimeSetupStore.applyTailNumber(setup.tailNumber, atc: cockpit.atc)
+        FirstTimeSetupStore.saveDefaultPanel(setup.defaultPanel, for: device)
+        screen = setup.defaultPanel
+        computer.full = AircraftProfile.forID(setup.selectedProfileID).fuelFullGal
+        computer.tabs = AircraftProfile.forID(setup.selectedProfileID).fuelTabsGal
+    }
+
+    private func finishSetup(device: DeviceClass) {
+        if setup.step == .aircraft || setup.step == .aiATC {
+            applySetupAircraftAndPanel(device: device)
+        }
+        if setup.choseBench {
+            bench = true
+            if !link.isBench { link.start(host: host) }
+        } else if setup.choseLiveConnection || setup.choseCompanionPairing {
+            bench = false
+        } else if link.isBenchPreview {
+            link.stop()
+        }
+        setup.finish()
+        CockpitAudio.shared.setupMuted = false
+        cockpit.startLocalNetworkServicesIfAllowed()
+        if !setup.choseBench && !link.isBench {
+            cockpit.resumeLink(host: host)
+        }
+        refreshConnectTipEligibility()
+        CockpitHaptics.modeEngage()
+    }
+
+    private func refreshConnectTipEligibility() {
+        let eligible = FirstTimeSetupStore.hasCompleted()
+            && FirstTimeSetupStore.launchCount() >= 2
+            && (bench || session.isBench)
+        ConnectFromStatusPillTip.eligible = eligible
     }
 
     @ViewBuilder
@@ -770,6 +922,7 @@ private struct DockedTrainerTopBar: View {
     let onOpenScenarios: () -> Void
     let onOpenInstructor: () -> Void
     let onOpenSettings: () -> Void
+    var onOpenConnection: () -> Void = {}
     let onCollapseBar: () -> Void
     let onOpenWindow: (Screen) -> Void
 
@@ -886,6 +1039,11 @@ private struct DockedTrainerTopBar: View {
 
             Spacer(minLength: 4)
 
+            CockpitStatusPill(status: CockpitConnectionStatus.from(isLive: link.isLive && !link.isBench, isBench: link.isBench)) {
+                onOpenConnection()
+                CockpitHaptics.softkeyTap()
+            }
+
             QuickLayoutToggleButton(screen: $screen)
 
             ScreenSwitcherButton(
@@ -940,6 +1098,7 @@ struct SettingsView: View {
     @State var screen: Screen
     @State var bench: Bool
     let discoveredHost: String?
+    var onRunSetupAgain: () -> Void = {}
     let save: (String, Screen, Bool) -> Void
     @EnvironmentObject private var computer: EngineComputer
     @EnvironmentObject private var atc: ATCEngine
@@ -960,6 +1119,7 @@ struct SettingsView: View {
     @AppStorage(SettingKey.pfdSvt60Fps) private var svt60Fps = false
     @AppStorage("autoFlexPose") private var autoFlexPose = true
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
+    @AppStorage(SettingKey.showCockpitTips) private var showCockpitTips = true
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var showStore = false
     @Environment(\.dismiss) private var dismiss
@@ -980,6 +1140,16 @@ struct SettingsView: View {
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                 Form {
+                Section("First-Time Setup") {
+                    Button("Run Setup Assistant Again") {
+                        onRunSetupAgain()
+                        CockpitHaptics.softkeyTap()
+                    }
+                    Toggle("Show Cockpit Tips", isOn: $showCockpitTips)
+                    Text("Tips appear once, in context, and never cover panel controls.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 AIATCSettingsFormSections()
                 Section("ATC Radio & Coach") {
                     LabeledContent("Tail Number") {
