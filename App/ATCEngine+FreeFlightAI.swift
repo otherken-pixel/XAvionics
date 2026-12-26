@@ -442,6 +442,7 @@ extension ATCEngine {
             realtimeReplyBuffer.reset()
             realtimeTurnFinalized = false
             realtimeTurnAccepted = false
+            realtimeAcceptedTranscript = nil
             realtime.beginPTT()
         }
         Task { @MainActor in
@@ -509,6 +510,7 @@ extension ATCEngine {
             realtimeReplyBuffer.reset()
             realtimeTurnFinalized = false
             realtimeTurnAccepted = false
+            realtimeAcceptedTranscript = nil
             realtime.sendTextTurn(trimmed, immediate: true)
             broadcastATCSync()
             return
@@ -927,6 +929,8 @@ extension ATCEngine {
 
     func connectRealtimeSession() async {
         guard usesRealtimeVoice, filedIFRFlight != nil else { return }
+        realtimeConnectGeneration += 1
+        let connectAttempt = realtimeConnectGeneration
         let provider = aiProvider
         let session = aiSession
         guard ProviderKeychain.hasKey(provider.keySlot) else {
@@ -939,7 +943,8 @@ extension ATCEngine {
             return
         }
         // Consent can take arbitrarily long; re-check the live session before opening a socket.
-        guard session == aiSession,
+        guard connectAttempt == realtimeConnectGeneration,
+              session == aiSession,
               filedIFRFlight != nil,
               usesRealtimeVoice,
               aiProvider == provider,
@@ -981,16 +986,20 @@ extension ATCEngine {
                     snapshotJSON: snapJSON
                 )
             }
-            guard session == aiSession,
+            guard connectAttempt == realtimeConnectGeneration,
+                  session == aiSession,
                   filedIFRFlight != nil,
                   usesRealtimeVoice,
                   aiProvider == provider,
                   AIThirdPartyConsent.hasConsented(provider) else {
-                disconnectAllRealtimeSessions()
+                if connectAttempt == realtimeConnectGeneration {
+                    disconnectAllRealtimeSessions()
+                }
                 return
             }
             aiStatusLine = "\(provider.displayName) Realtime Ready · \(activeIFRClearance.activeFacilityName)"
         } catch {
+            guard connectAttempt == realtimeConnectGeneration else { return }
             guard session == aiSession, !(error is CancellationError) else { return }
             if liveReconnect != nil { return }
             frequencyWarning = "\(provider.displayName) realtime failed (\(error.localizedDescription)) — using Hybrid PTT pipeline."
@@ -1016,12 +1025,10 @@ extension ATCEngine {
         realtime.onClearanceUpdate = { [weak self] delta in
             guard let self else { return }
             if self.realtimeTurnFinalized {
-                // Late commit_clearance after the spoken turn: apply only if that turn was accepted.
+                // Late commit_clearance after the spoken turn: apply only if that turn was accepted
+                // and the delta still passes ATCReplyValidator.
                 if self.realtimeTurnAccepted {
-                    self.ifrDirector.applyClearanceDelta(delta)
-                    self.activeIFRClearance = self.ifrDirector.clearance
-                    self.refreshFreeFlightLiveChecks()
-                    self.broadcastATCSync()
+                    self.applyValidatedLateClearance(delta)
                 }
                 return
             }
@@ -1065,6 +1072,7 @@ extension ATCEngine {
         livePendingDelta = nil
         realtimeTurnFinalized = true
         realtimeTurnAccepted = decision.accepted
+        realtimeAcceptedTranscript = decision.accepted ? transcript : nil
 
         if decision.accepted {
             ifrDirector.apply(decision.candidate)
@@ -1096,6 +1104,48 @@ extension ATCEngine {
             )
             speakFreeFlightText(safe.spokenText, facilityRole: safe.facilityRole, slower: false)
         }
+        refreshFreeFlightLiveChecks()
+        broadcastATCSync()
+    }
+
+    /// Late `commit_clearance` updates must pass the same reply validator used for in-turn deltas.
+    func applyValidatedLateClearance(_ delta: ActiveClearanceDelta) {
+        let transcript = (realtimeAcceptedTranscript ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !transcript.isEmpty else { return }
+        let snapshot = ifrDirector.buildSnapshot(
+            callsign: tailNumber,
+            link: link,
+            navigator: navigator,
+            book: book,
+            triggerReason: "late_clearance_validation"
+        )
+        let candidate = GeminiATCResponse(
+            shouldRespond: true,
+            stationName: activeIFRClearance.activeFacilityName,
+            facilityRole: activeIFRClearance.activeFacilityRole,
+            spokenText: transcript,
+            clearanceSegments: [transcript],
+            numbersSummary: nil,
+            maskInTranscript: true,
+            updatedClearance: delta,
+            handoff: nil,
+            readbackAudit: nil,
+            pilotSuggestion: nil
+        )
+        let check = ATCReplyValidator.validate(response: candidate, snapshot: snapshot)
+        guard check.isValid else {
+            ifrDirector.recordRejection(RejectedReplyRecord(
+                timestamp: Date(),
+                attempt: 1,
+                spokenText: transcript,
+                reasons: check.reasons
+            ))
+            Log.ai.warning("Late realtime clearance rejected: \(check.reasons.joined(separator: " "), privacy: .public)")
+            return
+        }
+        ifrDirector.applyClearanceDelta(delta)
+        activeIFRClearance = ifrDirector.clearance
         refreshFreeFlightLiveChecks()
         broadcastATCSync()
     }

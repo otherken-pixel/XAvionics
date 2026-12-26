@@ -20,6 +20,8 @@ enum OpenAIStyleRealtimeMapper {
         case sessionReady
         case responseCreated(String)
         case userTranscript(String, isFinal: Bool)
+        case userAudioItem(String)
+        case userItemCreated(String)
         case modelTranscript(String, isFinal: Bool)
         case audioPCM(Data)
         case functionCall(callId: String, name: String, argumentsJSON: String)
@@ -31,7 +33,12 @@ enum OpenAIStyleRealtimeMapper {
     struct DecodedServerEvent: Equatable {
         let event: ServerEvent
         let responseId: String?
+        let itemId: String?
+        let previousItemId: String?
+        let responseTurn: Int?
     }
+
+    static let turnMetadataKey = "xavionics_turn"
 
     static let commitClearanceToolName = "commit_clearance"
 
@@ -100,33 +107,45 @@ enum OpenAIStyleRealtimeMapper {
         ]
     }
 
-    static func silentContextEvent(_ snapshotJSON: String, updated: Bool) -> [String: Any] {
+    static func makeClientItemId() -> String {
+        "item_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
+    }
+
+    static func silentContextEvent(_ snapshotJSON: String, updated: Bool, itemId: String? = nil) -> [String: Any] {
         let prefix = updated ? "UPDATED_WORLD_SNAPSHOT" : "INITIAL_WORLD_SNAPSHOT"
+        var item: [String: Any] = [
+            "type": "message",
+            "role": "user",
+            "content": [
+                [
+                    "type": "input_text",
+                    "text": "\(prefix):\n\(snapshotJSON)",
+                ]
+            ],
+        ]
+        if let itemId, !itemId.isEmpty {
+            item["id"] = itemId
+        }
         return [
             "type": "conversation.item.create",
-            "item": [
-                "type": "message",
-                "role": "user",
-                "content": [
-                    [
-                        "type": "input_text",
-                        "text": "\(prefix):\n\(snapshotJSON)",
-                    ]
-                ],
-            ],
+            "item": item,
         ]
     }
 
-    static func textTurnEvent(_ text: String) -> [String: Any] {
-        [
-            "type": "conversation.item.create",
-            "item": [
-                "type": "message",
-                "role": "user",
-                "content": [
-                    ["type": "input_text", "text": text]
-                ],
+    static func textTurnEvent(_ text: String, itemId: String? = nil) -> [String: Any] {
+        var item: [String: Any] = [
+            "type": "message",
+            "role": "user",
+            "content": [
+                ["type": "input_text", "text": text]
             ],
+        ]
+        if let itemId, !itemId.isEmpty {
+            item["id"] = itemId
+        }
+        return [
+            "type": "conversation.item.create",
+            "item": item,
         ]
     }
 
@@ -141,13 +160,10 @@ enum OpenAIStyleRealtimeMapper {
         ["type": "input_audio_buffer.clear"]
     }
 
-    static func pttCommitEvents() -> [[String: Any]] {
+    static func pttCommitEvents(turn: Int) -> [[String: Any]] {
         [
             ["type": "input_audio_buffer.commit"],
-            [
-                "type": "response.create",
-                "response": ["output_modalities": ["audio"]],
-            ],
+            responseCreateEvent(turn: turn, includeAudioModality: true),
         ]
     }
 
@@ -162,8 +178,17 @@ enum OpenAIStyleRealtimeMapper {
         ]
     }
 
-    static func responseCreateEvent() -> [String: Any] {
-        ["type": "response.create"]
+    static func responseCreateEvent(turn: Int, includeAudioModality: Bool = false) -> [String: Any] {
+        var response: [String: Any] = [
+            "metadata": [turnMetadataKey: String(turn)],
+        ]
+        if includeAudioModality {
+            response["output_modalities"] = ["audio"]
+        }
+        return [
+            "type": "response.create",
+            "response": response,
+        ]
     }
 
     static func responseCancelEvent() -> [String: Any] {
@@ -189,13 +214,16 @@ enum OpenAIStyleRealtimeMapper {
     static func decodeServerEvents(_ raw: String) -> [DecodedServerEvent] {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [DecodedServerEvent(event: .ignored, responseId: nil)]
+            return [DecodedServerEvent(event: .ignored, responseId: nil, itemId: nil, previousItemId: nil, responseTurn: nil)]
         }
         return decodeServerEvents(obj)
     }
 
     static func decodeServerEvents(_ obj: [String: Any]) -> [DecodedServerEvent] {
         let responseId = responseId(from: obj)
+        let itemId = itemId(from: obj)
+        let previousItemId = previousItemId(from: obj)
+        let responseTurn = responseTurn(from: obj)
         let type = obj["type"] as? String ?? ""
         let events: [ServerEvent]
         switch type {
@@ -203,6 +231,14 @@ enum OpenAIStyleRealtimeMapper {
             events = [.sessionReady]
         case "response.created":
             events = [.responseCreated(responseId ?? "")]
+        case "input_audio_buffer.committed":
+            events = itemId.map { [.userAudioItem($0)] } ?? [.ignored]
+        case "conversation.item.created", "conversation.item.added":
+            if let itemId, isUserConversationItem(obj) {
+                events = [.userItemCreated(itemId)]
+            } else {
+                events = [.ignored]
+            }
         case "conversation.item.input_audio_transcription.completed",
              "conversation.item.input_audio_transcription.done":
             let text = (obj["transcript"] as? String) ?? ""
@@ -251,7 +287,15 @@ enum OpenAIStyleRealtimeMapper {
         default:
             events = [.ignored]
         }
-        return events.map { DecodedServerEvent(event: $0, responseId: responseId) }
+        return events.map {
+            DecodedServerEvent(
+                event: $0,
+                responseId: responseId,
+                itemId: itemId,
+                previousItemId: previousItemId,
+                responseTurn: responseTurn
+            )
+        }
     }
 
     static func responseId(from obj: [String: Any]) -> String? {
@@ -260,6 +304,33 @@ enum OpenAIStyleRealtimeMapper {
            let id = response["id"] as? String, !id.isEmpty {
             return id
         }
+        return nil
+    }
+
+    static func itemId(from obj: [String: Any]) -> String? {
+        if let id = obj["item_id"] as? String, !id.isEmpty { return id }
+        if let item = obj["item"] as? [String: Any],
+           let id = item["id"] as? String, !id.isEmpty {
+            return id
+        }
+        return nil
+    }
+
+    static func previousItemId(from obj: [String: Any]) -> String? {
+        if let id = obj["previous_item_id"] as? String, !id.isEmpty { return id }
+        return nil
+    }
+
+    static func responseTurn(from obj: [String: Any]) -> Int? {
+        let metadata: [String: Any]?
+        if let response = obj["response"] as? [String: Any] {
+            metadata = response["metadata"] as? [String: Any]
+        } else {
+            metadata = obj["metadata"] as? [String: Any]
+        }
+        guard let raw = metadata?[turnMetadataKey] else { return nil }
+        if let value = raw as? Int { return value }
+        if let value = raw as? String { return Int(value) }
         return nil
     }
 
@@ -285,6 +356,21 @@ enum OpenAIStyleRealtimeMapper {
             return text
         }
         return "{}"
+    }
+
+    private static func isUserConversationItem(_ obj: [String: Any]) -> Bool {
+        guard let item = obj["item"] as? [String: Any] else { return false }
+        let role = (item["role"] as? String)?.lowercased()
+        guard role == nil || role == "user" else { return false }
+        let content = item["content"] as? [[String: Any]] ?? []
+        if content.contains(where: {
+            let type = $0["type"] as? String
+            return type == "input_audio" || type == "input_text"
+        }) {
+            return true
+        }
+        // Committed PTT audio items sometimes arrive before content is populated.
+        return content.isEmpty && (item["type"] as? String) == "message"
     }
 
     private static func functionCall(fromResponseDone obj: [String: Any]) -> ServerEvent? {
