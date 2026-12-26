@@ -500,7 +500,11 @@ final class ATCEngine: ObservableObject {
             databasesLoaded = true
             dbLoadTask = Task {
                 await simulator.ensureDatabasesLoaded()
-                self.book = await NavLibrary.airports()
+                let loaded = await NavLibrary.airports()
+                // Keep a fixture or already-loaded book if the bundle has no airport file.
+                if self.book.entries.isEmpty || !loaded.entries.isEmpty {
+                    self.book = loaded
+                }
                 self.runways = await NavLibrary.runways()
             }
         }
@@ -513,7 +517,10 @@ final class ATCEngine: ObservableObject {
             await task.value
         } else if book.entries.isEmpty {
             await simulator?.ensureDatabasesLoaded()
-            self.book = await NavLibrary.airports()
+            let loaded = await NavLibrary.airports()
+            if self.book.entries.isEmpty || !loaded.entries.isEmpty {
+                self.book = loaded
+            }
             self.runways = await NavLibrary.runways()
         }
     }
