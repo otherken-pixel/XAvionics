@@ -98,6 +98,8 @@ struct Waypoint: Codable, Equatable {
 /// The waypoint list made by tools/build_navdata.py.
 struct NavDatabase: Sendable {
     private let byIdent: [String: [Waypoint]]
+    /// All idents in order, to find those with a prefix without looking at each.
+    private let sortedIdents: [String]
     /// Airports and navaids by one-degree square, for drawing the map.
     private let squares: [Int: [Waypoint]]
     /// Fixes are far denser, so they are kept apart from what the map draws.
@@ -120,6 +122,25 @@ struct NavDatabase: Sendable {
     }
 
     var isEmpty: Bool { byIdent.isEmpty }
+
+    init(byIdent: [String: [Waypoint]], squares: [Int: [Waypoint]], fixSquares: [Int: [Waypoint]],
+         localizersByFreq: [Int: [Waypoint]]) {
+        self.byIdent = byIdent
+        self.squares = squares
+        self.fixSquares = fixSquares
+        self.localizersByFreq = localizersByFreq
+        // By bytes, which is much faster than Unicode order for these many idents.
+        sortedIdents = byIdent.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+    }
+
+    private func idents(from prefix: String) -> ArraySlice<String> {
+        var low = 0, high = sortedIdents.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sortedIdents[middle].utf8.lexicographicallyPrecedes(prefix.utf8) { low = middle + 1 } else { high = middle }
+        }
+        return sortedIdents[low...].prefix { $0.hasPrefix(prefix) }
+    }
 
     static let none = NavDatabase(byIdent: [:], squares: [:], fixSquares: [:], localizersByFreq: [:])
 
@@ -244,8 +265,8 @@ struct NavDatabase: Sendable {
         var exact = find(upper, near: near).filter { typeFilter == nil || $0.type == typeFilter }
         if exact.count >= limit { return Array(exact.prefix(limit)) }
         var partial: [Waypoint] = []
-        for (ident, list) in byIdent where ident != upper && ident.hasPrefix(upper) {
-            for wp in list where wp.type != "L" && (typeFilter == nil || wp.type == typeFilter) {
+        for ident in idents(from: upper) where ident != upper {
+            for wp in byIdent[ident] ?? [] where wp.type != "L" && (typeFilter == nil || wp.type == typeFilter) {
                 partial.append(wp)
             }
         }

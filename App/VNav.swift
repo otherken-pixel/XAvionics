@@ -41,7 +41,7 @@ struct VerticalPath {
 extension Navigator {
     /// Active destination airport identifier (en route destination or loaded approach airport).
     var destinationIdent: String {
-        let saved = UserDefaults.standard.string(forKey: "destination") ?? ""
+        let saved = UserDefaults.standard.string(forKey: SettingKey.destination) ?? ""
         if hasApproach && !saved.isEmpty { return saved }
         if let lastApt = plan.last(where: { $0.type == "A" && $0.leg == nil }) { return lastApt.ident }
         return saved
@@ -138,7 +138,8 @@ extension Navigator {
               let altitude = liveValues[.altitude],
               let active, offPlan == nil, index >= active,
               var distance = guidance?.distance else { return }
-        for i in (active + 1)...index where plan.indices.contains(i) {
+        // `stride` runs zero times when the chosen waypoint is the active one; a range would trap.
+        for i in stride(from: active + 1, through: index, by: 1) where plan.indices.contains(i) {
             distance += plan[i - 1].point.distance(to: plan[i].point)
         }
         guard distance > 0.2, altitude > constraint.altitude + 50 else { return }
@@ -195,8 +196,10 @@ extension Navigator {
 
     func verticalPath(altitude: Double, speed: Double, angle: Double) -> VerticalPath? {
         guard speed > 40, let found = vnavWaypoint, found.distance > 0.1 else {
-            vnavDirectTargetIndex = nil
-            vnavDirectAngle = nil
+            if !isCompanionSlave {
+                vnavDirectTargetIndex = nil
+                vnavDirectAngle = nil
+            }
             return nil
         }
         let c = found.constraint

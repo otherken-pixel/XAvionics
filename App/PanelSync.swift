@@ -3,19 +3,62 @@ import Network
 
 /// Synced flight plan & navigator state exchanged between Mac (Master) and iPad (Companion).
 struct NavigatorSyncSnapshot: Codable, Equatable {
-    let plan: [Waypoint]
-    let active: Int?
-    let offPlan: Waypoint?
-    let obsCourse: Double?
-    let suspended: Bool
-    let isVectored: Bool
-    let offsetMiles: Double
-    let vnavOn: Bool
-    let vnavAngle: Double
-    let tempCompEnabled: Bool
-    let destTempC: Double?
-    let destination: String
-    let pendingImports: [ImportedFlightPlan]
+    /// What is being flown. These only make sense together, so they are always taken as one.
+    struct Flying: Codable, Equatable {
+        var active: Int?
+        var offPlan: Waypoint?
+        /// Where the leg starts after a Direct-To. Without it the other device flies another course.
+        var origin: GeoPoint?
+        var obsCourse: Double?
+        var suspended = false
+        var isVectored = false
+        var pattern: Pattern?
+        var missedArmed = false
+        var missedPrompt = false
+        var hilptPrompt = false
+        var hilptDeclinedIndex: Int?
+        var switchedToVLOC = false
+    }
+
+    struct VNAV: Codable, Equatable {
+        var on = true
+        var angle = 3.0
+        var armed = false
+        var coupled = false
+        var altCaptured: Double?
+        var directTargetIndex: Int?
+        var directAngle: Double?
+    }
+
+    var plan: [Waypoint]
+    var flying: Flying
+    var vnav: VNAV
+    var offsetMiles: Double
+    var tempCompEnabled: Bool
+    var destTempC: Double?
+    var destination: String
+    var pendingImports: [ImportedFlightPlan]
+
+    /// This state with an edit made elsewhere applied: only what the edit changed from the state it
+    /// was made on. Anything else that has moved on here since, such as the active leg, is kept.
+    func applying(edit: NavigatorSyncSnapshot, base: NavigatorSyncSnapshot) -> NavigatorSyncSnapshot {
+        var result = self
+        func take<T: Equatable>(_ field: WritableKeyPath<NavigatorSyncSnapshot, T>) {
+            if edit[keyPath: field] != base[keyPath: field] { result[keyPath: field] = edit[keyPath: field] }
+        }
+        take(\.plan)
+        take(\.flying)
+        take(\.vnav)
+        take(\.offsetMiles)
+        take(\.tempCompEnabled)
+        take(\.destTempC)
+        take(\.destination)
+        take(\.pendingImports)
+        if let active = result.flying.active, !result.plan.indices.contains(active) {
+            result.flying = Flying()
+        }
+        return result
+    }
 }
 
 /// Live telemetry & GFC 500 AFCS state streamed from Mac (Master) to iPad (Companion).
@@ -49,7 +92,10 @@ struct ATCSyncSnapshot: Codable, Equatable {
 
 /// Wire envelope exchanged over `_xavionics._tcp` (newline-delimited JSON).
 enum PanelSyncMessage: Codable, Equatable {
+    /// Master -> Companion: the state to show.
     case navigator(NavigatorSyncSnapshot)
+    /// Companion -> Master: what the pilot changed, and the state it was changed from.
+    case navigatorEdit(NavigatorSyncSnapshot, base: NavigatorSyncSnapshot)
     case telemetry(TelemetrySyncSnapshot)
     case atc(ATCSyncSnapshot)
     case pttPress
@@ -69,6 +115,7 @@ enum PanelSyncMessage: Codable, Equatable {
 /// (Companion running Controls/GFC 500, GTN 650Xi, PFD, or MFD) stay 100% synchronized:
 /// - Master -> Companion: live X-Plane telemetry, GFC 500 state, traffic, and flight plan/VNAV/OBS
 /// - Companion -> Master: AP/radio/transponder commands, dataref knob writes, and flight plan edits
+/// The Master alone sequences the flight plan; the Companion shows it and sends the pilot's edits.
 @MainActor
 final class PanelSync: ObservableObject {
     enum Role: String, CaseIterable {
@@ -93,6 +140,16 @@ final class PanelSync: ObservableObject {
             if role == .companion { restart() }
         }
     }
+    /// The Mac's own code, for other devices to enter.
+    @Published private(set) var masterCode = PairingCode.stored(under: "panelSyncMasterCode")
+    /// The code of the Mac this companion connects to.
+    @Published var companionCode: String {
+        didSet {
+            UserDefaults.standard.set(companionCode, forKey: "panelSyncCompanionCode")
+            guard role == .companion, PairingCode.normalize(companionCode) != PairingCode.normalize(oldValue) else { return }
+            restart()
+        }
+    }
     @Published private(set) var status = "Off"
     @Published private(set) var peerCount = 0
     @Published private(set) var listenPort: UInt16 = defaultPort
@@ -104,13 +161,22 @@ final class PanelSync: ObservableObject {
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var connections: [NWConnection] = []
+    /// Connections that proved they know the pairing code.
+    private var paired: Set<ObjectIdentifier> = []
+    /// Bytes handed to each connection and not sent yet.
+    private var unsent: [ObjectIdentifier: Int] = [:]
     private var discoveredEndpoint: NWEndpoint?
     private var pollTimer: Timer?
     private var telemetryTimer: Timer?
     private var watchdogTimer: Timer?
     private var lastNavSnapshot: NavigatorSyncSnapshot?
     private var lastTelemetrySnapshot: TelemetrySyncSnapshot?
-    private var suppressOutboundUntil: Date = .distantPast
+    /// When each peer was last heard from. A sleeping Mac or lost Wi-Fi never closes the TCP connection.
+    private var lastHeard: [ObjectIdentifier: Date] = [:]
+    /// The peer holding push-to-talk, so that losing it lets go of the microphone.
+    private var pttHolder: ObjectIdentifier?
+    /// Companion: silence after which what is shown can no longer be trusted.
+    nonisolated static let staleAfter: TimeInterval = 4
 
     init() {
         let defaults = UserDefaults.standard
@@ -126,6 +192,14 @@ final class PanelSync: ObservableObject {
             role = .solo
         }
         manualMasterHost = defaults.string(forKey: "panelSyncMasterHost") ?? ""
+        companionCode = defaults.string(forKey: "panelSyncCompanionCode") ?? ""
+    }
+
+    /// Makes a new code, which disconnects every device paired with the old one.
+    func renewMasterCode() {
+        masterCode = PairingCode.generate()
+        UserDefaults.standard.set(masterCode, forKey: "panelSyncMasterCode")
+        if role == .master { restart() }
     }
 
     func start(navigator: Navigator, link: XPlaneLink? = nil, atc: ATCEngine? = nil) {
@@ -170,7 +244,12 @@ final class PanelSync: ObservableObject {
         for c in connections { c.cancel() }
         connections.removeAll()
         peerCount = 0
+        lastHeard.removeAll()
+        paired.removeAll()
+        unsent.removeAll()
+        releasePTT()
         lastTelemetrySnapshot = nil
+        lastNavSnapshot = nil
         status = "Off"
     }
 
@@ -194,7 +273,7 @@ final class PanelSync: ObservableObject {
             link.onCompanionToggleTrack = nil
             link.onCompanionToggleESP = nil
             if wasRelayed {
-                link.start(host: UserDefaults.standard.string(forKey: "host") ?? "")
+                link.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
             }
         }
     }
@@ -202,9 +281,8 @@ final class PanelSync: ObservableObject {
     // MARK: - Master (Listener on Mac)
 
     private func startMaster(preferredPort: UInt16) {
-        let params = NWParameters.tcp
+        let params = PairingCode.parameters(code: masterCode)
         params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
         let nwPort = NWEndpoint.Port(rawValue: preferredPort)
         guard let l = try? (nwPort.map { try NWListener(using: params, on: $0) } ?? NWListener(using: params)) else {
             if preferredPort != 0 {
@@ -217,7 +295,8 @@ final class PanelSync: ObservableObject {
         l.service = NWListener.Service(name: "XAVIONICS Master", type: Self.bonjourType)
         l.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                // Late news of a listener that has been replaced or stopped.
+                guard let self, self.listener === l else { return }
                 switch state {
                 case .ready:
                     self.listenPort = l.port?.rawValue ?? preferredPort
@@ -233,7 +312,10 @@ final class PanelSync: ObservableObject {
             }
         }
         l.newConnectionHandler = { [weak self] conn in
-            Task { @MainActor [weak self] in self?.attachConnection(conn, sendInitial: true) }
+            Task { @MainActor [weak self] in
+                guard let self, self.listener === l else { return conn.cancel() }
+                self.attachConnection(conn, sendInitial: true)
+            }
         }
         listener = l
         l.start(queue: queue)
@@ -244,6 +326,10 @@ final class PanelSync: ObservableObject {
     // MARK: - Companion (Browser / Direct IP on iPad)
 
     private func startCompanion() {
+        guard PairingCode.isComplete(companionCode) else {
+            status = "Enter the pairing code shown on the Mac"
+            return
+        }
         let manual = manualMasterHost.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manual.isEmpty {
             connectManualMaster(manual)
@@ -290,22 +376,22 @@ final class PanelSync: ObservableObject {
 
     private func connectToEndpoint(_ endpoint: NWEndpoint) {
         guard connections.isEmpty else { return }
-        status = "Connecting to Mac Master…"
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        let conn = NWConnection(to: endpoint, using: params)
+        // While it keeps trying, leave the reason of the last failure on screen.
+        if !explainsFailure { status = "Connecting to Mac Master…" }
+        let conn = NWConnection(to: endpoint, using: PairingCode.parameters(code: companionCode))
         attachConnection(conn, sendInitial: false)
     }
 
     private func startCompanionWatchdog() {
         watchdogTimer?.invalidate()
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.companionWatchdogTick() }
         }
     }
 
     private func companionWatchdogTick() {
         guard role == .companion else { return }
+        dropSilentPeers(after: Self.staleAfter)
         if !connections.isEmpty {
             send(.ping, to: connections)
             return
@@ -320,19 +406,71 @@ final class PanelSync: ObservableObject {
         }
     }
 
+    private func dropSilentPeers(after limit: TimeInterval) {
+        let now = Date()
+        for conn in connections where now.timeIntervalSince(lastHeard[ObjectIdentifier(conn)] ?? now) > limit {
+            Log.sync.notice("Dropped a peer that went silent")
+            let wasPaired = paired.contains(ObjectIdentifier(conn))
+            conn.cancel()
+            detach(conn)
+            // A refused handshake can also end in silence.
+            if role == .companion, !wasPaired, status != Self.wrongCode { status = Self.noAnswer }
+        }
+    }
+
+    private func detach(_ conn: NWConnection) {
+        guard connections.contains(where: { $0 === conn }) else { return }
+        connections.removeAll { $0 === conn }
+        let id = ObjectIdentifier(conn)
+        lastHeard[id] = nil
+        unsent[id] = nil
+        paired.remove(id)
+        if pttHolder == id { releasePTT() }
+        peerCount = paired.count
+        if role == .master {
+            updateMasterStatus()
+        } else {
+            if !explainsFailure { status = "Reconnecting to Mac Master…" }
+            lastNavSnapshot = nil
+            link?.clearCompanionTelemetry()
+        }
+    }
+
+    private static let wrongCode = "The pairing code doesn't match the Mac's"
+    private static let noAnswer = "The Mac doesn't answer. Check the pairing code and the network"
+    private var explainsFailure: Bool { status == Self.wrongCode || status == Self.noAnswer }
+
+    private func updateMasterStatus() {
+        status = peerCount == 0
+            ? "Master ready on :\(listenPort) (waiting for iPad…)"
+            : "Master synced (\(peerCount) companion\(peerCount == 1 ? "" : "s"))"
+    }
+
+    private func releasePTT() {
+        guard pttHolder != nil else { return }
+        pttHolder = nil
+        atc?.endHoldPTT()
+    }
+
     // MARK: - Connection & Framing (Newline-delimited JSON)
 
     private func attachConnection(_ conn: NWConnection, sendInitial: Bool) {
         connections.append(conn)
+        // Allow longer than usual for the connection itself to be made.
+        lastHeard[ObjectIdentifier(conn)] = Date().addingTimeInterval(6)
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             Task { @MainActor [weak self, weak conn] in
                 guard let self, let conn else { return }
                 switch state {
                 case .ready:
-                    self.peerCount = self.connections.count
-                    self.status = self.role == .master
-                        ? "Master synced (\(self.peerCount) companion\(self.peerCount == 1 ? "" : "s"))"
-                        : "Synced with Mac Master"
+                    self.lastHeard[ObjectIdentifier(conn)] = Date()
+                    self.paired.insert(ObjectIdentifier(conn))
+                    self.peerCount = self.paired.count
+                    if self.role == .master {
+                        self.updateMasterStatus()
+                    } else {
+                        self.status = "Synced with Mac Master"
+                    }
                     if sendInitial {
                         if let navSnap = self.navigator?.exportSyncSnapshot() {
                             self.lastNavSnapshot = navSnap
@@ -343,17 +481,17 @@ final class PanelSync: ObservableObject {
                             self.send(.telemetry(telSnap), to: [conn])
                         }
                     }
-                case .failed, .cancelled:
-                    self.connections.removeAll { $0 === conn }
-                    self.peerCount = self.connections.count
-                    if self.connections.isEmpty {
-                        if self.role == .master {
-                            self.status = "Master ready on :\(self.listenPort) (waiting for iPad…)"
-                        } else {
-                            self.status = "Reconnecting to Mac Master…"
-                            self.link?.clearCompanionTelemetry()
-                        }
+                case .waiting(let error), .failed(let error):
+                    // The handshake fails when the two codes differ.
+                    if self.role == .companion, case .tls = error { self.status = Self.wrongCode }
+                    Log.sync.error("Connection: \(String(describing: error), privacy: .public)")
+                    if case .failed = state {
+                        // Closes the socket, so that the other side hears of it.
+                        conn.cancel()
+                        self.detach(conn)
                     }
+                case .cancelled:
+                    self.detach(conn)
                 default:
                     break
                 }
@@ -379,13 +517,16 @@ final class PanelSync: ObservableObject {
                 }
             }
 
-            if isComplete || error != nil {
+            if isComplete || error != nil || acc.count > Self.maxMessageBytes {
                 conn.cancel()
                 return
             }
             self.receiveLoop(on: conn, buffer: acc)
         }
     }
+
+    /// Far above the largest flight plan; a peer that sends more without ending the message is broken.
+    nonisolated private static let maxMessageBytes = 8_000_000
 
     nonisolated static func encodeMessage(_ message: PanelSyncMessage) -> Data? {
         guard var data = try? JSONEncoder().encode(message) else { return nil }
@@ -394,30 +535,35 @@ final class PanelSync: ObservableObject {
     }
 
     nonisolated static func decodeMessage(_ line: Data) -> PanelSyncMessage? {
-        if let msg = try? JSONDecoder().decode(PanelSyncMessage.self, from: line) {
-            return msg
+        do {
+            return try JSONDecoder().decode(PanelSyncMessage.self, from: line)
+        } catch {
+            Log.sync.error("Unreadable message; do both devices have the same app version?")
+            return nil
         }
-        // Backward compatibility with legacy bare NavigatorSyncSnapshot payloads.
-        if let legacy = try? JSONDecoder().decode(NavigatorSyncSnapshot.self, from: line) {
-            return .navigator(legacy)
-        }
-        return nil
     }
 
     private func handleMessage(_ message: PanelSyncMessage, from sender: NWConnection) {
+        guard connections.contains(where: { $0 === sender }) else { return }
+        lastHeard[ObjectIdentifier(sender)] = Date()
         switch message {
         case .ping:
-            break
+            // Answered, so that a companion can tell a quiet Master from a lost one.
+            if role == .master { send(.ping, to: [sender]) }
 
         case .navigator(let snap):
-            guard let navigator, snap != lastNavSnapshot else { return }
-            suppressOutboundUntil = Date().addingTimeInterval(0.6)
-            lastNavSnapshot = snap
+            guard role == .companion, let navigator else { return }
+            // An edit not sent yet wins over what is arriving: the Master answers it with the result.
+            if sendCompanionEdit() { return }
             navigator.applySyncSnapshot(snap)
-            if role == .master {
-                let others = connections.filter { $0 !== sender }
-                if !others.isEmpty { send(.navigator(snap), to: others) }
-            }
+            lastNavSnapshot = navigator.exportSyncSnapshot()
+
+        case .navigatorEdit(let edit, let base):
+            guard role == .master, let navigator else { return }
+            navigator.applySyncSnapshot(navigator.exportSyncSnapshot().applying(edit: edit, base: base))
+            let result = navigator.exportSyncSnapshot()
+            lastNavSnapshot = result
+            send(.navigator(result), to: connections)
 
         case .telemetry(let tel):
             guard role == .companion else { return }
@@ -465,14 +611,17 @@ final class PanelSync: ObservableObject {
 
         case .pttPress:
             guard role == .master else { return }
+            pttHolder = atc?.isListeningMic == true ? nil : ObjectIdentifier(sender)
             atc?.handlePTTPress()
 
         case .pttBegin:
             guard role == .master else { return }
+            pttHolder = ObjectIdentifier(sender)
             atc?.beginHoldPTT()
 
         case .pttEnd:
             guard role == .master else { return }
+            pttHolder = nil
             atc?.endHoldPTT()
 
         case .syncGeminiAPIKey(let key):
@@ -484,7 +633,8 @@ final class PanelSync: ObservableObject {
 
     private func startSnapshotPoller() {
         pollTimer?.invalidate()
-        lastNavSnapshot = navigator?.exportSyncSnapshot()
+        // A companion has nothing to compare its edits with until the Master's state arrives.
+        lastNavSnapshot = role == .master ? navigator?.exportSyncSnapshot() : nil
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkAndBroadcastNavigator() }
         }
@@ -498,11 +648,24 @@ final class PanelSync: ObservableObject {
     }
 
     private func checkAndBroadcastNavigator() {
-        guard !connections.isEmpty, Date() > suppressOutboundUntil,
-              let snap = navigator?.exportSyncSnapshot(),
-              snap != lastNavSnapshot else { return }
+        guard !connections.isEmpty else { return }
+        if role == .companion {
+            sendCompanionEdit()
+            return
+        }
+        dropSilentPeers(after: 10)
+        guard let snap = navigator?.exportSyncSnapshot(), snap != lastNavSnapshot else { return }
         lastNavSnapshot = snap
         send(.navigator(snap), to: connections)
+    }
+
+    /// Sends what the pilot changed on this device since the last state from the Master.
+    @discardableResult
+    private func sendCompanionEdit() -> Bool {
+        guard let base = lastNavSnapshot, let snap = navigator?.exportSyncSnapshot(), snap != base else { return false }
+        lastNavSnapshot = snap
+        sendToMaster(.navigatorEdit(snap, base: base))
+        return true
     }
 
     private func exportTelemetrySnapshot() -> TelemetrySyncSnapshot? {
@@ -536,9 +699,9 @@ final class PanelSync: ObservableObject {
         send(message, to: connections)
     }
 
-    /// Pushes the locally saved Gemini API key over local Wi-Fi to all connected PanelSync peers.
+    /// Sends the saved Gemini API key to the paired devices, over the encrypted connection.
     func shareGeminiAPIKeyWithPeers() -> Bool {
-        guard !connections.isEmpty, let key = GeminiKeychain.loadAPIKey(), !key.isEmpty else { return false }
+        guard !paired.isEmpty, let key = GeminiKeychain.loadAPIKey(), !key.isEmpty else { return false }
         send(.syncGeminiAPIKey(key), to: connections)
         return true
     }
@@ -546,7 +709,19 @@ final class PanelSync: ObservableObject {
     private func send(_ message: PanelSyncMessage, to targets: [NWConnection]) {
         guard let data = Self.encodeMessage(message) else { return }
         for conn in targets {
-            conn.send(content: data, completion: .contentProcessed { _ in })
+            let id = ObjectIdentifier(conn)
+            // Telemetry is only worth having fresh: on slow Wi-Fi, skip it instead of queueing it up.
+            if case .telemetry = message, unsent[id, default: 0] > 200_000 {
+                lastTelemetrySnapshot = nil
+                continue
+            }
+            unsent[id, default: 0] += data.count
+            conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let bytes = self.unsent[id] else { return }
+                    self.unsent[id] = max(0, bytes - data.count)
+                }
+            })
         }
     }
 }

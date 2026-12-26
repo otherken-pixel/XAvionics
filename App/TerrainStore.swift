@@ -22,7 +22,13 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
     private let zoom = 10 // ~150m/px, ~21 NM per tile, ~40 KB PNG
     private let lock = NSLock()
     private var tiles: [TileKey: [Float]] = [:]       // 256*256 meters MSL
+    /// When each tile was last asked for, as a running number.
+    private var lastUsed: [TileKey: UInt64] = [:]
+    private var useCount: UInt64 = 0
     private var inFlight: Set<TileKey> = []
+    /// Tiles being fetched that a display is waiting for, unlike those only saved for later.
+    private var wanted: Set<TileKey> = []
+    private static let memoryLimit = 80
     private var failedAt: [TileKey: Date] = [:]
     private let cacheDir: URL
     private let session: URLSession
@@ -56,6 +62,15 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
 
     /// Ensures tiles within `radiusNM` of `center` are loaded from disk or fetched asynchronously.
     func ensureRegion(around center: GeoPoint, radiusNM: Double = 32) {
+        // More than fits in memory would push out tiles that are on screen, and load them again for ever.
+        let middle = Self.tileXY(lat: center.lat, lon: center.lon, z: zoom)
+        let keys = region(around: center, radiusNM: radiusNM).sorted {
+            abs($0.x - middle.x) + abs($0.y - middle.y) < abs($1.x - middle.x) + abs($1.y - middle.y)
+        }
+        for key in keys.prefix(Self.memoryLimit - 16) { requestTile(key, keep: true) }
+    }
+
+    private func region(around center: GeoPoint, radiusNM: Double) -> [TileKey] {
         let dLat = radiusNM / 60.0
         let dLon = dLat / max(cos(center.lat.radians), 0.25)
         let nw = Self.tileXY(lat: center.lat + dLat, lon: center.lon - dLon, z: zoom)
@@ -63,18 +78,15 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
         let minX = min(nw.x, se.x), maxX = max(nw.x, se.x)
         let minY = min(nw.y, se.y), maxY = max(nw.y, se.y)
 
-        for x in minX...maxX {
-            for y in minY...maxY {
-                requestTile(TileKey(z: zoom, x: x, y: y))
-            }
-        }
+        return (minX...maxX).flatMap { x in (minY...maxY).map { TileKey(z: zoom, x: x, y: $0) } }
     }
 
-    /// Pre-caches terrain tiles along an entire flight plan route.
+    /// Saves the terrain along a route on disk. Memory only holds what is near the aircraft.
     func precache(waypoints: [Waypoint]) {
         guard !waypoints.isEmpty else { return }
+        var keys: Set<TileKey> = []
         for wp in waypoints {
-            ensureRegion(around: wp.point, radiusNM: 22)
+            keys.formUnion(region(around: wp.point, radiusNM: 22))
         }
         if waypoints.count >= 2 {
             for i in 1..<waypoints.count {
@@ -85,10 +97,11 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
                     let t = Double(s) / Double(steps)
                     let mid = GeoPoint(lat: a.lat + (b.lat - a.lat) * t,
                                        lon: a.lon + (b.lon - a.lon) * t)
-                    ensureRegion(around: mid, radiusNM: 20)
+                    keys.formUnion(region(around: mid, radiusNM: 20))
                 }
             }
         }
+        for key in keys { requestTile(key, keep: false) }
     }
 
     /// Bilinearly interpolated elevation in meters MSL, or nil if the tile isn't loaded yet.
@@ -127,8 +140,13 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
 
     // MARK: - Async Fetch & Decode
 
-    private func requestTile(_ key: TileKey) {
+    private func requestTile(_ key: TileKey, keep: Bool) {
         lock.lock()
+        if keep {
+            useCount += 1
+            lastUsed[key] = useCount
+            if tiles[key] == nil { wanted.insert(key) }
+        }
         if tiles[key] != nil || inFlight.contains(key) {
             lock.unlock()
             return
@@ -159,16 +177,30 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
             }
 
             let wasDownloaded = downloaded
+            if pngData != nil, !self.lock.withLock({ self.wanted.contains(key) }) {
+                // On disk now, which is all a precache needs.
+                let stillBusy = self.lock.withLock { () -> Bool in
+                    self.inFlight.remove(key)
+                    return !self.inFlight.isEmpty
+                }
+                await MainActor.run {
+                    if wasDownloaded { self.cachedTileCount += 1 }
+                    self.isDownloading = stillBusy
+                }
+                return
+            }
             if let pngData, let grid = Self.decodeTerrariumPNG(pngData) {
                 let stillBusy = self.lock.withLock { () -> Bool in
                     self.tiles[key] = grid
                     self.inFlight.remove(key)
+                    self.wanted.remove(key)
                     self.failedAt.removeValue(forKey: key)
-                    // Keep memory bounded (~64 tiles ≈ 16 MB).
-                    if self.tiles.count > 80 {
-                        let dropCount = self.tiles.count - 64
-                        for k in self.tiles.keys.prefix(dropCount) where k != key {
-                            self.tiles.removeValue(forKey: k)
+                    // Keep memory bounded (~64 tiles ≈ 16 MB): drop those not asked for the longest.
+                    if self.tiles.count > Self.memoryLimit {
+                        let oldest = self.tiles.keys.sorted { self.lastUsed[$0, default: 0] < self.lastUsed[$1, default: 0] }
+                        for old in oldest.prefix(self.tiles.count - (Self.memoryLimit - 16)) {
+                            self.tiles[old] = nil
+                            self.lastUsed[old] = nil
                         }
                     }
                     return !self.inFlight.isEmpty
@@ -181,6 +213,7 @@ final class TerrainStore: ObservableObject, @unchecked Sendable {
             } else {
                 let stillBusy = self.lock.withLock { () -> Bool in
                     self.inFlight.remove(key)
+                    self.wanted.remove(key)
                     self.failedAt[key] = Date()
                     return !self.inFlight.isEmpty
                 }

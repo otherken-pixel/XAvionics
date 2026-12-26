@@ -606,7 +606,6 @@ enum FlightPlanImport {
                                near: GeoPoint?) -> ImportedFlightPlan? {
         let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         var waypoints: [Waypoint] = []
-        var anchor = near
 
         for line in lines {
             let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -640,13 +639,11 @@ enum FlightPlanImport {
                 var wp = match
                 if alt > 0 { wp.target = alt }
                 waypoints.append(wp)
-                anchor = wp.point
             } else {
                 var wp = Waypoint(ident: ident.isEmpty ? shortCoordIdent(coord) : ident,
                                   type: typeCode, lat: lat, lon: lon, region: "")
                 if alt > 0 { wp.target = alt }
                 waypoints.append(wp)
-                anchor = coord
             }
         }
 

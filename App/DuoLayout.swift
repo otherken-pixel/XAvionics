@@ -15,7 +15,7 @@ enum CockpitHaptics {
     private static var enabled: Bool {
         guard !ProcessInfo.processInfo.isiOSAppOnMac else { return false }
         let defaults = UserDefaults.standard
-        return defaults.object(forKey: "cockpitHaptics") == nil ? true : defaults.bool(forKey: "cockpitHaptics")
+        return defaults.object(forKey: SettingKey.cockpitHaptics) == nil ? true : defaults.bool(forKey: SettingKey.cockpitHaptics)
     }
 
     static func knobDetent(coarse: Bool = false) {

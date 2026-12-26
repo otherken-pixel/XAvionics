@@ -18,8 +18,8 @@ final class EngineComputer: ObservableObject {
     /// US gallons. Nil until the pilot enters it.
     @Published private(set) var remaining: Double?
     @Published private(set) var used = 0.0
-    @Published var full: Double { didSet { UserDefaults.standard.set(full, forKey: "fuelFull") } }
-    @Published var tabs: Double { didSet { UserDefaults.standard.set(tabs, forKey: "fuelTabs") } }
+    @Published var full: Double { didSet { UserDefaults.standard.set(full, forKey: SettingKey.fuelFull) } }
+    @Published var tabs: Double { didSet { UserDefaults.standard.set(tabs, forKey: SettingKey.fuelTabs) } }
 
     @Published private(set) var leanMode: LeanMode?
     /// Cylinders in the order their EGT peaked, and the highest EGT (°F) of each.
@@ -41,8 +41,8 @@ final class EngineComputer: ObservableObject {
         remaining = stored.object(forKey: "fuelRemaining") as? Double
         used = stored.double(forKey: "fuelUsed")
         // SR22 G1 POH defaults: 81 gal usable (40.5/side), tabs 56 gal.
-        full = stored.object(forKey: "fuelFull") as? Double ?? 81
-        tabs = stored.object(forKey: "fuelTabs") as? Double ?? 56
+        full = stored.object(forKey: SettingKey.fuelFull) as? Double ?? 81
+        tabs = stored.object(forKey: SettingKey.fuelTabs) as? Double ?? 56
     }
 
     static func fahrenheit(_ celsius: Double) -> Double { celsius * 9 / 5 + 32 }
@@ -50,9 +50,9 @@ final class EngineComputer: ObservableObject {
     /// Converts X-Plane's `oil_temperature_deg_C[0]` into °F.
     /// X-Plane's Cirrus SR22 (and some GA aircraft) report oil temperature directly in °F on that dataref,
     /// whereas Offline Bench Mode outputs °C.
-    static func oilTempF(_ values: [DataRef: Double], isBench: Bool = UserDefaults.standard.bool(forKey: "bench")) -> Double? {
+    static func oilTempF(_ values: [DataRef: Double], isBench: Bool = UserDefaults.standard.bool(forKey: SettingKey.bench)) -> Double? {
         guard let raw = values[.oilTemp] else { return nil }
-        let modeRaw = UserDefaults.standard.string(forKey: "oilTempSourceUnit") ?? OilTempSourceUnit.auto.rawValue
+        let modeRaw = UserDefaults.standard.string(forKey: SettingKey.oilTempSourceUnit) ?? OilTempSourceUnit.auto.rawValue
         let mode = OilTempSourceUnit(rawValue: modeRaw) ?? .auto
         switch mode {
         case .fahrenheit:

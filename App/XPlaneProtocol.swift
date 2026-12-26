@@ -14,6 +14,7 @@ enum DataRef: Int32, CaseIterable, Codable {
     case groundSpeed
     case windFrom
     case windSpeed
+    case seaLevelPressurePa
     case airTemp
     case selectedAltitude
     case headingBug
@@ -130,6 +131,7 @@ enum DataRef: Int32, CaseIterable, Codable {
         case .trueAirspeed: return "sim/cockpit2/gauges/indicators/true_airspeed_kts_pilot"
         case .groundSpeed: return "sim/cockpit2/gauges/indicators/ground_speed_kt"
         case .windFrom: return "sim/cockpit2/gauges/indicators/wind_heading_deg_mag"
+        case .seaLevelPressurePa: return "sim/weather/region/sealevel_pressure_pas"
         case .windSpeed: return "sim/cockpit2/gauges/indicators/wind_speed_kts"
         case .airTemp: return "sim/cockpit2/temperature/outside_air_temp_degc"
         case .selectedAltitude: return "sim/cockpit2/autopilot/altitude_dial_ft"
@@ -274,7 +276,7 @@ enum DataRef: Int32, CaseIterable, Codable {
         case .com1Active, .com1Standby, .nav1Active, .nav1Standby, .com2Active, .com2Standby,
              .nav2Active, .nav2Standby, .squawk, .transponderMode, .transponderLight, .transponderIdent,
              .micSelect, .listenCom1, .listenCom2, .listenNav1, .listenNav2, .listenDME, .listenMarker,
-             .markerSens, .outerMarker, .middleMarker, .innerMarker, .windFrom, .windSpeed,
+             .markerSens, .outerMarker, .middleMarker, .innerMarker, .windFrom, .windSpeed, .seaLevelPressurePa,
              .nav1Received, .nav2Received, .nav1HasGs, .nav1HasDme, .nav2HasDme, .nav1DmeDist, .nav2DmeDist,
              .elevatorTrim, .elevatorTrimDir:
             return 4

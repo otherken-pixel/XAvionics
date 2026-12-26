@@ -118,12 +118,12 @@ struct MFDMap: View {
     var onDirectTo: ((Waypoint) -> Void)? = nil
     let openInfo: (Waypoint) -> Void
 
-    @AppStorage("mapRange") private var range = 20.0
+    @AppStorage(SettingKey.mapRange) private var range = 20.0
     @AppStorage("gtnMapCornerTL") private var cornerTL = GTNMapCornerField.dis
     @AppStorage("gtnMapCornerTR") private var cornerTR = GTNMapCornerField.dtk
     @AppStorage("gtnMapCornerBL") private var cornerBL = GTNMapCornerField.ete
     @AppStorage("gtnMapCornerBR") private var cornerBR = GTNMapCornerField.eta
-    @AppStorage("navTimeUTC") private var navTimeUTC = true
+    @AppStorage(SettingKey.navTimeUTC) private var navTimeUTC = true
     @AppStorage("mapOrientation") private var orientation = Orientation.heading
     @AppStorage("mapNorthUpAbove") private var northUpAbove = 0.0   // nm; 0 is off
     @AppStorage("mapAutoZoom") private var autoZoom = false
@@ -196,7 +196,7 @@ struct MFDMap: View {
                 externalMenuOpen?.wrappedValue = (newValue != .none)
             }
             .task {
-                runways = await Task.detached { RunwayDatabase.load() }.value
+                runways = await NavLibrary.runways()
             }
             .onAppear {
                 updateTerrainOverlay()

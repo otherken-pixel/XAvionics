@@ -88,6 +88,7 @@ final class KeyboardShortcutManager: ObservableObject {
             return bits
         }
 
+        @MainActor
         static func from(key: UIKey) -> KeyCombo? {
             let code = key.keyCode
             // Ignore pure modifier presses
@@ -104,6 +105,7 @@ final class KeyboardShortcutManager: ObservableObject {
             return KeyCombo(hidUsage: code.rawValue, modifiers: mods, keyName: name)
         }
 
+        @MainActor
         private static func readableName(for key: UIKey) -> String {
             switch key.keyCode {
             case .keyboardSpacebar: return "Space"

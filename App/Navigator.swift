@@ -104,7 +104,8 @@ final class Navigator: ObservableObject {
     var overriding = false
     private var lastSlewedCourse: Double?
     private var lastDriveWriteAt: Date = .distantPast
-    private var lastDrivenRadios: [String: Double] = [:]
+    var lastDrivenRadios: [String: Double] = [:]
+    private var lastFullDriveAt = Date.distantPast
 
     init() {
         if UserDefaults.standard.object(forKey: "cdiAutoSwitch") == nil {
@@ -118,9 +119,9 @@ final class Navigator: ObservableObject {
         }
         Task {
             async let dbTask = Task.detached { NavDatabase.load() }.value
-            async let rwyTask = Task.detached { RunwayDatabase.load().elevations }.value
+            async let rwyTask = NavLibrary.runways()
             database = await dbTask
-            runwayElevations = await rwyTask
+            runwayElevations = await rwyTask.elevations
             isLoading = false
         }
     }
@@ -145,7 +146,7 @@ final class Navigator: ObservableObject {
     var planAirports: [String] {
         var seen: [String] = []
         let fields = plan.filter { $0.type == "A" && $0.leg == nil }.map(\.ident)
-        let destination = UserDefaults.standard.string(forKey: "destination") ?? ""
+        let destination = UserDefaults.standard.string(forKey: SettingKey.destination) ?? ""
         for ident in fields + (plan.contains { $0.leg?.kind == .approach } ? [destination] : [])
         where !ident.isEmpty && !seen.contains(ident) {
             seen.append(ident)
@@ -246,12 +247,45 @@ final class Navigator: ObservableObject {
         stop()
         plan = waypoints
         if let destination, !destination.isEmpty {
-            UserDefaults.standard.set(destination, forKey: "destination")
+            UserDefaults.standard.set(destination, forKey: SettingKey.destination)
         }
         save()
         if plan.count > 1 {
             activateLeg(1)
         }
+    }
+
+    // MARK: - Keeping the real plan out of the Offline Trainer
+
+    private struct LivePlan: Codable {
+        var plan: [Waypoint]
+        var destination: String
+        var flying: NavigatorSyncSnapshot.Flying?
+    }
+
+    /// Puts the pilot's own plan aside before a training scenario loads its route. Kept on disk, because
+    /// the app may be closed while training. A plan already put aside is left alone.
+    func setAsideLivePlan() {
+        let defaults = UserDefaults.standard
+        guard defaults.data(forKey: "livePlan") == nil else { return }
+        let live = LivePlan(plan: plan, destination: defaults.string(forKey: SettingKey.destination) ?? "",
+                            flying: flying)
+        defaults.set(try? JSONEncoder().encode(live), forKey: "livePlan")
+    }
+
+    /// Brings the pilot's own plan back after training.
+    func restoreLivePlan() {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: "livePlan"),
+              let live = try? JSONDecoder().decode(LivePlan.self, from: data) else { return }
+        defaults.removeObject(forKey: "livePlan")
+        stop()
+        plan = live.plan
+        if let saved = live.flying, saved.active.map(plan.indices.contains) ?? true { flying = saved }
+        defaults.set(live.destination, forKey: SettingKey.destination)
+        tempCompEnabled = false
+        destTempC = nil
+        save()
     }
 
     func directTo(_ waypoint: Waypoint, course: Double? = nil) {
@@ -580,7 +614,7 @@ final class Navigator: ObservableObject {
         stop()
         plan = imported.waypoints
         if let lastAirport = plan.last(where: { $0.type == "A" }) {
-            UserDefaults.standard.set(lastAirport.ident, forKey: "destination")
+            UserDefaults.standard.set(lastAirport.ident, forKey: SettingKey.destination)
         }
         save()
         activatePlan()
@@ -610,38 +644,61 @@ final class Navigator: ObservableObject {
 
     // MARK: - Multi-Device Sync (Mac Master <-> iPad Companion)
 
+    /// What is being flown: the active leg and how it is flown.
+    private var flying: NavigatorSyncSnapshot.Flying {
+        get {
+            .init(active: active, offPlan: offPlan, origin: origin, obsCourse: obsCourse,
+                  suspended: suspended, isVectored: isVectored, pattern: pattern,
+                  missedArmed: missedArmed, missedPrompt: missedPrompt, hilptPrompt: hilptPrompt,
+                  hilptDeclinedIndex: hilptDeclinedIndex, switchedToVLOC: switchedToVLOC)
+        }
+        set(new) {
+            active = new.active
+            offPlan = new.offPlan
+            origin = new.origin
+            obsCourse = new.obsCourse
+            suspended = new.suspended
+            isVectored = new.isVectored
+            pattern = new.pattern
+            missedArmed = new.missedArmed
+            // Only on a change: publishing would present the alert again.
+            if missedPrompt != new.missedPrompt { missedPrompt = new.missedPrompt }
+            if hilptPrompt != new.hilptPrompt { hilptPrompt = new.hilptPrompt }
+            hilptDeclinedIndex = new.hilptDeclinedIndex
+            switchedToVLOC = new.switchedToVLOC
+        }
+    }
+
     func exportSyncSnapshot() -> NavigatorSyncSnapshot {
         NavigatorSyncSnapshot(
             plan: plan,
-            active: active,
-            offPlan: offPlan,
-            obsCourse: obsCourse,
-            suspended: suspended,
-            isVectored: isVectored,
+            flying: flying,
+            vnav: .init(on: vnavOn, angle: vnavAngle, armed: vnavArmed, coupled: vnavCoupled,
+                        altCaptured: vnavAltCaptured, directTargetIndex: vnavDirectTargetIndex,
+                        directAngle: vnavDirectAngle),
             offsetMiles: offsetMiles,
-            vnavOn: vnavOn,
-            vnavAngle: vnavAngle,
             tempCompEnabled: tempCompEnabled,
             destTempC: destTempC,
-            destination: UserDefaults.standard.string(forKey: "destination") ?? "",
+            destination: UserDefaults.standard.string(forKey: SettingKey.destination) ?? "",
             pendingImports: pendingImports
         )
     }
 
     func applySyncSnapshot(_ snap: NavigatorSyncSnapshot) {
         plan = snap.plan
-        active = snap.active
-        offPlan = snap.offPlan
-        obsCourse = snap.obsCourse
-        suspended = snap.suspended
-        isVectored = snap.isVectored
+        flying = snap.flying
+        vnavOn = snap.vnav.on
+        vnavAngle = snap.vnav.angle
+        vnavArmed = snap.vnav.armed
+        vnavCoupled = snap.vnav.coupled
+        vnavAltCaptured = snap.vnav.altCaptured
+        vnavDirectTargetIndex = snap.vnav.directTargetIndex
+        vnavDirectAngle = snap.vnav.directAngle
         offsetMiles = snap.offsetMiles
-        vnavOn = snap.vnavOn
-        vnavAngle = snap.vnavAngle
         tempCompEnabled = snap.tempCompEnabled
         destTempC = snap.destTempC
         if !snap.destination.isEmpty {
-            UserDefaults.standard.set(snap.destination, forKey: "destination")
+            UserDefaults.standard.set(snap.destination, forKey: SettingKey.destination)
         }
         pendingImports = snap.pendingImports
         save()
@@ -685,7 +742,7 @@ final class Navigator: ObservableObject {
         var track = position.track(to: to.point, inbound: inbound)
         // A parallel track ends at the approach, and does not apply off the plan.
         if offsetMiles != 0 {
-            if leg?.kind == .approach { offsetMiles = 0 }
+            if leg?.kind == .approach { if !isCompanionSlave { offsetMiles = 0 } }
             else if offPlan == nil && obsCourse == nil { track.cross -= offsetMiles }
         }
         let distance = position.distance(to: to.point)
@@ -693,21 +750,23 @@ final class Navigator: ObservableObject {
         let altitude = link.values[.altitude] ?? 0
 
         // Vectors to final waits while the aircraft is past the FAF.
+        // A companion only shows what the Master flies: it never sequences by itself.
+        let sequences = !isCompanionSlave
         let established = track.remaining > 0 && abs(track.cross) < 1
-        if isVectored && suspended && established { suspended = false }
-        if isVectored && track.remaining < -0.2 && leg?.role == .faf { suspended = true }
+        if sequences && isVectored && suspended && established { suspended = false }
+        if sequences && isVectored && track.remaining < -0.2 && leg?.role == .faf { suspended = true }
 
         let spec = hold(for: to)
         let hilptSkipped = active != nil && hilptDeclinedIndex == active
         let reverses = !hilptSkipped && (spec != nil || leg?.reversal != nil)
 
         // Prompt pilot 3 NM before a published HILPT so they can choose Fly Hold or NoPT.
-        if !hilptSkipped, !hilptPrompt, leg?.holdOnce == true, to.hold == nil,
+        if sequences, !hilptSkipped, !hilptPrompt, leg?.holdOnce == true, to.hold == nil,
            obsCourse == nil, !suspended, speed > 40, distance < 3.0, distance > 0.3 {
             hilptPrompt = true
         }
 
-        if obsCourse == nil, !suspended, speed > 40, track.remaining <= 0.05, reverses {
+        if sequences, obsCourse == nil, !suspended, speed > 40, track.remaining <= 0.05, reverses {
             hilptPrompt = false
             startPattern(to, spec: spec, speed: speed)
             return update()
@@ -716,13 +775,13 @@ final class Navigator: ObservableObject {
         var turnAdvice: String?
         if obsCourse == nil, !suspended, !reverses, let index = active {
             if let targetAlt = leg?.untilAltitude {
-                if altitude >= targetAlt, index + 1 < plan.count {
+                if sequences, altitude >= targetAlt, index + 1 < plan.count {
                     sequence(to: index + 1)
                     return update()
                 }
             } else if speed > 40 {
                 if leg?.role == .map || leg?.vectors == true {
-                    if track.remaining <= 0.05 {
+                    if sequences, track.remaining <= 0.05 {
                         if leg?.role == .map && missedArmed && index + 1 < plan.count {
                             missedArmed = false
                             sequence(to: index + 1)
@@ -742,7 +801,7 @@ final class Navigator: ObservableObject {
                         turnAdvice = String(format: "TURN %@ %03.0f° %ds", change > 0 ? "R" : "L",
                                             normalized(turn - variation), seconds)
                     }
-                    if track.remaining <= early && (!isVectored || abs(track.cross) < 1) {
+                    if sequences, track.remaining <= early && (!isVectored || abs(track.cross) < 1) {
                         sequence(to: index + 1)
                         return update()
                     }
@@ -812,25 +871,21 @@ final class Navigator: ObservableObject {
         if !suspended && leg?.role == .faf && distance < 2, let floor = leg?.altitude {
             new.lowAltitude = altitude < floor - 164
         }
-        switchToLocalizer(leg, course: magCourse, cross: track.cross, distance: distance, link: link)
+        if sequences { switchToLocalizer(leg, course: magCourse, cross: track.cross, distance: distance, link: link) }
         guidance = new
         message = advice(leg, link: link)
         if new.lowAltitude { message = "LOW ALT" }
         updateVNAV()
-        // GTN Xi: "Vertical Track" voice callout at 60 seconds prior to TOD (works even without PFD mounted).
-        if vnavOn, speed > 40, let toTop = vertical?.toTop, toTop <= 60 && toTop > 45 {
-            CockpitAudio.shared.callVerticalTrack()
-        }
         // Reset Cold Temperature Compensation if the destination airport changed (Pilot's Guide p. 3-94).
         let currentDest = destinationIdent
         if !currentDest.isEmpty && !lastDestinationIdent.isEmpty && currentDest != lastDestinationIdent {
-            if tempCompEnabled {
+            if tempCompEnabled && sequences {
                 tempCompEnabled = false
                 destTempC = nil
             }
         }
         if !currentDest.isEmpty { lastDestinationIdent = currentDest }
-        flyVNAV()
+        if sequences { flyVNAV() }
         drive(new, speed: speed)
     }
 
@@ -868,7 +923,7 @@ final class Navigator: ObservableObject {
         let atFix = flying.end == flying.fix
         let last = flying.index + 2 == flying.points.count
         let early = atFix || last ? 0.05 : lead(speed: speed, from: inbound, to: flying.course(flying.index + 1))
-        if speed > 40 && track.remaining <= early {
+        if !isCompanionSlave, speed > 40, track.remaining <= early {
             if atFix && !suspended {
                 pattern = nil
                 if let index = active, index + 1 < plan.count, offPlan == nil {
@@ -959,27 +1014,104 @@ final class Navigator: ObservableObject {
         }
     }
 
-    /// Applies a flight plan received live from X-Plane's G1000 via `XPlaneFMSBridge`.
-    func applySyncedXPlanePlan(_ waypoints: [Waypoint], activeIndex: Int?) {
-        plan = waypoints
-        offPlan = nil
-        origin = nil
-        obsCourse = nil
-        pattern = nil
-        suspended = false
-        isVectored = false
-        if let idx = activeIndex, waypoints.indices.contains(idx) {
-            active = idx
-        } else if waypoints.count > 1 {
-            active = 1
+    /// Applies a flight plan edited in X-Plane's G1000, received via `XPlaneFMSBridge`. X-Plane only
+    /// knows names and positions, so waypoints we already have keep their procedure, airway, hold
+    /// and constraint details.
+    func applySyncedXPlanePlan(_ items: [XPlaneFMSWaypoint], activeIndex: Int?) {
+        let flying = target
+        let merged = mergeXPlanePlan(items)
+        let index = activeIndex.flatMap { items.indices.contains($0) ? $0 : nil }.map { max($0, 1) }
+        let unchangedLeg = flying != nil && offPlan == nil
+            && index.map { merged.indices.contains($0) && merged[$0].point == flying?.point } ?? false
+        plan = merged
+        if unchangedLeg {
+            active = index
         } else {
-            active = waypoints.isEmpty ? nil : 0
+            offPlan = nil
+            origin = nil
+            obsCourse = nil
+            pattern = nil
+            suspended = false
+            isVectored = false
+            active = merged.count > 1 ? index.map { min($0, merged.count - 1) } ?? 1 : (merged.isEmpty ? nil : 0)
         }
-        if let lastAirport = waypoints.last(where: { $0.type == "A" }) {
-            UserDefaults.standard.set(lastAirport.ident, forKey: "destination")
+        if let lastAirport = merged.last(where: { $0.type == "A" && $0.leg == nil }) {
+            UserDefaults.standard.set(lastAirport.ident, forKey: SettingKey.destination)
         }
         save()
         update()
+    }
+
+    /// X-Plane moved on to another leg of the same route. Ignored while this navigator is flying
+    /// something X-Plane does not know about.
+    func followXPlaneLeg(sentIndex: Int) {
+        let sent = plan.indices.filter { plan[$0].leg?.missed != true }
+        guard sentIndex > 0, sent.indices.contains(sentIndex) else { return }
+        let index = sent[sentIndex]
+        guard index != active, offPlan == nil, obsCourse == nil, pattern == nil, !suspended,
+              target?.leg == nil, plan[index].leg == nil else { return }
+        activateLeg(index)
+    }
+
+    /// Keeps a conflicting X-Plane plan for the pilot to look at, instead of replacing the active one.
+    func queueXPlanePlanForReview(_ items: [XPlaneFMSWaypoint]) {
+        let waypoints = items.map(waypoint(fromXPlane:))
+        let source = "X-Plane FMS Bridge"
+        // X-Plane reports every keystroke of a plan being entered: keep only the latest, quietly.
+        if let index = pendingImports.firstIndex(where: { $0.source == source }) {
+            let old = pendingImports[index]
+            pendingImports[index] = ImportedFlightPlan(id: old.id, name: old.name, source: source,
+                                                       rawRoute: waypoints.map(\.ident).joined(separator: " "),
+                                                       waypoints: waypoints)
+            savePendingImports()
+            return
+        }
+        enqueueImport(ImportedFlightPlan(name: "X-Plane FMS", source: source,
+                                         rawRoute: waypoints.map(\.ident).joined(separator: " "),
+                                         waypoints: waypoints))
+    }
+
+    private func mergeXPlanePlan(_ items: [XPlaneFMSWaypoint]) -> [Waypoint] {
+        var from = 0
+        var merged: [Waypoint] = items.map { item in
+            guard let match = plan.indices.first(where: {
+                $0 >= from && plan[$0].leg?.missed != true && item.isSamePlace(as: plan[$0].lat, plan[$0].lon)
+            }) else { return waypoint(fromXPlane: item) }
+            from = match + 1
+            var known = plan[match]
+            // X-Plane rounds altitudes to whole feet.
+            if item.alt > 0, abs(item.alt - (known.target ?? known.leg?.altitude ?? 0)) > 1 {
+                known.target = item.alt
+                known.targetKind = nil
+                known.floor = nil
+            }
+            return known
+        }
+        // The missed approach is never sent to X-Plane: keep it for as long as its approach is there.
+        if let map = plan.last(where: { $0.leg?.role == .map }), merged.contains(map) {
+            merged += plan.filter { $0.leg?.missed == true }
+        }
+        return merged
+    }
+
+    private func waypoint(fromXPlane item: XPlaneFMSWaypoint) -> Waypoint {
+        let point = GeoPoint(lat: item.lat, lon: item.lon)
+        var waypoint: Waypoint
+        if !item.ident.isEmpty, let match = database.find(item.ident, near: point).first,
+           match.point.distance(to: point) < 5 {
+            waypoint = match
+        } else {
+            let type = switch item.type {
+            case 1: "A"
+            case 2: "N"
+            case 3: "V"
+            case 11: "F"
+            default: "U"
+            }
+            waypoint = Waypoint(ident: item.ident, type: type, lat: item.lat, lon: item.lon, region: "")
+        }
+        if item.alt > 0 { waypoint.target = item.alt }
+        return waypoint
     }
 
     private func drive(_ g: Guidance, speed: Double) {
@@ -1033,6 +1165,12 @@ final class Navigator: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(lastDriveWriteAt) >= 0.20 else { return }
         lastDriveWriteAt = now
+        // UDP packets get lost and X-Plane may have been restarted, so send everything now and then.
+        if now.timeIntervalSince(lastFullDriveAt) >= 5 {
+            lastFullDriveAt = now
+            lastDrivenRadios.removeAll()
+            link.write("sim/operation/override/override_gps", 1)
+        }
 
         let radios: [(String, Double)] = [
             ("gps_course_degtm", g.course),
@@ -1118,9 +1256,18 @@ final class Navigator: ObservableObject {
     static func formatETA(_ secondsFromNow: Double?, useUTC: Bool) -> String {
         guard let secondsFromNow, secondsFromNow.isFinite, secondsFromNow >= 0 else { return "--:--" }
         let arrival = Date().addingTimeInterval(secondsFromNow)
-        let df = DateFormatter()
-        df.dateFormat = useUTC ? "HH:mm'Z'" : "HH:mm"
-        df.timeZone = useUTC ? TimeZone(secondsFromGMT: 0) : TimeZone.current
-        return df.string(from: arrival)
+        return (useUTC ? utcETA : localETA).string(from: arrival)
+    }
+
+    /// Making a formatter is slow, and the ETA is drawn several times a second.
+    private static let utcETA = etaFormatter("HH:mm'Z'", TimeZone(secondsFromGMT: 0))
+    private static let localETA = etaFormatter("HH:mm", .autoupdatingCurrent)
+
+    private static func etaFormatter(_ format: String, _ zone: TimeZone?) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        formatter.timeZone = zone
+        return formatter
     }
 }

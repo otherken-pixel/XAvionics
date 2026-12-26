@@ -12,6 +12,7 @@ final class Cockpit: ObservableObject {
     let midi = MIDIKnobController()
     let rsgGfc500 = RealSimGearGFC500()
     let tracker = ApproachTracker()
+    let alerts = AuralAlerts()
     let simulator = FlightSimulator()
     let atc = ATCEngine()
     let keyboard = KeyboardShortcutManager()
@@ -36,6 +37,8 @@ final class Cockpit: ObservableObject {
                     guard self.link.isBench else { return }
                     if self.atc.activeScenario == nil {
                         await self.atc.ensureDefaultScenarioLoaded()
+                    } else if self.atc.needsLoadInTrainer {
+                        self.atc.restartCurrentScenario()
                     } else {
                         self.simulator.startLoop()
                     }
@@ -43,15 +46,15 @@ final class Cockpit: ObservableObject {
             } else {
                 self.simulator.stopLoop()
                 self.atc.stopAll()
+                // Going to the background also stops the trainer, but training carries on after that.
+                if !UserDefaults.standard.bool(forKey: SettingKey.bench) {
+                    self.navigator.restoreLivePlan()
+                    self.atc.trainerEnded()
+                }
             }
         }
-        link.benchNavGuidance = { [weak navigator] in
-            guard let g = navigator?.guidance else { return (nil, nil) }
-            let intercept = max(-45.0, min(45.0, -g.cross * 30.0))
-            let desired = (g.course + intercept + 360.0).truncatingRemainder(dividingBy: 360.0)
-            let gpFpm = g.glide.map { -500.0 - $0 * 250.0 }
-            return (desired, gpFpm)
-        }
+        // Closed while training, and since switched back to X-Plane.
+        if !UserDefaults.standard.bool(forKey: SettingKey.bench) { navigator.restoreLivePlan() }
         connext.start(navigator: navigator, link: link)
         panelSync.start(navigator: navigator, link: link, atc: atc)
         fmsBridge.start(navigator: navigator, link: link)
@@ -59,6 +62,7 @@ final class Cockpit: ObservableObject {
         keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
         rsgGfc500.start(link: link, navigator: navigator)
         tracker.start(link: link, navigator: navigator)
+        alerts.start(link: link, navigator: navigator)
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -86,6 +90,7 @@ struct AvionicsApp: App {
                 .environmentObject(cockpit.midi)
                 .environmentObject(cockpit.rsgGfc500)
                 .environmentObject(cockpit.tracker)
+                .environmentObject(cockpit.alerts)
                 .environmentObject(cockpit.simulator)
                 .environmentObject(cockpit.atc)
                 .environmentObject(cockpit.keyboard)
@@ -93,7 +98,7 @@ struct AvionicsApp: App {
                     cockpit.connext.handleIncomingFile(url)
                 }
         } defaultValue: {
-            if let saved = UserDefaults.standard.string(forKey: "screen"),
+            if let saved = UserDefaults.standard.string(forKey: SettingKey.screen),
                let screen = Screen(rawValue: saved) {
                 return screen
             }
@@ -103,12 +108,15 @@ struct AvionicsApp: App {
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:
-                cockpit.link.start(host: UserDefaults.standard.string(forKey: "host") ?? "")
+                cockpit.link.resume(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
             case .background:
                 // On a Mac, hiding the windows must not drop the GPS that X-Plane is flying.
                 guard !ProcessInfo.processInfo.isiOSAppOnMac else { break }
                 cockpit.navigator.release()
                 cockpit.link.stop()
+            case .inactive:
+                // The key-up may go to another app.
+                cockpit.keyboard.cancelAllHolds()
             default: break
             }
         }

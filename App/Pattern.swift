@@ -1,7 +1,7 @@
 import Foundation
 
 /// A holding pattern or procedure turn, as a string of smooth points flown in order.
-struct Pattern {
+struct Pattern: Codable, Equatable {
     /// The first and last points of each pass are the fix.
     var points: [GeoPoint]
     var fix: GeoPoint

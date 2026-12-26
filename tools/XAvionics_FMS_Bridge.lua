@@ -38,7 +38,10 @@ local udp = socket.udp()
 udp:settimeout(0)
 udp:setsockname("0.0.0.0", LISTEN_PORT)
 
-local last_sent_sig = ""
+-- os.clock() is CPU time, which runs slower than the wall clock; the timers below need real seconds.
+local now_seconds = socket.gettime
+
+local last_sent_sig = nil -- nil: XAvionics has not been sent this plan yet
 local last_heartbeat = 0
 local last_poll = 0
 local suppress_export_until = 0
@@ -75,6 +78,7 @@ local function read_xplane_fms()
 
     local items = {}
     local sig_parts = { tostring(dest) }
+    local active = nil -- index into `items`, which leaves out entries without a position
 
     for i = 0, count - 1 do
         outID[0] = 0
@@ -82,6 +86,7 @@ local function read_xplane_fms()
         local lat = tonumber(outLat[0]) or 0
         local lon = tonumber(outLon[0]) or 0
         if lat ~= 0 or lon ~= 0 then
+            if i == dest then active = #items end
             local ident = ffi.string(outID):gsub("%s+", "")
             local code = nav_type_to_xp_code(tonumber(outType[0]) or 0)
             local alt = tonumber(outAlt[0]) or 0
@@ -93,10 +98,29 @@ local function read_xplane_fms()
         end
     end
 
-    local active_json = (dest >= 0 and dest < #items) and tostring(dest) or "null"
+    local active_json = active and tostring(active) or "null"
     local json = string.format('{"op":"xp_plan","active":%s,"waypoints":[%s]}',
                                active_json, table.concat(items, ","))
     return json, table.concat(sig_parts, "|")
+end
+
+-- True when X-Plane already has these waypoints, so only the active leg needs setting.
+local function same_route(wpts)
+    if xplm.XPLMCountFMSEntries() ~= #wpts then return false end
+    local outType = ffi.new("XPLMNavType[1]")
+    local outID   = ffi.new("char[64]")
+    local outRef  = ffi.new("XPLMNavRef[1]")
+    local outAlt  = ffi.new("int[1]")
+    local outLat  = ffi.new("float[1]")
+    local outLon  = ffi.new("float[1]")
+    for idx, wp in ipairs(wpts) do
+        xplm.XPLMGetFMSEntryInfo(idx - 1, outType, outID, outRef, outAlt, outLat, outLon)
+        if math.abs(tonumber(outLat[0]) - wp.lat) > 0.0015 or math.abs(tonumber(outLon[0]) - wp.lon) > 0.0015
+           or tonumber(outAlt[0]) ~= wp.alt then
+            return false
+        end
+    end
+    return true
 end
 
 local function apply_incoming_plan(msg)
@@ -115,8 +139,10 @@ local function apply_incoming_plan(msg)
         end
     end
 
+    local unchanged = same_route(wpts)
+
     -- Clear existing X-Plane FMS entries from back to front
-    local existing = xplm.XPLMCountFMSEntries()
+    local existing = unchanged and 0 or xplm.XPLMCountFMSEntries()
     for i = existing - 1, 0, -1 do
         xplm.XPLMClearFMSEntry(i)
     end
@@ -124,7 +150,7 @@ local function apply_incoming_plan(msg)
     local lat_ptr = ffi.new("float[1]")
     local lon_ptr = ffi.new("float[1]")
 
-    for idx, wp in ipairs(wpts) do
+    for idx, wp in ipairs(unchanged and {} or wpts) do
         local slot = idx - 1
         lat_ptr[0] = wp.lat
         lon_ptr[0] = wp.lon
@@ -143,18 +169,18 @@ local function apply_incoming_plan(msg)
     if active_idx and active_idx >= 0 and active_idx < #wpts then
         xplm.XPLMSetDestinationFMSEntry(active_idx)
         xplm.XPLMSetDisplayedFMSEntry(active_idx)
-    elseif #wpts >= 2 then
+    elseif #wpts >= 2 and not unchanged then
         xplm.XPLMSetDestinationFMSEntry(1)
         xplm.XPLMSetDisplayedFMSEntry(1)
     end
 
     local _, new_sig = read_xplane_fms()
     last_sent_sig = new_sig
-    suppress_export_until = os.clock() + 1.5
+    suppress_export_until = now_seconds() + 1.5
 end
 
 function xavionics_fms_bridge_tick()
-    local now = os.clock()
+    local now = now_seconds()
 
     -- 1. Drain incoming packets from XAvionics (auto-learn Mac/iPad sender IP)
     while true do
@@ -165,6 +191,8 @@ function xavionics_fms_bridge_tick()
         end
         if data:find('"op"%s*:%s*"set_plan"') then
             apply_incoming_plan(data)
+        elseif data:find('"op"%s*:%s*"get_plan"') then
+            last_sent_sig = nil -- send the plan at the next poll
         end
     end
 

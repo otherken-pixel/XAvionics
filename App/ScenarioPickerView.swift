@@ -71,8 +71,8 @@ struct ScenarioPickerView: View {
             }
             .searchable(text: $searchText, prompt: "Search airport, approach, or skill (e.g. ILS, HILPT, KCLT)")
             .task {
-                async let r = Task.detached { RunwayDatabase.load() }.value
-                async let b = Task.detached { AirportBook.load() }.value
+                async let r = NavLibrary.runways()
+                async let b = NavLibrary.airports()
                 runways = await r
                 book = await b
             }

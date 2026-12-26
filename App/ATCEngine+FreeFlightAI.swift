@@ -69,6 +69,7 @@ extension ATCEngine {
     func startFreeFlightIFR(flight: FiledIFRFlight) {
         Task { @MainActor in
             await ensureDatabasesLoaded()
+            beginAISession()
             atcMode = .freeFlightAI
             filedIFRFlight = flight
             transcript.removeAll()
@@ -83,6 +84,7 @@ extension ATCEngine {
             lastPartyLineAt = Date().addingTimeInterval(-32)
 
             ifrDirector.startSession(flight: flight, book: book, link: link, navigator: navigator)
+            ifrDirector.trainerWeather = link?.isBench == true ? simulator?.weather : nil
             activeIFRClearance = ifrDirector.clearance
             hasGeminiAPIKey = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
             aiUsingOfflineFallback = !hasGeminiAPIKey
@@ -98,8 +100,8 @@ extension ATCEngine {
                 badge: hasGeminiAPIKey ? "GEMINI" : "OFFLINE"
             )
 
-            // Fetch live METARs in background for authentic ATIS & runway selection
-            Task { await fetchFreeFlightMetars(dep: flight.departure, dst: flight.destination) }
+            // Real weather for ATIS and the runway in use; the monitor fetches it.
+            lastMetarFetch = .distantPast
 
             // If Live 1 mode is selected and API key is present, connect WebSocket session
             if aiPipelineMode == .liveRealtime && hasGeminiAPIKey {
@@ -131,14 +133,25 @@ extension ATCEngine {
         startFreeFlightIFR(flight: flight)
     }
 
+    /// Whatever is still running for the previous flight is ignored from here on.
+    func beginAISession() {
+        aiSession += 1
+        aiPendingTurns = 0
+        aiLastTurn = nil
+        liveReconnect?.cancel()
+    }
+
     func endFreeFlightIFR() {
+        beginAISession()
+        cancelMicStart()
+        _ = stopFreeFlightMicCapture()
         liveSession.disconnect()
         if let flight = filedIFRFlight {
             let totalRB = max(1, ifrDirector.readbacksEvaluated)
             let rbPct = ifrDirector.readbacksEvaluated == 0 ? 100 : Int((Double(ifrDirector.readbacksAccurate) / Double(totalRB) * 100).rounded())
             let devs = ifrDirector.altitudeDeviations + ifrDirector.headingDeviations + ifrDirector.squawkWarnings
             let grade: String
-            if rbPct >= 90 && devs == 0 { grade = "A (ACS Checkride Ready)" }
+            if rbPct >= 90 && devs == 0 { grade = "A (Checkride Ready)" }
             else if rbPct >= 75 && devs <= 2 { grade = "B (Proficient IFR)" }
             else { grade = "C (Review Readbacks & Vectors)" }
             let report = MissionDebriefReport(
@@ -162,7 +175,6 @@ extension ATCEngine {
             debriefReports.insert(report, at: 0)
         }
         filedIFRFlight = nil
-        aiIsThinking = false
         aiStatusLine = "Idle"
         liveChecks = []
         CockpitAudio.shared.stopRadioSpeech()
@@ -174,6 +186,12 @@ extension ATCEngine {
     func tickFreeFlightAI() {
         guard let link, link.isLive, let flight = filedIFRFlight else { return }
         let v = link.values
+
+        ifrDirector.trainerWeather = link.isBench ? simulator?.weather : nil
+        if !link.isBench, Date().timeIntervalSince(lastMetarFetch) > 900 {
+            lastMetarFetch = Date()
+            Task { await fetchFreeFlightMetars(dep: flight.departure, dst: flight.destination) }
+        }
 
         // 1. Live COM1/COM2 ATIS Monitoring (works independently on COM2 while flying on COM1!)
         checkFreeFlightATIS(values: v, flight: flight)
@@ -219,7 +237,7 @@ extension ATCEngine {
             let freqStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
             aiStatusLine = "Auto-tuned \(activeIFRClearance.activeFacilityName) (\(freqStr))"
         }
-        guard !isListeningMic else { return }
+        guard let start = beginMicStart() else { return }
         CockpitAudio.shared.stopRadioSpeech()
         frequencyWarning = nil
         hasUnreadATC = false
@@ -228,11 +246,18 @@ extension ATCEngine {
             liveSession.beginPTT()
         }
         Task { @MainActor in
-            await startFreeFlightMicCaptureAsync()
+            await startFreeFlightMicCaptureAsync(start: start)
+            finishMicStart(start)
         }
     }
 
     func endFreeFlightPTT() {
+        if isStartingMic {
+            // Let go before the microphone opened: nothing was said.
+            cancelMicStart()
+            if aiPipelineMode == .liveRealtime && liveSession.isConnected { liveSession.endPTT() }
+            return
+        }
         guard isListeningMic else { return }
         let (wavData, localTranscript) = stopFreeFlightMicCapture()
 
@@ -247,7 +272,7 @@ extension ATCEngine {
     }
 
     func toggleFreeFlightPTT() {
-        if isListeningMic {
+        if isListeningMic || isStartingMic {
             endFreeFlightPTT()
         } else {
             beginFreeFlightPTT()
@@ -292,8 +317,9 @@ extension ATCEngine {
     // MARK: - Core Turn Execution (STT -> Gemini Helium -> Gemini TTS / Offline Fallback)
 
     private func handleRecordedFreeFlightPTT(wavData: Data?, fallbackTranscript: String) async {
-        aiIsThinking = true
-        defer { aiIsThinking = false }
+        let session = aiSession
+        aiPendingTurns += 1
+        defer { if session == aiSession { aiPendingTurns -= 1 } }
 
         var pilotText = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -314,6 +340,7 @@ extension ATCEngine {
             }
         }
 
+        guard session == aiSession else { return }
         guard !pilotText.isEmpty else {
             aiStatusLine = "Didn't catch audio — hold PTT and speak clearly"
             return
@@ -322,10 +349,24 @@ extension ATCEngine {
         await sendFreeFlightTurn(pilotText: pilotText, triggerReason: "pilot_transmission")
     }
 
+    /// One controller turn at a time: two at once would each miss the other's clearance.
     func sendFreeFlightTurn(pilotText: String?, triggerReason: String) async {
         guard filedIFRFlight != nil else { return }
-        aiIsThinking = true
-        defer { aiIsThinking = false }
+        let session = aiSession
+        let previous = aiLastTurn
+        aiPendingTurns += 1
+        let turn = Task { @MainActor in
+            await previous?.value
+            guard session == aiSession else { return }
+            await performFreeFlightTurn(pilotText: pilotText, triggerReason: triggerReason, session: session)
+            if session == aiSession { aiPendingTurns -= 1 }
+        }
+        aiLastTurn = turn
+        await turn.value
+    }
+
+    private func performFreeFlightTurn(pilotText: String?, triggerReason: String, session: Int) async {
+        guard filedIFRFlight != nil else { return }
 
         if let pilotText, !pilotText.isEmpty {
             appendLog(.pilot, station: currentTxBadge(), text: pilotText, badge: "TX")
@@ -382,10 +423,13 @@ extension ATCEngine {
                     previousInteractionId: ifrDirector.previousInteractionId,
                     coachMode: coachMode
                 )
+                guard session == aiSession else { return }
                 ifrDirector.previousInteractionId = newId ?? ifrDirector.previousInteractionId
                 aiUsingOfflineFallback = false
                 response = res
             } catch {
+                guard session == aiSession else { return }
+                Log.ai.error("Controller turn failed: \(error.localizedDescription, privacy: .public)")
                 aiUsingOfflineFallback = true
                 frequencyWarning = "Gemini offline fallback: \(error.localizedDescription)"
                 response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
@@ -437,10 +481,10 @@ extension ATCEngine {
         broadcastATCSync()
 
         // Speak via Gemini 3.8 TTS through VHF AM DSP (or AVSpeechSynthesizer offline)
-        await synthesizeAndPlayControllerAudio(response)
+        await synthesizeAndPlayControllerAudio(response, session: session)
     }
 
-    private func synthesizeAndPlayControllerAudio(_ response: GeminiATCResponse) async {
+    private func synthesizeAndPlayControllerAudio(_ response: GeminiATCResponse, session: Int) async {
         let distanceFactor: Float = {
             guard let dist = navigator?.guidance?.distance else { return 0.12 }
             return Float(min(0.85, max(0.08, dist / 90.0)))
@@ -454,7 +498,10 @@ extension ATCEngine {
                     pace: controllerPace,
                     quality: aiTTSQuality
                 )
+                guard session == aiSession else { return }
                 aiLastAudioData = wav
+                // The pilot started to talk: the reply stays readable, and Say Again plays it.
+                guard !isListeningMic, !isStartingMic else { return }
                 CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: distanceFactor)
                 return
             } catch {
@@ -462,7 +509,9 @@ extension ATCEngine {
             }
         }
 
+        guard session == aiSession else { return }
         aiLastAudioData = nil
+        guard !isListeningMic, !isStartingMic else { return }
         let segs = response.clearanceSegments.isEmpty ? [response.spokenText] : response.clearanceSegments
         CockpitAudio.shared.speakRadioSegments(
             segs,
@@ -473,6 +522,7 @@ extension ATCEngine {
     }
 
     private func speakFreeFlightText(_ text: String, facilityRole: String, slower: Bool) {
+        let session = aiSession
         Task { @MainActor in
             if hasGeminiAPIKey && !aiUsingOfflineFallback {
                 if let wav = try? await geminiClient.synthesizeSpeech(
@@ -481,10 +531,12 @@ extension ATCEngine {
                     pace: slower ? .slow : controllerPace,
                     quality: aiTTSQuality
                 ) {
+                    guard session == aiSession, !isListeningMic, !isStartingMic else { return }
                     CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
                     return
                 }
             }
+            guard session == aiSession, !isListeningMic, !isStartingMic else { return }
             CockpitAudio.shared.speakRadio(text, pitch: 1.0, rate: slower ? ControllerPace.slow.speechRate : controllerPace.speechRate)
         }
     }
@@ -523,9 +575,9 @@ extension ATCEngine {
             self.refreshFreeFlightLiveChecks()
             self.broadcastATCSync()
         }
-        liveSession.onTurnIdle = { [weak self] in
-            self?.aiIsThinking = false
-        }
+        liveSession.onTurnIdle = nil
+        liveSession.onConnectionLost = { [weak self] in self?.reconnectLiveSession() }
+        let session = aiSession
 
         do {
             try await liveSession.connect(
@@ -535,7 +587,30 @@ extension ATCEngine {
             )
             aiStatusLine = "Live 1 Ready · \(activeIFRClearance.activeFacilityName)"
         } catch {
+            guard session == aiSession, !(error is CancellationError) else { return }
+            if liveReconnect != nil { return }   // Tried again below.
             frequencyWarning = "Live 1 failed (\(error.localizedDescription)) — using Precision IFR pipeline."
+            aiPipelineMode = .structured
+        }
+    }
+
+    /// A dropped session starts again with the current clearance. Meanwhile, and when it does not come
+    /// back, push-to-talk uses the Precision IFR pipeline.
+    private func reconnectLiveSession() {
+        guard aiPipelineMode == .liveRealtime, filedIFRFlight != nil, liveReconnect == nil else { return }
+        let session = aiSession
+        aiStatusLine = "Live 1 lost · reconnecting"
+        liveReconnect = Task { @MainActor in
+            defer { liveReconnect = nil }
+            Log.ai.notice("Live session lost, reconnecting")
+            for delay in [1, 3, 8] {
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, session == aiSession, aiPipelineMode == .liveRealtime else { return }
+                await connectGeminiLiveSession()
+                if liveSession.isConnected { return }
+            }
+            guard session == aiSession else { return }
+            frequencyWarning = "Live 1 did not come back — using Precision IFR pipeline."
             aiPipelineMode = .structured
         }
     }
@@ -546,34 +621,40 @@ extension ATCEngine {
         let depAtis = IFRControllerDirector.facilities(for: flight.departure, book: book).first(where: { $0.role == "atis" })
         let dstAtis = IFRControllerDirector.facilities(for: flight.destination, book: book).first(where: { $0.role == "atis" })
 
-        var matched: (ident: String, letter: String, metar: String?)? = nil
+        var matched: (ident: String, letter: String)? = nil
         if let d = depAtis, isListeningTo(frequencyKhz: d.frequencyKhz, values: values) {
-            matched = (flight.departure, ifrDirector.depAtisLetter, ifrDirector.depMetarRaw)
+            matched = (flight.departure, ifrDirector.depAtisLetter)
         } else if let a = dstAtis, isListeningTo(frequencyKhz: a.frequencyKhz, values: values) {
-            matched = (flight.destination, ifrDirector.dstAtisLetter, ifrDirector.dstMetarRaw)
+            matched = (flight.destination, ifrDirector.dstAtisLetter)
         }
 
         if let m = matched {
-            activeATISStation = "\(m.ident) ATIS · Info \(m.letter)"
+            let station = "\(m.ident) ATIS · Info \(m.letter)"
+            if activeATISStation != station {
+                // Another station, or tuned again: the pilot wants to hear it.
+                activeATISStation = station
+                freeFlightATISLoopCount = 0
+                freeFlightATISConfirmed = false
+            }
             // Cap automatic ATIS broadcast to 2 loops per tuning and stop immediately once pilot confirms ATIS
             if !freeFlightATISConfirmed && freeFlightATISLoopCount < 2 &&
                !CockpitAudio.shared.isRadioSpeaking && Date().timeIntervalSince(lastFreeFlightATISAt) > 28 && !isListeningMic {
                 lastFreeFlightATISAt = Date()
                 freeFlightATISLoopCount += 1
-                let baro = (values[.baro] ?? 29.92) > 25 ? (values[.baro] ?? 29.92) : 29.92
-                let wDir = IFRControllerDirector.normalizeHeading(values[.windFrom] ?? 220)
-                let wSpd = Int((values[.windSpeed] ?? 8).rounded())
-                let text = "\(m.ident) automated terminal information \(m.letter). Wind \(String(format: "%03d", wDir)) at \(wSpd). Altimeter \(String(format: "%.2f", baro)). Advise on initial contact you have information \(m.letter)."
+                let weather = ifrDirector.weather(at: m.ident, values: values, variation: navigator?.variation ?? 0)
+                let runway = book.entries[m.ident]?.runways.isEmpty == false
+                    ? ifrDirector.runway(at: m.ident, weather: weather, book: book) : nil
+                let text = weather.atisText(ident: m.ident, letter: m.letter, runway: runway)
                 appendLog(.atis, station: "\(m.ident) ATIS", text: text, badge: "INFO \(m.letter.prefix(1))")
                 speakFreeFlightText(text, facilityRole: "atis", slower: false)
             }
         } else if activeATISStation != nil {
             activeATISStation = nil
-            freeFlightATISLoopCount = 0
         }
     }
 
     private func playAmbientPartyLineChatter(flight: FiledIFRFlight) async {
+        let session = aiSession
         let trafficCount = link?.traffic.count ?? 0
         let station = activeIFRClearance.activeFacilityName
         let rwy = activeIFRClearance.clearedRunway ?? "20"
@@ -588,18 +669,22 @@ extension ATCEngine {
             )
         }
         let spoken = line ?? Self.offlinePartyLineCallout(station: station, airport: flight.destination, runway: rwy)
-        guard !isListeningMic && !CockpitAudio.shared.isRadioSpeaking else { return }
+        guard session == aiSession, !isListeningMic, !isStartingMic, !CockpitAudio.shared.isRadioSpeaking else { return }
 
         appendLog(.coach, station: "TRAFFIC · \(station)", text: spoken, badge: "PARTY-LINE")
 
-        if hasGeminiAPIKey && !aiUsingOfflineFallback,
-           let wav = try? await geminiClient.synthesizeSpeech(
-            text: spoken,
-            facilityRole: activeIFRClearance.activeFacilityRole,
-            pace: .brisk,
-            quality: .fast
-           ) {
-            guard !isListeningMic else { return }
+        var wav: Data?
+        if hasGeminiAPIKey && !aiUsingOfflineFallback {
+            wav = try? await geminiClient.synthesizeSpeech(
+                text: spoken,
+                facilityRole: activeIFRClearance.activeFacilityRole,
+                pace: .brisk,
+                quality: .fast
+            )
+            // The pilot may have started talking meanwhile.
+            guard session == aiSession, !isListeningMic, !isStartingMic, !aiIsThinking else { return }
+        }
+        if let wav {
             CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.45, volume: 0.48, interrupt: false)
         } else {
             CockpitAudio.shared.speakRadio(spoken, pitch: 0.94, rate: ControllerPace.brisk.speechRate, interrupt: false)
@@ -623,18 +708,18 @@ extension ATCEngine {
         guard let url = URL(string: "https://aviationweather.gov/api/data/metar?ids=\(idents)&format=raw") else { return }
         guard let (data, _) = try? await URLSession.shared.data(from: url),
               let raw = String(data: data, encoding: .utf8) else { return }
-        for line in raw.split(whereSeparator: \.isNewline) {
-            let s = String(line).trimmingCharacters(in: .whitespaces)
-            if s.hasPrefix(dep) { ifrDirector.depMetarRaw = s }
-            if s.hasPrefix(dst) { ifrDirector.dstMetarRaw = s }
-        }
+        guard filedIFRFlight?.departure == dep, filedIFRFlight?.destination == dst else { return }
+        let reports = StationWeather.reports(in: raw)
+        if let report = reports[dep] { ifrDirector.depMetarRaw = report }
+        if let report = reports[dst] { ifrDirector.dstMetarRaw = report }
     }
 
     // MARK: - 16 kHz PCM16 Mic Recorder (Dual-Feeds Gemini Transcribe / Live 1 + Local Speech Fallback)
 
-    private func startFreeFlightMicCaptureAsync() async {
+    private func startFreeFlightMicCaptureAsync(start: Int) async {
         // 1. Explicitly request Microphone permission before touching AVAudioEngine
         let micGranted = await AVAudioApplication.requestRecordPermission()
+        guard isCurrentMicStart(start) else { return }
         guard micGranted else {
             frequencyWarning = "Microphone permission denied. Enable Microphone for XAVIONICS in System Settings → Privacy."
             return
@@ -652,7 +737,7 @@ extension ATCEngine {
         let sessionOK = await Task.detached(priority: .userInitiated) { () -> Bool in
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .bluetoothHeadset, .mixWithOthers])
                 try session.setActive(true)
                 return true
             } catch {
@@ -664,6 +749,8 @@ extension ATCEngine {
             return
         }
         #endif
+        // Nothing below waits, so the microphone cannot open after the pilot has let go.
+        guard isCurrentMicStart(start) else { return }
 
         freeFlightPCM16Buffer.removeAll(keepingCapacity: true)
         liveSpokenText = ""
@@ -741,6 +828,10 @@ extension ATCEngine {
             CockpitAudio.shared.playRadioSquelch(keyDown: true)
         } catch {
             frequencyWarning = "Mic start failed: \(error.localizedDescription)"
+            inputNode.removeTap(onBus: 0)
+            recognitionTask?.cancel()
+            recognitionRequest = nil
+            recognitionTask = nil
             isListeningMic = false
         }
     }

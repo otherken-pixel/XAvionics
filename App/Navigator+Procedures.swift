@@ -146,6 +146,8 @@ extension Navigator {
         guard overriding else { return }
         link?.write("sim/operation/override/override_gps", 0)
         overriding = false
+        // X-Plane writes its own values now: next time, all of ours have to be sent again.
+        lastDrivenRadios.removeAll()
     }
 
     func save() {

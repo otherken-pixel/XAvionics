@@ -186,9 +186,11 @@ struct InstructorView: View {
     }
 
     private func reportCard(_ report: ApproachTracker.Report) -> some View {
-        let pass = report.grade.contains("STABLE")
-        let marginal = report.grade.contains("MARGINAL")
-        let badgeColor: Color = pass ? .green : marginal ? .orange : .red
+        let badgeColor: Color = switch report.grade {
+        case .stable: .green
+        case .marginal: .orange
+        case .unstable: .red
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -198,7 +200,7 @@ struct InstructorView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(report.grade).font(.caption.bold())
+                Text(report.grade.rawValue).font(.caption.bold())
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(badgeColor.opacity(0.22), in: Capsule())
                     .foregroundStyle(badgeColor)
@@ -213,11 +215,11 @@ struct InstructorView: View {
                 metric("Final IAS", String(format: "%.0f–%.0f kt", report.minIAS, report.maxIAS))
             }
 
-            // Deviation Profile Graph (Lateral = cyan, Vertical = magenta, ACS ±0.75 dot band = green)
+            // Deviation Profile Graph (Lateral = cyan, Vertical = magenta, 3/4-scale band = green)
             Canvas { ctx, sz in
                 let midY = sz.height / 2
                 let pxPerDot = (sz.height / 2 - 8) / 2.5
-                let bandH = 0.75 * pxPerDot * 2
+                let bandH = ApproachTracker.threeQuarterScale * pxPerDot * 2
                 ctx.fill(Path(CGRect(x: 0, y: midY - bandH / 2, width: sz.width, height: bandH)),
                          with: .color(.green.opacity(0.14)))
                 var center = Path()
@@ -249,7 +251,7 @@ struct InstructorView: View {
             HStack(spacing: 12) {
                 Label("Lateral (LOC/LPV)", systemImage: "line.diagonal").font(.caption2).foregroundStyle(.cyan)
                 Label("Vertical (GS/GP)", systemImage: "line.diagonal").font(.caption2).foregroundStyle(Color(red: 1, green: 0.24, blue: 0.94))
-                Label("ACS ±0.75 dot", systemImage: "rectangle.fill").font(.caption2).foregroundStyle(.green)
+                Label("3/4 scale (±1.9 dots)", systemImage: "rectangle.fill").font(.caption2).foregroundStyle(.green)
             }
 
             ForEach(report.notes, id: \.self) { note in
@@ -319,7 +321,7 @@ struct InstructorView: View {
                         get: { rsg.selectedPort },
                         set: { rsg.connect(port: $0) }
                     )) {
-                        Text("Auto").tag("")
+                        Text("None").tag("")
                         ForEach(rsg.availablePorts, id: \.self) { port in
                             Text(URL(fileURLWithPath: port).lastPathComponent).tag(port)
                         }
@@ -349,6 +351,7 @@ struct InstructorView: View {
                                 Button(role: .destructive) { rsg.clearCustomBinding(for: action) } label: {
                                     Image(systemName: "xmark.circle")
                                 }
+                                .accessibilityLabel("Clear binding for \(action.rawValue)")
                                 .buttonStyle(.plain)
                             }
                         }
@@ -409,6 +412,7 @@ struct InstructorView: View {
                             Button(role: .destructive) { midi.clearBinding(for: action) } label: {
                                 Image(systemName: "xmark.circle")
                             }
+                            .accessibilityLabel("Clear binding for \(action.rawValue)")
                             .buttonStyle(.plain)
                         }
                     }

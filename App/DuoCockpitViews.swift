@@ -18,7 +18,7 @@ struct CompactGFC500Bar: View {
     @State private var wheelClicks = 0
     @State private var showRadioDrawer = false
     @State private var squawkEntry = ""
-    @AppStorage("displayBrightness") private var brightness = 1.0
+    @AppStorage(SettingKey.displayBrightness) private var brightness = 1.0
 
     private func on(_ ref: DataRef, _ level: Double = 1) -> Bool {
         isLive && (values[ref] ?? 0) >= level
@@ -548,7 +548,7 @@ struct DuoStackView<GTN: View>: View {
 struct DuoSplitView<PFD: View, MFD: View, GTN: View, AP: View, ATC: View>: View {
     let division: HingeDivision
     var showATCTab: Bool = false
-    @AppStorage("duoSplitRightPane") private var rightPaneRaw = RightPane.mfd.rawValue
+    @AppStorage(SettingKey.duoSplitRightPane) private var rightPaneRaw = RightPane.mfd.rawValue
     @ViewBuilder let leftPFD: () -> PFD
     @ViewBuilder let rightMFD: () -> MFD
     @ViewBuilder let rightGTN: () -> GTN

@@ -111,6 +111,25 @@ final class FlightSimulator: ObservableObject {
     private var destFieldElevFt: Double = 666
     private var destRunwayThreshold: GeoPoint? = nil
     private var destRunwayHeadingTrue: Double? = nil
+    /// After landing at the destination, the next takeoff is from there and not from the departure.
+    private var nextRunway: Runway?
+    private var takeoffRunway: Runway {
+        nextRunway ?? Runway(threshold: depRunwayThreshold, headingTrue: depRunwayHeadingTrue, elevationFt: depFieldElevFt)
+    }
+
+    struct Runway: Equatable {
+        var threshold: GeoPoint
+        var headingTrue: Double
+        var elevationFt: Double
+    }
+
+    /// The planned runway at the airport where the aircraft stopped. Anywhere else, it takes off again
+    /// from where it stands.
+    nonisolated static func runway(afterLandingAt here: Runway, departure: Runway, destination: Runway?) -> Runway {
+        [destination, departure].compactMap { $0 }
+            .filter { here.threshold.distance(to: $0.threshold) < 4 }
+            .min { here.threshold.distance(to: $0.threshold) < here.threshold.distance(to: $1.threshold) } ?? here
+    }
 
     private var timer: Timer?
     private weak var link: XPlaneLink?
@@ -136,8 +155,8 @@ final class FlightSimulator: ObservableObject {
         if !databasesLoaded {
             databasesLoaded = true
             dbLoadTask = Task {
-                async let r = Task.detached { RunwayDatabase.load() }.value
-                async let b = Task.detached { AirportBook.load() }.value
+                async let r = NavLibrary.runways()
+                async let b = NavLibrary.airports()
                 self.runways = await r
                 self.book = await b
             }
@@ -149,8 +168,8 @@ final class FlightSimulator: ObservableObject {
         if let task = dbLoadTask {
             await task.value
         } else if runways.byAirport.isEmpty {
-            async let r = Task.detached { RunwayDatabase.load() }.value
-            async let b = Task.detached { AirportBook.load() }.value
+            async let r = NavLibrary.runways()
+            async let b = NavLibrary.airports()
             self.runways = await r
             self.book = await b
         }
@@ -339,13 +358,14 @@ final class FlightSimulator: ObservableObject {
 
     /// Lines up on the departure runway threshold ready for takeoff clearance.
     func lineUpOnRunway() {
-        let magVar = Self.magneticVariation(lat: depRunwayThreshold.lat, lon: depRunwayThreshold.lon)
-        let magHdg = normalized(depRunwayHeadingTrue - magVar)
+        let runway = takeoffRunway
+        let magVar = Self.magneticVariation(lat: runway.threshold.lat, lon: runway.threshold.lon)
+        let magHdg = normalized(runway.headingTrue - magVar)
         phase = .holdShort
         throttle = 0.12
         flaps = 1
         isPaused = false
-        applyPosition(depRunwayThreshold, altFt: depFieldElevFt, fieldElevFt: depFieldElevFt,
+        applyPosition(runway.threshold, altFt: runway.elevationFt, fieldElevFt: runway.elevationFt,
                       magHeading: magHdg, ias: 0, vs: 0, pitch: 0, roll: 0)
         link?.setOfflineValue(.headingBug, magHdg.rounded())
         link?.syncOfflineNow()
@@ -387,6 +407,7 @@ final class FlightSimulator: ObservableObject {
         guard let link else { return }
         let profile = AircraftProfile.current
         isPaused = false
+        nextRunway = nil
         handFlyPitchDeg = 0
         handFlyRollDeg = 0
 
@@ -526,8 +547,12 @@ final class FlightSimulator: ObservableObject {
 
     // MARK: - 20 Hz Simulation Tick
 
-    func step(dt rawDt: Double) {
+    func step(dt: Double) {
         guard let link, link.isBench else { return }
+        link.publishOnce { advance(dt: dt, link: link) }
+    }
+
+    private func advance(dt rawDt: Double, link: XPlaneLink) {
 
         // Even while paused, keep indicated altitude responsive when the pilot turns the PFD Baro knob!
         if isPaused {
@@ -596,10 +621,10 @@ final class FlightSimulator: ObservableObject {
             if throttle > 0.25 { phase = .taxi }
 
         case .taxi:
-            let distToThresh = pos.distance(to: depRunwayThreshold)
+            let distToThresh = pos.distance(to: takeoffRunway.threshold)
             let targetTaxiKt = max(8.0, min(18.0, throttle * 45.0))
             ias += (targetTaxiKt - ias) * min(1, dt * 2.0)
-            let brgTrue = pos.bearing(to: depRunwayThreshold)
+            let brgTrue = pos.bearing(to: takeoffRunway.threshold)
             let brgMag = normalized(brgTrue - magVar)
             let err = normalized(brgMag - hdg + 180) - 180
             hdg = normalized(hdg + max(-25, min(25, err * 2.0)) * dt)
@@ -617,7 +642,7 @@ final class FlightSimulator: ObservableObject {
             if throttle > 0.70 { phase = .takeoffRoll }
 
         case .takeoffRoll:
-            let rwyHdgMag = normalized(depRunwayHeadingTrue - magVar)
+            let rwyHdgMag = normalized(takeoffRunway.headingTrue - magVar)
             hdg = rwyHdgMag
             roll = 0
             let accel = engineFailureActive ? -6.0 : max(0, throttle * 7.8 - 0.5)
@@ -646,6 +671,12 @@ final class FlightSimulator: ObservableObject {
                 ias = 0
                 throttle = 0.08
                 phase = .ramp
+                let departure = Runway(threshold: depRunwayThreshold, headingTrue: depRunwayHeadingTrue, elevationFt: depFieldElevFt)
+                let destination = destRunwayThreshold.map {
+                    Runway(threshold: $0, headingTrue: destRunwayHeadingTrue ?? 0, elevationFt: destFieldElevFt)
+                }
+                let here = Runway(threshold: pos, headingTrue: normalized(hdg + magVar), elevationFt: localGroundFt)
+                nextRunway = Self.runway(afterLandingAt: here, departure: departure, destination: destination)
             }
 
         case .climb, .cruise, .descent, .approach, .goAround:

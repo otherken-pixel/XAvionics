@@ -1,11 +1,6 @@
 import SwiftUI
 import simd
 
-private let cyan = Color(red: 0, green: 0.90, blue: 1)
-private let magenta = Color(red: 1, green: 0.24, blue: 0.94)
-private let green = Color(red: 0.18, green: 0.90, blue: 0.42)
-private let amber = Color(red: 1.0, green: 0.78, blue: 0.0)
-
 /// Shared Garmin G500 TXi 3D Synthetic Vision runway renderer used by both landscape PFDView
 /// and PortraitPFDView (iPhone Duo / Cover). Uses true 3D Sutherland-Hodgman near-plane clipping
 /// so runways stay continuously visible from Ramp, Hold Short, Takeoff Roll, Final, Flare & Rollout.
@@ -167,7 +162,7 @@ extension PFDView {
     // MARK: - Garmin G500 TXi SVT Conformal Overlays
 
     func drawSVTRunways(_ context: GraphicsContext, cam: SVTCamera) {
-        let destApt = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+        let destApt = UserDefaults.standard.string(forKey: SettingKey.destination) ?? navigator.planAirports.last ?? ""
         let activeSet = Set(navigator.planAirports)
         SVTRunwayRenderer.draw(
             context,
@@ -187,7 +182,7 @@ extension PFDView {
             .prefix(10)
 
         var placed: [CGPoint] = []
-        let activeDest = UserDefaults.standard.string(forKey: "destination") ?? navigator.planAirports.last ?? ""
+        let activeDest = UserDefaults.standard.string(forKey: SettingKey.destination) ?? navigator.planAirports.last ?? ""
 
         for apt in airports {
             let elevFt = runways.elevations[apt.ident]
