@@ -37,6 +37,20 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         return .iPad
     }
 
+    /// Pure classifier used by tests and by setup when posture flags are unknown.
+    static func inferred(
+        isMac: Bool,
+        idiomIsPhone: Bool,
+        screenMinSide: CGFloat,
+        screenMaxSide: CGFloat
+    ) -> DeviceClass {
+        if isMac { return .mac }
+        if idiomIsPhone {
+            return classifyPhoneCanvas(CGSize(width: screenMinSide, height: screenMaxSide))
+        }
+        return .iPad
+    }
+
     static func from(metrics: CockpitLayoutMetrics) -> DeviceClass {
         if metrics.isMac { return .mac }
         switch metrics.posture {
@@ -50,6 +64,18 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
             #endif
             return .iPad
         }
+    }
+
+    /// Setup defaults must not treat an iPad Split View as a folded Duo cover.
+    static func setupDevice(metrics: CockpitLayoutMetrics) -> DeviceClass {
+        if metrics.isMac { return .mac }
+        #if canImport(UIKit)
+        if UIDevice.current.userInterfaceIdiom == .pad { return .iPad }
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            return phoneClass(for: metrics.size)
+        }
+        #endif
+        return from(metrics: metrics)
     }
 
     /// Ordinary iPhones stay `.iPhone` in every orientation. Only Duo-sized canvases use Duo classes.

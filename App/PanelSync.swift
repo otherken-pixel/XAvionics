@@ -139,6 +139,8 @@ final class PanelSync: ObservableObject {
             restart()
         }
     }
+    /// In-memory only: setup rerun must not overwrite a persisted Companion role if the app exits mid-assistant.
+    private(set) var isCompanionSuspendedForSetup = false
     /// Optional manual Master IP (or IP:port) when Bonjour discovery is blocked by router settings.
     @Published var manualMasterHost: String {
         didSet {
@@ -209,6 +211,35 @@ final class PanelSync: ObservableObject {
         if role == .master { restart() }
     }
 
+    /// Setup rerun keeps the persisted Companion role and only suspends relay in memory.
+    /// Does not start a local X-Plane link; the caller stops the link after this returns.
+    func suspendCompanionForLocalSetup() {
+        guard role == .companion else { return }
+        isCompanionSuspendedForSetup = true
+        stop()
+    }
+
+    func clearCompanionSetupSuspension() {
+        isCompanionSuspendedForSetup = false
+    }
+
+    /// Bench or Connect must leave Companion, including after a relaunch that lost the in-memory suspension flag.
+    func persistSoloLeavingCompanion() {
+        isCompanionSuspendedForSetup = false
+        if role == .companion {
+            role = .solo
+        }
+    }
+
+    /// Setup finished without Bench, Connect, or Pair: resume the still-persisted Companion role.
+    func resumeSuspendedCompanionIfNeeded() {
+        guard isCompanionSuspendedForSetup else { return }
+        isCompanionSuspendedForSetup = false
+        if role == .companion {
+            restart()
+        }
+    }
+
     func start(navigator: Navigator, link: XPlaneLink? = nil, atc: ATCEngine? = nil) {
         self.navigator = navigator
         if let link { self.link = link }
@@ -226,10 +257,21 @@ final class PanelSync: ObservableObject {
     }
 
     func restart() {
+        let wasRelayed = link?.isCompanionRelayed == true
         stop()
+        if isCompanionSuspendedForSetup {
+            navigator?.isCompanionSlave = false
+            configureLinkRelay(enabled: false)
+            status = "Off (Solo)"
+            return
+        }
         let isComp = (role == .companion)
         navigator?.isCompanionSlave = isComp
         configureLinkRelay(enabled: isComp)
+        // stop() clears the relay flag, so leaving Companion must restart the local X-Plane link here.
+        if wasRelayed && !isComp {
+            link?.start(host: UserDefaults.standard.string(forKey: SettingKey.host) ?? "")
+        }
 
         switch role {
         case .solo:
@@ -258,6 +300,21 @@ final class PanelSync: ObservableObject {
         lastTelemetrySnapshot = nil
         lastNavSnapshot = nil
         status = "Off"
+        clearCompanionRelay()
+    }
+
+    /// Companion relay blocks `link.start`, so stopping sync must return the link to local Bench / Connect.
+    private func clearCompanionRelay() {
+        guard let link else { return }
+        link.isCompanionRelayed = false
+        link.onCompanionPress = nil
+        link.onCompanionSet = nil
+        link.onCompanionLevel = nil
+        link.onCompanionNudge = nil
+        link.onCompanionToggleTrack = nil
+        link.onCompanionToggleESP = nil
+        link.onCompanionSetESPInterrupted = nil
+        link.onCompanionToggleVFR = nil
     }
 
     private func configureLinkRelay(enabled: Bool) {

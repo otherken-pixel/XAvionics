@@ -518,6 +518,7 @@ struct CommsCoachView: View {
         .frame(maxWidth: .infinity, minHeight: 40)
         .background(atc.isListeningMic ? Color.red : (awaitingReadback ? Color.orange : Color.green), in: RoundedRectangle(cornerRadius: 8))
         .foregroundStyle(atc.isListeningMic ? .white : .black)
+        .cockpitTip(HoldToTalkTip(), arrowEdge: .top)
 
         if atc.voiceRecognitionEnabled {
             // Supports both quick tap-toggle AND press-and-hold (hold >= 0.35s then release to transmit)

@@ -677,6 +677,7 @@ struct ControlsView: View {
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
             .onTapGesture(perform: sync)
+            .cockpitTip(DualKnobSwitchTip(), arrowEdge: .top)
             key("+", lit: false) { fineStep(1) }.frame(width: 44)
             key("≫", lit: false) { coarseStep(1) }.frame(width: 44)
         }
