@@ -226,12 +226,14 @@ final class ReadbackDrillEngine: ObservableObject {
 
         if speakReply {
             Task { @MainActor in
-                if atc.hasGeminiAPIKey && !atc.aiUsingOfflineFallback,
-                   let wav = try? await atc.geminiClient.synthesizeSpeech(
+                if atc.aiVoiceEngine != .appleOnDevice,
+                   let wav = await atc.atcTTSRouter.synthesize(
+                    engine: atc.aiVoiceEngine,
                     text: reply,
                     facilityRole: drill.facilityRole,
                     pace: atc.controllerPace,
-                    quality: atc.aiTTSQuality
+                    geminiQuality: atc.aiTTSQuality,
+                    elevenLabsQuality: atc.elevenLabsQuality
                    ) {
                     CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)
                 } else {
@@ -247,12 +249,14 @@ final class ReadbackDrillEngine: ObservableObject {
         isBusy = true
         Task { @MainActor in
             defer { isBusy = false }
-            if atc.hasGeminiAPIKey && !atc.aiUsingOfflineFallback {
-                if let wav = try? await atc.geminiClient.synthesizeSpeech(
+            if atc.aiVoiceEngine != .appleOnDevice {
+                if let wav = await atc.atcTTSRouter.synthesize(
+                    engine: atc.aiVoiceEngine,
                     text: text,
                     facilityRole: drill.facilityRole,
                     pace: numbersOnly ? .slow : atc.controllerPace,
-                    quality: atc.aiTTSQuality
+                    geminiQuality: atc.aiTTSQuality,
+                    elevenLabsQuality: atc.elevenLabsQuality
                 ) {
                     if !numbersOnly { cachedAudio = wav }
                     CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.14)

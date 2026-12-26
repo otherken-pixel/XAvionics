@@ -401,6 +401,34 @@ final class ATCEngine: ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(aiTTSQuality.rawValue, forKey: "atcGeminiTTSQuality") }
     }
+    @Published var aiProvider: AIProviderID = {
+        if let raw = UserDefaults.standard.string(forKey: "atcAIProvider"),
+           let provider = AIProviderID(rawValue: raw) { return provider }
+        return .gemini
+    }() {
+        didSet {
+            UserDefaults.standard.set(aiProvider.rawValue, forKey: "atcAIProvider")
+            refreshOnlineAIKeyState()
+        }
+    }
+    @Published var aiVoiceEngine: ATCVoiceEngine = {
+        if let raw = UserDefaults.standard.string(forKey: "atcVoiceEngine"),
+           let engine = ATCVoiceEngine(rawValue: raw) { return engine }
+        return .appleOnDevice
+    }() {
+        didSet { UserDefaults.standard.set(aiVoiceEngine.rawValue, forKey: "atcVoiceEngine") }
+    }
+    @Published var elevenLabsQuality: ElevenLabsQuality = {
+        if let raw = UserDefaults.standard.string(forKey: "atcElevenLabsQuality"),
+           let q = ElevenLabsQuality(rawValue: raw) { return q }
+        return .flash
+    }() {
+        didSet { UserDefaults.standard.set(elevenLabsQuality.rawValue, forKey: "atcElevenLabsQuality") }
+    }
+    @Published var pendingAIConsentProvider: AIProviderID? = nil
+    @Published var pendingElevenLabsConsent: Bool = false
+    var aiConsentContinuation: CheckedContinuation<Bool, Never>?
+    var elevenLabsConsentContinuation: CheckedContinuation<Bool, Never>?
     @Published var aiPartyLineEnabled: Bool = {
         UserDefaults.standard.object(forKey: "atcPartyLineEnabled") == nil
             ? true : UserDefaults.standard.bool(forKey: "atcPartyLineEnabled")
@@ -423,9 +451,21 @@ final class ATCEngine: ObservableObject {
     @Published var aiLastSuggestion: String? = nil
     @Published var aiLastResponse: GeminiATCResponse? = nil
     @Published var aiUsingOfflineFallback: Bool = false
-    @Published var hasGeminiAPIKey: Bool = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
+    @Published var hasGeminiAPIKey: Bool = {
+        let raw = UserDefaults.standard.string(forKey: "atcAIProvider") ?? AIProviderID.gemini.rawValue
+        let provider = AIProviderID(rawValue: raw) ?? .gemini
+        return ProviderKeychain.hasKey(provider.keySlot)
+    }()
+    @Published var hasActiveProviderKey: Bool = {
+        let raw = UserDefaults.standard.string(forKey: "atcAIProvider") ?? AIProviderID.gemini.rawValue
+        let provider = AIProviderID(rawValue: raw) ?? .gemini
+        return ProviderKeychain.hasKey(provider.keySlot)
+    }()
+    @Published var hasElevenLabsKey: Bool = (ProviderKeychain.load(.elevenlabs)?.isEmpty == false)
 
     let geminiClient = GeminiATCClient()
+    let atcProviderRouter = ATCProviderRouter()
+    let atcTTSRouter = ATCTTSRouter()
     let liveSession = GeminiLiveATCSession()
     let ifrDirector = IFRControllerDirector()
     var aiLastAudioData: Data? = nil
@@ -496,6 +536,7 @@ final class ATCEngine: ObservableObject {
         self.link = link
         self.navigator = navigator
         self.simulator = simulator
+        refreshOnlineAIKeyState()
         if !databasesLoaded {
             databasesLoaded = true
             dbLoadTask = Task {

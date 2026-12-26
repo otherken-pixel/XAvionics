@@ -18,6 +18,7 @@ struct FreeFlightAIView: View {
     @State private var manualCallText = ""
     @State private var showGeminiSettings = false
     @State private var apiKeyDraft = ""
+    @State private var elevenLabsDraft = ""
     @State private var isHoldingPTT = false
     @State private var vhfFilterOn = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var subTab: Int = 0 // 0 = Free-Flight IFR, 1 = Rapid-Fire Readback Drills
@@ -90,7 +91,7 @@ struct FreeFlightAIView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: atc.hasGeminiAPIKey ? "sparkles" : "key.fill")
-                    Text(atc.hasGeminiAPIKey ? "Gemini" : "Add Key")
+                    Text(atc.hasActiveProviderKey ? atc.aiProvider.displayName : "Add Key")
                 }
                 .font(.caption.bold())
                 .padding(.horizontal, 8)
@@ -108,23 +109,34 @@ struct FreeFlightAIView: View {
 
     private var geminiSettingsCard: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text("AI ATC SETTINGS")
+                .font(.caption2.bold())
+                .foregroundStyle(.cyan)
+            Text("AI ATC is optional. All avionics panels and the offline ATC trainer work fully without any API key.")
+                .font(.caption2)
+                .foregroundStyle(.gray)
+
+            Picker("Provider", selection: $atc.aiProvider) {
+                ForEach(AIProviderID.allCases) { provider in
+                    Text(provider.displayName).tag(provider)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack {
-                Text("GEMINI AI IFR SETTINGS")
-                    .font(.caption2.bold())
-                    .foregroundStyle(.cyan)
-                Spacer()
-                Text(atc.hasGeminiAPIKey ? "Keychain Connected" : "Offline Fallback Active")
+                Text(ProviderKeychain.hasKey(atc.aiProvider.keySlot) ? "Keychain Connected" : "Offline Fallback Active")
                     .font(.caption2)
-                    .foregroundStyle(atc.hasGeminiAPIKey ? .green : .orange)
+                    .foregroundStyle(ProviderKeychain.hasKey(atc.aiProvider.keySlot) ? .green : .orange)
+                Spacer()
             }
 
             HStack(spacing: 6) {
-                SecureField("Paste GEMINI_API_KEY (stored in Keychain)", text: $apiKeyDraft)
+                SecureField(atc.aiProvider.keyPlaceholder, text: $apiKeyDraft)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption.monospaced())
                     .foregroundStyle(.black)
                 Button("Save") {
-                    atc.saveGeminiAPIKey(apiKeyDraft)
+                    atc.saveProviderAPIKey(apiKeyDraft, provider: atc.aiProvider)
                     apiKeyDraft = ""
                     CockpitHaptics.softkeyTap()
                 }
@@ -132,9 +144,17 @@ struct FreeFlightAIView: View {
                 .controlSize(.small)
                 .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                if atc.hasGeminiAPIKey {
-                    Button("Clear") {
-                        atc.clearGeminiAPIKey()
+                Button("Test Key") {
+                    atc.testSelectedProviderKey()
+                    CockpitHaptics.softkeyTap()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!ProviderKeychain.hasKey(atc.aiProvider.keySlot) || atc.aiIsTestingKey)
+
+                if ProviderKeychain.hasKey(atc.aiProvider.keySlot) {
+                    Button("Remove Key") {
+                        atc.clearProviderAPIKey(atc.aiProvider)
                         CockpitHaptics.softkeyTap()
                     }
                     .buttonStyle(.bordered)
@@ -143,28 +163,51 @@ struct FreeFlightAIView: View {
                 }
             }
 
-            Picker("Pipeline", selection: $atc.aiPipelineMode) {
-                ForEach(GeminiATCPipelineMode.allCases) { mode in
-                    Text(mode.shortLabel).tag(mode)
+            if atc.aiProvider == .gemini {
+                Picker("Pipeline", selection: $atc.aiPipelineMode) {
+                    ForEach(GeminiATCPipelineMode.allCases) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: atc.aiPipelineMode) { _, mode in
-                if mode == .liveRealtime && atc.hasGeminiAPIKey && atc.filedIFRFlight != nil {
-                    Task { await atc.connectGeminiLiveSession() }
-                } else {
-                    atc.liveSession.disconnect()
+                .pickerStyle(.segmented)
+                .onChange(of: atc.aiPipelineMode) { _, mode in
+                    if mode == .liveRealtime && atc.aiProvider == .gemini && ProviderKeychain.hasKey(.gemini) && atc.filedIFRFlight != nil {
+                        Task { await atc.connectGeminiLiveSession() }
+                    } else {
+                        atc.liveSession.disconnect()
+                    }
                 }
             }
 
-            if atc.aiPipelineMode == .structured {
-                Picker("Voice Quality", selection: $atc.aiTTSQuality) {
-                    ForEach(GeminiTTSQuality.allCases) { q in
-                        Text(q.rawValue).tag(q)
+            Picker("Hybrid Voice / TTS", selection: $atc.aiVoiceEngine) {
+                ForEach(ATCVoiceEngine.allCases) { engine in
+                    Text(engine.displayName).tag(engine)
+                }
+            }
+            .pickerStyle(.menu)
+            .font(.caption)
+            Text("The voice picker applies to hybrid mode. Realtime voice sessions already return native audio.")
+                .font(.caption2)
+                .foregroundStyle(.gray)
+
+            if atc.aiVoiceEngine == .elevenLabs {
+                SecureField("Paste ELEVENLABS_API_KEY", text: $elevenLabsDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.black)
+                HStack {
+                    Button("Save ElevenLabs Key") {
+                        atc.saveElevenLabsAPIKey(elevenLabsDraft)
+                        elevenLabsDraft = ""
+                    }
+                    .controlSize(.small)
+                    Button("Test Key") { atc.testElevenLabsKey() }
+                        .controlSize(.small)
+                    if atc.hasElevenLabsKey {
+                        Button("Remove Key") { atc.clearElevenLabsAPIKey() }
+                            .controlSize(.small)
                     }
                 }
-                .pickerStyle(.menu)
-                .font(.caption)
             }
 
             Toggle("VHF AM Radio Headset Filter (300–3kHz + Static)", isOn: $vhfFilterOn)
@@ -179,21 +222,6 @@ struct FreeFlightAIView: View {
             Toggle("Proactive Handoffs & Deviation Callouts", isOn: $atc.proactiveHandoffsEnabled)
                 .font(.caption)
 
-            HStack(spacing: 8) {
-                Button {
-                    atc.testGeminiKeyAndVoice()
-                    CockpitHaptics.softkeyTap()
-                } label: {
-                    Label(atc.aiIsTestingKey ? "Testing..." : "Test Key & Radio Audio", systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        .background(Color.cyan.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
-                        .foregroundStyle(.cyan)
-                }
-                .buttonStyle(.plain)
-                .disabled(atc.aiIsTestingKey)
-            }
-
             if let testStatus = atc.aiTestStatus {
                 Text(testStatus)
                     .font(.caption2.monospaced())
@@ -203,6 +231,7 @@ struct FreeFlightAIView: View {
         .padding(10)
         .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+        .aiATCConsentAlerts()
     }
 
     // MARK: - 1-Tap IFR Flight Filing Card

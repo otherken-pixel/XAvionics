@@ -451,6 +451,7 @@ struct RootView: View {
             }
             .environmentObject(entitlements)
             .environmentObject(demoMode)
+            .aiATCConsentAlerts()
         }
         .sheet(isPresented: $showStore) {
             AvionicsStoreView()
@@ -958,7 +959,6 @@ struct SettingsView: View {
     @AppStorage(SettingKey.pfdSvt60Fps) private var svt60Fps = false
     @AppStorage("autoFlexPose") private var autoFlexPose = true
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
-    @State private var geminiKeyDraft = ""
     @State private var vhfFilterEnabled = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var showStore = false
     @Environment(\.dismiss) private var dismiss
@@ -979,32 +979,8 @@ struct SettingsView: View {
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                 Form {
-                Section("Gemini AI IFR ATC (Live X-Plane 12 & Offline)") {
-                    HStack {
-                        Text("API Status")
-                        Spacer()
-                        Text(atc.hasGeminiAPIKey ? (GeminiKeychain.isSessionOnly ? "Until You Quit (Keychain Unavailable)" : "Keychain Connected") : "Not Set (Offline Fallback)")
-                            .font(.caption.bold())
-                            .foregroundStyle(atc.hasGeminiAPIKey ? .green : .orange)
-                    }
-                    HStack(spacing: 8) {
-                        SecureField("Paste GEMINI_API_KEY", text: $geminiKeyDraft)
-                            .autocorrectionDisabled()
-                        Button("Save") {
-                            atc.saveGeminiAPIKey(geminiKeyDraft)
-                            geminiKeyDraft = ""
-                            CockpitHaptics.softkeyTap()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if atc.hasGeminiAPIKey {
-                            Button("Clear", role: .destructive) {
-                                atc.clearGeminiAPIKey()
-                                CockpitHaptics.softkeyTap()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
+                AIATCSettingsFormSections()
+                Section("ATC Radio & Coach") {
                     LabeledContent("Tail Number") {
                         TextField("N224SR", text: $atc.tailNumber)
                             .textInputAutocapitalization(.characters)
@@ -1021,18 +997,6 @@ struct SettingsView: View {
                             Text(mode.rawValue).tag(mode)
                         }
                     }
-                    Picker("Gemini Pipeline", selection: $atc.aiPipelineMode) {
-                        ForEach(GeminiATCPipelineMode.allCases) { mode in
-                            Text(mode.shortLabel).tag(mode)
-                        }
-                    }
-                    if atc.aiPipelineMode == .structured {
-                        Picker("Controller Voice Quality", selection: $atc.aiTTSQuality) {
-                            ForEach(GeminiTTSQuality.allCases) { q in
-                                Text(q.rawValue).tag(q)
-                            }
-                        }
-                    }
                     Toggle("VHF AM Radio Headset Filter (300–3kHz + Static)", isOn: $vhfFilterEnabled)
                         .onChange(of: vhfFilterEnabled) { _, on in
                             CockpitAudio.shared.vhfDSP.vhfFilterEnabled = on
@@ -1040,34 +1004,6 @@ struct SettingsView: View {
                     Toggle("Ambient Party-Line Traffic Chatter", isOn: $atc.aiPartyLineEnabled)
                     Toggle("Proactive Handoffs & Deviation Callouts", isOn: $atc.proactiveHandoffsEnabled)
                     Toggle("Floating Yoke PTT Button (Draggable)", isOn: $floatingPTTEnabled)
-                    Button {
-                        atc.testGeminiKeyAndVoice()
-                        CockpitHaptics.softkeyTap()
-                    } label: {
-                        HStack {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                            Text(atc.aiIsTestingKey ? "Testing Gemini Key & VHF Audio..." : "Test Gemini Key & Radio Audio")
-                        }
-                    }
-                    .disabled(atc.aiIsTestingKey)
-                    if let status = atc.aiTestStatus {
-                        Text(status)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(status.hasPrefix("✓") ? .green : (status.hasPrefix("✗") ? .red : .orange))
-                    }
-                    if atc.hasGeminiAPIKey && panelSync.peerCount > 0 {
-                        Button {
-                            if panelSync.shareGeminiAPIKeyWithPeers() {
-                                atc.aiTestStatus = "✓ Sent API key to \(panelSync.peerCount) connected PanelSync device(s)"
-                            }
-                            CockpitHaptics.softkeyTap()
-                        } label: {
-                            Label("Send Key to Connected PanelSync Devices (\(panelSync.peerCount))", systemImage: "iphone.and.arrow.forward")
-                        }
-                    }
-                    Text("Saved keys sync automatically across your Mac, iPad, and Duo via iCloud Keychain (same Apple ID).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
                 Section("Keyboard Shortcuts (Hold Spacebar = Default PTT)") {
                     Text("Tap any action and press a key (or modifier + key) on your keyboard to bind it. Press Esc to cancel.")
