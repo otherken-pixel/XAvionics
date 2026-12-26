@@ -189,7 +189,7 @@ struct AIATCSettingsFormSections: View {
                     Spacer()
                     if AIThirdPartyConsent.hasConsented(provider) {
                         Button("Revoke") {
-                            AIThirdPartyConsent.revoke(provider)
+                            atc.revokeProviderConsent(provider)
                             CockpitHaptics.softkeyTap()
                         }
                         .font(.caption)
@@ -231,9 +231,6 @@ struct AIATCConsentAlerts: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: atc.aiProvider) { _, _ in
-                atc.disconnectAllRealtimeSessions()
-            }
             .alert(
                 "Third-Party AI Consent",
                 isPresented: Binding(

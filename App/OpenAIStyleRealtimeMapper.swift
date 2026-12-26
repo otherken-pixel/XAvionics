@@ -18,6 +18,7 @@ enum OpenAIStyleRealtimeMapper {
 
     enum ServerEvent: Equatable {
         case sessionReady
+        case responseCreated(String)
         case userTranscript(String, isFinal: Bool)
         case modelTranscript(String, isFinal: Bool)
         case audioPCM(Data)
@@ -25,6 +26,11 @@ enum OpenAIStyleRealtimeMapper {
         case responseDone
         case error(String)
         case ignored
+    }
+
+    struct DecodedServerEvent: Equatable {
+        let event: ServerEvent
+        let responseId: String?
     }
 
     static let commitClearanceToolName = "commit_clearance"
@@ -160,6 +166,10 @@ enum OpenAIStyleRealtimeMapper {
         ["type": "response.create"]
     }
 
+    static func responseCancelEvent() -> [String: Any] {
+        ["type": "response.cancel"]
+    }
+
     static func encode(_ event: [String: Any]) throws -> String {
         let data = try JSONSerialization.data(withJSONObject: event)
         guard let text = String(data: data, encoding: .utf8) else {
@@ -169,49 +179,67 @@ enum OpenAIStyleRealtimeMapper {
     }
 
     static func decodeServerEvent(_ raw: String) -> ServerEvent {
-        guard let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return .ignored
-        }
-        return decodeServerEvent(obj)
+        decodeServerEvents(raw).first?.event ?? .ignored
     }
 
     static func decodeServerEvent(_ obj: [String: Any]) -> ServerEvent {
+        decodeServerEvents(obj).first?.event ?? .ignored
+    }
+
+    static func decodeServerEvents(_ raw: String) -> [DecodedServerEvent] {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [DecodedServerEvent(event: .ignored, responseId: nil)]
+        }
+        return decodeServerEvents(obj)
+    }
+
+    static func decodeServerEvents(_ obj: [String: Any]) -> [DecodedServerEvent] {
+        let responseId = responseId(from: obj)
         let type = obj["type"] as? String ?? ""
+        let events: [ServerEvent]
         switch type {
         case "session.created", "session.updated":
-            return .sessionReady
+            events = [.sessionReady]
+        case "response.created":
+            events = [.responseCreated(responseId ?? "")]
         case "conversation.item.input_audio_transcription.completed",
              "conversation.item.input_audio_transcription.done":
             let text = (obj["transcript"] as? String) ?? ""
-            return text.isEmpty ? .ignored : .userTranscript(text, isFinal: true)
+            events = text.isEmpty ? [.ignored] : [.userTranscript(text, isFinal: true)]
         case "conversation.item.input_audio_transcription.updated":
             let text = (obj["transcript"] as? String) ?? ""
-            return text.isEmpty ? .ignored : .userTranscript(text, isFinal: false)
+            events = text.isEmpty ? [.ignored] : [.userTranscript(text, isFinal: false)]
         case "conversation.item.input_audio_transcription.delta":
             let text = (obj["delta"] as? String) ?? ""
-            return text.isEmpty ? .ignored : .userTranscript(text, isFinal: false)
+            events = text.isEmpty ? [.ignored] : [.userTranscript(text, isFinal: false)]
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
             let text = (obj["delta"] as? String) ?? ""
-            return text.isEmpty ? .ignored : .modelTranscript(text, isFinal: false)
+            events = text.isEmpty ? [.ignored] : [.modelTranscript(text, isFinal: false)]
         case "response.output_audio_transcript.done", "response.audio_transcript.done":
             let text = (obj["transcript"] as? String) ?? (obj["delta"] as? String) ?? ""
-            return .modelTranscript(text, isFinal: true)
+            events = [.modelTranscript(text, isFinal: true)]
         case "response.output_audio.delta", "response.audio.delta":
             let b64 = (obj["delta"] as? String) ?? (obj["audio"] as? String) ?? ""
-            guard let pcm = Data(base64Encoded: b64), !pcm.isEmpty else { return .ignored }
-            return .audioPCM(pcm)
+            if let pcm = Data(base64Encoded: b64), !pcm.isEmpty {
+                events = [.audioPCM(pcm)]
+            } else {
+                events = [.ignored]
+            }
         case "response.function_call_arguments.done":
             let callId = obj["call_id"] as? String ?? ""
             let name = obj["name"] as? String ?? ""
             let arguments = stringifyArguments(obj["arguments"])
-            guard !callId.isEmpty, !name.isEmpty else { return .ignored }
-            return .functionCall(callId: callId, name: name, argumentsJSON: arguments)
+            events = (!callId.isEmpty && !name.isEmpty)
+                ? [.functionCall(callId: callId, name: name, argumentsJSON: arguments)]
+                : [.ignored]
         case "response.done":
+            var collected: [ServerEvent] = []
             if let call = functionCall(fromResponseDone: obj) {
-                return call
+                collected.append(call)
             }
-            return .responseDone
+            collected.append(.responseDone)
+            events = collected
         case "error":
             let message: String
             if let err = obj["error"] as? [String: Any] {
@@ -219,10 +247,20 @@ enum OpenAIStyleRealtimeMapper {
             } else {
                 message = (obj["message"] as? String) ?? "Unknown realtime error"
             }
-            return .error(message)
+            events = [.error(message)]
         default:
-            return .ignored
+            events = [.ignored]
         }
+        return events.map { DecodedServerEvent(event: $0, responseId: responseId) }
+    }
+
+    static func responseId(from obj: [String: Any]) -> String? {
+        if let id = obj["response_id"] as? String, !id.isEmpty { return id }
+        if let response = obj["response"] as? [String: Any],
+           let id = response["id"] as? String, !id.isEmpty {
+            return id
+        }
+        return nil
     }
 
     static func decodeClearanceDelta(argumentsJSON: String) -> ActiveClearanceDelta? {

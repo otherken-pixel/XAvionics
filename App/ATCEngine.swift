@@ -480,9 +480,17 @@ final class ATCEngine: ObservableObject {
             UserDefaults.standard.set(openaiRealtimeModel.rawValue, forKey: "atcOpenAIRealtimeModel")
             openaiRealtimeSession.selectModel(openaiRealtimeModel)
             openaiRealtimeSession.disconnect()
+            if aiProvider == .openai,
+               usesRealtimeVoice,
+               filedIFRFlight != nil,
+               ProviderKeychain.hasKey(.openai) {
+                Task { await connectRealtimeSession() }
+            }
         }
     }
     var realtimeReplyBuffer = ATCRealtimeReplyBuffer()
+    var realtimeTurnFinalized = false
+    var realtimeTurnAccepted = false
 
     var usesRealtimeVoice: Bool {
         aiPipelineMode == .liveRealtime && ATCRealtimeCapability.supportsRealtimeVoice(aiProvider)
@@ -508,6 +516,15 @@ final class ATCEngine: ObservableObject {
         realtimeReplyBuffer.reset()
         livePendingPCMChunks.removeAll(keepingCapacity: true)
         livePendingDelta = nil
+        realtimeTurnFinalized = false
+        realtimeTurnAccepted = false
+    }
+
+    func revokeProviderConsent(_ provider: AIProviderID) {
+        AIThirdPartyConsent.revoke(provider)
+        if aiProvider == provider {
+            disconnectAllRealtimeSessions()
+        }
     }
     let ifrDirector = IFRControllerDirector()
     var aiLastAudioData: Data? = nil

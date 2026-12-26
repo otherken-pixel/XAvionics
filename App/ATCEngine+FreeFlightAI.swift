@@ -396,6 +396,11 @@ extension ATCEngine {
         hasUnreadATC = false
 
         if usesRealtimeVoice, let realtime = activeRealtimeProvider, realtime.isConnected {
+            guard AIThirdPartyConsent.hasConsented(aiProvider) else {
+                disconnectAllRealtimeSessions()
+                finishMicStart(start)
+                return
+            }
             let snap = ifrDirector.buildSnapshot(
                 callsign: tailNumber, link: link, navigator: navigator,
                 book: book, triggerReason: "pilot_transmission"
@@ -411,6 +416,8 @@ extension ATCEngine {
             livePendingPCMChunks.removeAll(keepingCapacity: true)
             livePendingDelta = nil
             realtimeReplyBuffer.reset()
+            realtimeTurnFinalized = false
+            realtimeTurnAccepted = false
             realtime.beginPTT()
         }
         Task { @MainActor in
@@ -476,6 +483,8 @@ extension ATCEngine {
             livePendingPCMChunks.removeAll(keepingCapacity: true)
             livePendingDelta = nil
             realtimeReplyBuffer.reset()
+            realtimeTurnFinalized = false
+            realtimeTurnAccepted = false
             realtime.sendTextTurn(trimmed, immediate: true)
             broadcastATCSync()
             return
@@ -895,6 +904,7 @@ extension ATCEngine {
     func connectRealtimeSession() async {
         guard usesRealtimeVoice, filedIFRFlight != nil else { return }
         let provider = aiProvider
+        let session = aiSession
         guard ProviderKeychain.hasKey(provider.keySlot) else {
             aiStatusLine = "\(provider.displayName) API key not configured"
             return
@@ -904,13 +914,20 @@ extension ATCEngine {
             aiStatusLine = "Consent required before \(provider.displayName) realtime voice"
             return
         }
+        // Consent can take arbitrarily long; re-check the live session before opening a socket.
+        guard session == aiSession,
+              filedIFRFlight != nil,
+              usesRealtimeVoice,
+              aiProvider == provider,
+              ProviderKeychain.hasKey(provider.keySlot),
+              AIThirdPartyConsent.hasConsented(provider) else { return }
         guard ATCRealtimeConnectGate.canOpenSocket(
             provider: provider,
             hasKey: true,
             hasConsent: AIThirdPartyConsent.hasConsented(provider)
         ) else { return }
         guard let apiKey = ProviderKeychain.load(provider.keySlot), !apiKey.isEmpty else { return }
-        guard let realtime = activeRealtimeProvider else { return }
+        guard let realtime = activeRealtimeProvider, realtime.id == provider else { return }
 
         let snap = ifrDirector.buildSnapshot(
             callsign: tailNumber,
@@ -924,8 +941,6 @@ extension ATCEngine {
         if provider == .openai {
             openaiRealtimeSession.selectModel(openaiRealtimeModel)
         }
-        let session = aiSession
-
         do {
             if provider == .gemini {
                 let voice = GeminiATCClient.voiceName(for: activeIFRClearance.activeFacilityRole)
@@ -941,6 +956,14 @@ extension ATCEngine {
                     systemInstruction: GeminiATCClient.ifrSystemInstruction(coachMode: coachMode),
                     snapshotJSON: snapJSON
                 )
+            }
+            guard session == aiSession,
+                  filedIFRFlight != nil,
+                  usesRealtimeVoice,
+                  aiProvider == provider,
+                  AIThirdPartyConsent.hasConsented(provider) else {
+                disconnectAllRealtimeSessions()
+                return
             }
             aiStatusLine = "\(provider.displayName) Realtime Ready · \(activeIFRClearance.activeFacilityName)"
         } catch {
@@ -967,8 +990,19 @@ extension ATCEngine {
             self?.livePendingPCMChunks.append(pcm)
         }
         realtime.onClearanceUpdate = { [weak self] delta in
-            self?.realtimeReplyBuffer.holdClearance(delta)
-            self?.livePendingDelta = delta
+            guard let self else { return }
+            if self.realtimeTurnFinalized {
+                // Late commit_clearance after the spoken turn: apply only if that turn was accepted.
+                if self.realtimeTurnAccepted {
+                    self.ifrDirector.applyClearanceDelta(delta)
+                    self.activeIFRClearance = self.ifrDirector.clearance
+                    self.refreshFreeFlightLiveChecks()
+                    self.broadcastATCSync()
+                }
+                return
+            }
+            self.realtimeReplyBuffer.holdClearance(delta)
+            self.livePendingDelta = delta
         }
         realtime.onModelTranscript = { [weak self] text, isFinal in
             guard let self, isFinal, !text.isEmpty else { return }
@@ -1005,6 +1039,8 @@ extension ATCEngine {
         )
         livePendingPCMChunks.removeAll(keepingCapacity: true)
         livePendingDelta = nil
+        realtimeTurnFinalized = true
+        realtimeTurnAccepted = decision.accepted
 
         if decision.accepted {
             ifrDirector.apply(decision.candidate)

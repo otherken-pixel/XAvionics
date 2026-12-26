@@ -79,6 +79,12 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
     private var currentModelTranscript = ""
     private var currentUserTranscript = ""
     private var handledFunctionCallIds = Set<String>()
+    private var activeResponseId: String?
+    private var ignoredResponseIds = Set<String>()
+    private var turnFinalized = false
+    private var turnHasSpokenOutput = false
+    private var pendingFinalTranscript: String?
+    private var acceptingResponseEvents = true
 
     init(
         id: AIProviderID,
@@ -140,18 +146,18 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         receiveTask = nil
         socket.close()
         pttActive = false
-        currentModelTranscript = ""
-        currentUserTranscript = ""
-        handledFunctionCallIds.removeAll()
+        resetTurnState()
+        ignoredResponseIds.removeAll()
+        activeResponseId = nil
         isConnected = false
         statusText = "Idle"
     }
 
     func beginPTT() {
         guard isConnected else { return }
+        cancelInFlightResponse()
+        beginNewTurn()
         pttActive = true
-        currentUserTranscript = ""
-        currentModelTranscript = ""
         Task { try? await send(OpenAIStyleRealtimeMapper.audioClearEvent()) }
     }
 
@@ -180,13 +186,19 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
 
     func sendTextTurn(_ text: String, immediate: Bool) {
         guard isConnected else { return }
-        currentModelTranscript = ""
+        cancelInFlightResponse()
+        beginNewTurn()
         Task {
             try? await send(OpenAIStyleRealtimeMapper.textTurnEvent(text))
             if immediate {
                 try? await send(OpenAIStyleRealtimeMapper.responseCreateEvent())
             }
         }
+    }
+
+    /// Test hook: feed a server event without a live WebSocket.
+    func ingestServerEventForTests(_ raw: String) {
+        handleRawEvent(raw)
     }
 
     private func send(_ event: [String: Any]) async throws {
@@ -204,7 +216,7 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
                 case .data(let data): text = String(data: data, encoding: .utf8)
                 }
                 guard let text else { continue }
-                handle(OpenAIStyleRealtimeMapper.decodeServerEvent(text))
+                handleRawEvent(text)
             } catch {
                 if !Task.isCancelled, attempt == generation {
                     connectionLost(error)
@@ -214,10 +226,22 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
         }
     }
 
-    private func handle(_ event: OpenAIStyleRealtimeMapper.ServerEvent) {
-        switch event {
+    private func handleRawEvent(_ raw: String) {
+        for decoded in OpenAIStyleRealtimeMapper.decodeServerEvents(raw) {
+            handle(decoded)
+        }
+    }
+
+    private func handle(_ decoded: OpenAIStyleRealtimeMapper.DecodedServerEvent) {
+        if shouldIgnore(decoded) { return }
+        switch decoded.event {
         case .sessionReady, .ignored:
             break
+        case .responseCreated(let responseId):
+            if !responseId.isEmpty {
+                activeResponseId = responseId
+            }
+            acceptingResponseEvents = true
         case .userTranscript(let text, let isFinal):
             if isFinal {
                 currentUserTranscript = text
@@ -228,25 +252,44 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
                 currentUserTranscript += text
             }
         case .modelTranscript(let text, let isFinal):
+            turnHasSpokenOutput = true
             if isFinal {
                 if !text.isEmpty { currentModelTranscript = text }
-                onModelTranscript?(currentModelTranscript, true)
+                pendingFinalTranscript = currentModelTranscript
+                onModelTranscript?(currentModelTranscript, false)
             } else {
                 currentModelTranscript += text
                 onModelTranscript?(currentModelTranscript, false)
             }
         case .audioPCM(let pcm):
+            turnHasSpokenOutput = true
             onAudioPCM?(pcm)
         case .functionCall(let callId, let name, let argumentsJSON):
             handleFunctionCall(callId: callId, name: name, argumentsJSON: argumentsJSON)
         case .responseDone:
-            if !currentModelTranscript.isEmpty {
-                onModelTranscript?(currentModelTranscript, true)
-            }
+            finalizeTurnIfNeeded()
+            activeResponseId = nil
         case .error(let message):
             let error = ATCRealtimeError.serverError(id, message)
             onError?(error)
         }
+    }
+
+    private func shouldIgnore(_ decoded: OpenAIStyleRealtimeMapper.DecodedServerEvent) -> Bool {
+        if case .sessionReady = decoded.event { return false }
+        if case .error = decoded.event { return false }
+        if case .userTranscript = decoded.event { return false }
+        if let responseId = decoded.responseId, ignoredResponseIds.contains(responseId) {
+            return true
+        }
+        if !acceptingResponseEvents {
+            if case .responseCreated = decoded.event { return false }
+            return true
+        }
+        if let activeResponseId, let responseId = decoded.responseId, responseId != activeResponseId {
+            return true
+        }
+        return false
     }
 
     private func handleFunctionCall(callId: String, name: String, argumentsJSON: String) {
@@ -256,13 +299,49 @@ class OpenAIStyleRealtimeSession: ObservableObject, ATCRealtimeProvider {
            let delta = OpenAIStyleRealtimeMapper.decodeClearanceDelta(argumentsJSON: argumentsJSON) {
             onClearanceUpdate?(delta)
         }
+        let shouldRequestFollowUp = !turnHasSpokenOutput
         Task {
             try? await send(OpenAIStyleRealtimeMapper.functionCallOutputEvent(
                 callId: callId,
                 outputJSON: "{\"status\":\"applied\"}"
             ))
-            try? await send(OpenAIStyleRealtimeMapper.responseCreateEvent())
+            if shouldRequestFollowUp {
+                try? await send(OpenAIStyleRealtimeMapper.responseCreateEvent())
+            }
         }
+    }
+
+    private func finalizeTurnIfNeeded() {
+        guard !turnFinalized else { return }
+        let text = (pendingFinalTranscript ?? currentModelTranscript)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        turnFinalized = true
+        onModelTranscript?(text, true)
+    }
+
+    private func cancelInFlightResponse() {
+        if let activeResponseId {
+            ignoredResponseIds.insert(activeResponseId)
+        }
+        acceptingResponseEvents = false
+        activeResponseId = nil
+        Task { try? await send(OpenAIStyleRealtimeMapper.responseCancelEvent()) }
+    }
+
+    private func beginNewTurn() {
+        resetTurnState()
+        currentUserTranscript = ""
+        currentModelTranscript = ""
+    }
+
+    private func resetTurnState() {
+        currentModelTranscript = ""
+        currentUserTranscript = ""
+        pendingFinalTranscript = nil
+        turnFinalized = false
+        turnHasSpokenOutput = false
+        handledFunctionCallIds.removeAll()
     }
 
     private func connectionLost(_ error: Error) {

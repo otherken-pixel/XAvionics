@@ -361,6 +361,205 @@ final class Phase3RealtimeTests: XCTestCase {
         )
     }
 
+    // MARK: - Bugbot realtime turn lifecycle
+
+    func testSpokenReplyFinalizesOnceOnResponseDone() async throws {
+        let socket = MockRealtimeSocket()
+        let session = GrokRealtimeATCSession(socket: socket)
+        var finals: [String] = []
+        session.onModelTranscript = { text, isFinal in
+            if isFinal { finals.append(text) }
+        }
+        try await session.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_1"}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.done","response_id":"resp_1","transcript":"Cirrus 4SR, radar contact."}"#)
+        XCTAssertTrue(finals.isEmpty, "Transcript completion must wait for response.done")
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_1"}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_1"}}"#)
+        XCTAssertEqual(finals, ["Cirrus 4SR, radar contact."])
+        session.disconnect()
+    }
+
+    func testCommitClearanceDoesNotRequestFollowUpAfterSpokenReply() async throws {
+        let socket = MockRealtimeSocket()
+        let session = OpenAIRealtimeATCSession(socket: socket)
+        try await session.connect(apiKey: "ok", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_2"}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.delta","response_id":"resp_2","delta":"Climb and maintain 6000."}"#)
+        session.ingestServerEventForTests(#"{"type":"response.function_call_arguments.done","response_id":"resp_2","call_id":"call_1","name":"commit_clearance","arguments":"{\"assignedAltFt\":6000}"}"#)
+        try await waitForSentCount(socket, atLeast: 3)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let types = socket.sentObjects().compactMap { $0["type"] as? String }
+        XCTAssertTrue(types.contains("conversation.item.create"))
+        XCTAssertEqual(types.filter { $0 == "response.create" }.count, 0)
+        session.disconnect()
+    }
+
+    func testCommitClearanceRequestsFollowUpWhenNoSpeechYet() async throws {
+        let socket = MockRealtimeSocket()
+        let session = OpenAIRealtimeATCSession(socket: socket)
+        try await session.connect(apiKey: "ok", systemInstruction: "FAA", snapshotJSON: "{}")
+        let before = socket.sent.count
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_3"}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.function_call_arguments.done","response_id":"resp_3","call_id":"call_2","name":"commit_clearance","arguments":"{\"assignedAltFt\":4000}"}"#)
+        try await waitForSentCount(socket, atLeast: before + 2)
+        let later = Array(socket.sentObjects().suffix(from: before))
+        XCTAssertTrue(later.contains(where: { ($0["type"] as? String) == "response.create" }))
+        session.disconnect()
+    }
+
+    func testLateClearanceIsHeldUntilResponseDone() async throws {
+        let socket = MockRealtimeSocket()
+        let session = GrokRealtimeATCSession(socket: socket)
+        var held: ActiveClearanceDelta?
+        var finalized = false
+        session.onClearanceUpdate = { held = $0 }
+        session.onModelTranscript = { _, isFinal in
+            if isFinal { finalized = true }
+        }
+        try await session.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_4"}}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.done","response_id":"resp_4","transcript":"Climb and maintain 6000."}"#)
+        XCTAssertFalse(finalized)
+        session.ingestServerEventForTests(#"{"type":"response.function_call_arguments.done","response_id":"resp_4","call_id":"call_3","name":"commit_clearance","arguments":"{\"assignedAltFt\":6000}"}"#)
+        XCTAssertEqual(held?.assignedAltFt, 6000)
+        XCTAssertFalse(finalized, "Clearance must be held before the turn finalizes")
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_4"}}"#)
+        XCTAssertTrue(finalized)
+        session.disconnect()
+    }
+
+    func testLateClearanceAfterAcceptedTurnIsApplied() throws {
+        let atc = ATCEngine()
+        atc.realtimeTurnFinalized = true
+        atc.realtimeTurnAccepted = true
+        var delta = ActiveClearanceDelta()
+        delta.assignedAltFt = 7000
+        atc.ifrDirector.applyClearanceDelta(delta)
+        XCTAssertEqual(atc.ifrDirector.clearance.assignedAltFt, 7000)
+    }
+
+    func testNewTurnCancelsInFlightResponseAndIgnoresLateEvents() async throws {
+        let socket = MockRealtimeSocket()
+        let session = GrokRealtimeATCSession(socket: socket)
+        var audio: [Data] = []
+        var finals: [String] = []
+        session.onAudioPCM = { audio.append($0) }
+        session.onModelTranscript = { text, isFinal in
+            if isFinal { finals.append(text) }
+        }
+        try await session.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        session.ingestServerEventForTests(#"{"type":"response.created","response":{"id":"resp_old"}}"#)
+        session.beginPTT()
+        try await waitForSentCount(socket, atLeast: 3)
+        let types = socket.sentObjects().compactMap { $0["type"] as? String }
+        XCTAssertTrue(types.contains("response.cancel"))
+        session.ingestServerEventForTests(#"{"type":"response.output_audio.delta","response_id":"resp_old","delta":"\#(Data([0x01, 0x00]).base64EncodedString())"}"#)
+        session.ingestServerEventForTests(#"{"type":"response.output_audio_transcript.done","response_id":"resp_old","transcript":"Stale reply"}"#)
+        session.ingestServerEventForTests(#"{"type":"response.done","response":{"id":"resp_old"}}"#)
+        XCTAssertTrue(audio.isEmpty)
+        XCTAssertTrue(finals.isEmpty)
+        session.disconnect()
+    }
+
+    func testConsentWaitDoesNotOpenSocketAfterProviderOrModeChange() async throws {
+        ProviderKeychain.save("gk", slot: .grok)
+        ProviderKeychain.save("ok", slot: .openai)
+        let atc = ATCEngine()
+        let grokSocket = MockRealtimeSocket()
+        let openaiSocket = MockRealtimeSocket()
+        atc.grokRealtimeSession.replaceSocketForTests(grokSocket)
+        atc.openaiRealtimeSession.replaceSocketForTests(openaiSocket)
+        atc.aiProvider = .grok
+        atc.aiPipelineMode = .liveRealtime
+        atc.filedIFRFlight = FiledIFRFlight(departure: "KGSP", destination: "KGMU", alternate: "", route: "Direct", cruiseAltitudeFt: 6000)
+
+        let connect = Task { await atc.connectRealtimeSession() }
+        let deadline = Date().addingTimeInterval(2)
+        while atc.pendingAIConsentProvider != .grok && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        // Leave realtime before granting so the stale waiter cannot open a socket.
+        atc.aiPipelineMode = .structured
+        atc.aiProvider = .openai
+        atc.resolveAIConsent(granted: true)
+        await connect.value
+        XCTAssertNil(grokSocket.openedRequest, "Stale Grok connect must not open after provider switch")
+        XCTAssertNil(openaiSocket.openedRequest, "Provider switch during consent must not open the new provider either")
+        XCTAssertFalse(atc.grokRealtimeSession.isConnected)
+        XCTAssertFalse(atc.openaiRealtimeSession.isConnected)
+
+        atc.aiProvider = .grok
+        atc.aiPipelineMode = .liveRealtime
+        AIThirdPartyConsent.revoke(.grok)
+        let connectAgain = Task { await atc.connectRealtimeSession() }
+        let deadline2 = Date().addingTimeInterval(2)
+        while atc.pendingAIConsentProvider != .grok && Date() < deadline2 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        atc.aiPipelineMode = .structured
+        atc.resolveAIConsent(granted: true)
+        await connectAgain.value
+        XCTAssertNil(grokSocket.openedRequest)
+        XCTAssertFalse(atc.usesRealtimeVoice)
+    }
+
+    func testProviderDidSetOwnsDisconnectAndReconnect() async throws {
+        let atc = ATCEngine()
+        ProviderKeychain.save("gk", slot: .grok)
+        AIThirdPartyConsent.grant(.grok)
+        let grokSocket = MockRealtimeSocket()
+        atc.grokRealtimeSession.replaceSocketForTests(grokSocket)
+        atc.aiPipelineMode = .liveRealtime
+        atc.filedIFRFlight = FiledIFRFlight(departure: "KGSP", destination: "KGMU", alternate: "", route: "Direct", cruiseAltitudeFt: 6000)
+        atc.aiProvider = .gemini
+        atc.aiProvider = .grok
+        let deadline = Date().addingTimeInterval(2)
+        while grokSocket.openedRequest == nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNotNil(grokSocket.openedRequest)
+        XCTAssertTrue(atc.grokRealtimeSession.isConnected)
+        // A second disconnect after reconnect would close this socket; provider change handling must not do that.
+        XCTAssertFalse(grokSocket.closed)
+    }
+
+    func testOpenAIModelSwitchReconnectsActiveRealtimeSession() async throws {
+        let atc = ATCEngine()
+        ProviderKeychain.save("ok", slot: .openai)
+        AIThirdPartyConsent.grant(.openai)
+        let socket = MockRealtimeSocket()
+        atc.openaiRealtimeSession.replaceSocketForTests(socket)
+        atc.aiProvider = .openai
+        atc.aiPipelineMode = .liveRealtime
+        atc.filedIFRFlight = FiledIFRFlight(departure: "KGSP", destination: "KGMU", alternate: "", route: "Direct", cruiseAltitudeFt: 6000)
+        await atc.connectRealtimeSession()
+        XCTAssertTrue(atc.openaiRealtimeSession.isConnected)
+        atc.openaiRealtimeModel = .mini
+        let deadline = Date().addingTimeInterval(2)
+        while (!atc.openaiRealtimeSession.isConnected || socket.openedRequest?.url?.absoluteString.contains("mini") != true) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(atc.openaiRealtimeSession.isConnected)
+        XCTAssertEqual(socket.openedRequest?.url?.absoluteString, "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini")
+    }
+
+    func testRevokingConsentDisconnectsRealtimeSession() async throws {
+        let atc = ATCEngine()
+        ProviderKeychain.save("gk", slot: .grok)
+        AIThirdPartyConsent.grant(.grok)
+        let socket = MockRealtimeSocket()
+        atc.grokRealtimeSession.replaceSocketForTests(socket)
+        atc.aiProvider = .grok
+        atc.aiPipelineMode = .liveRealtime
+        try await atc.grokRealtimeSession.connect(apiKey: "gk", systemInstruction: "FAA", snapshotJSON: "{}")
+        XCTAssertTrue(atc.grokRealtimeSession.isConnected)
+        atc.revokeProviderConsent(.grok)
+        XCTAssertFalse(AIThirdPartyConsent.hasConsented(.grok))
+        XCTAssertFalse(atc.grokRealtimeSession.isConnected)
+        XCTAssertTrue(socket.closed)
+    }
+
     func testGeminiLiveSessionConformsToRealtimeProvider() {
         let session: any ATCRealtimeProvider = GeminiLiveATCSession()
         XCTAssertEqual(session.id, .gemini)
