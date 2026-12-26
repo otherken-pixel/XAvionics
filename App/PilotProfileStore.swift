@@ -331,6 +331,7 @@ final class PilotProfileStore: ObservableObject {
         tombstones = Array(byKey.values)
         profiles.removeAll { isTombstoned($0.id, kind: .profile, newerThan: $0.updatedAt) }
         presets.removeAll { isTombstoned($0.id, kind: .preset, newerThan: $0.updatedAt) }
+        pruneSupersededTombstones()
         persist()
     }
 
@@ -350,6 +351,7 @@ final class PilotProfileStore: ObservableObject {
         if activeProfileID == nil || !profiles.contains(where: { $0.id == activeProfileID }) {
             activeProfileID = profiles.first?.id
         }
+        pruneSupersededTombstones()
         persist()
         if reloadATC {
             applyActiveProfileToRuntime(atc: atcEngine)
@@ -369,15 +371,39 @@ final class PilotProfileStore: ObservableObject {
             }
         }
         presets = Array(byID.values)
+        pruneSupersededTombstones()
         persist()
     }
 
     func tombstonedProfileIDs() -> [UUID] {
-        tombstones.filter { $0.kind == .profile }.map(\.id)
+        tombstones.compactMap { stone in
+            guard stone.kind == .profile else { return nil }
+            if let live = profiles.first(where: { $0.id == stone.id }), live.updatedAt > stone.deletedAt {
+                return nil
+            }
+            return stone.id
+        }
     }
 
     func tombstonedPresetIDs() -> [UUID] {
-        tombstones.filter { $0.kind == .preset }.map(\.id)
+        tombstones.compactMap { stone in
+            guard stone.kind == .preset else { return nil }
+            if let live = presets.first(where: { $0.id == stone.id }), live.updatedAt > stone.deletedAt {
+                return nil
+            }
+            return stone.id
+        }
+    }
+
+    private func pruneSupersededTombstones() {
+        tombstones.removeAll { stone in
+            switch stone.kind {
+            case .profile:
+                return profiles.contains { $0.id == stone.id && $0.updatedAt > stone.deletedAt }
+            case .preset:
+                return presets.contains { $0.id == stone.id && $0.updatedAt > stone.deletedAt }
+            }
+        }
     }
 
     private func mergeProfile(local: PilotProfile, remote: PilotProfile) -> PilotProfile {

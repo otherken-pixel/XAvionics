@@ -1524,8 +1524,8 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .toolbar {
                 Button("Done") {
-                    PilotProfileStore.shared.captureActiveProfileFromRuntime()
                     save(host, screen, bench)
+                    PilotProfileStore.shared.captureActiveProfileFromRuntime()
                     dismiss()
                 }
             }

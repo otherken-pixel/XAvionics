@@ -14,6 +14,7 @@ struct PilotProfileSettingsSections: View {
     @State private var renameDraft = ""
     @State private var presetName = ""
     @State private var defaultPanel: Screen = .pfd
+    @State private var defaultPanelReady = false
 
     var body: some View {
         Section("Pilot Profiles") {
@@ -71,6 +72,9 @@ struct PilotProfileSettingsSections: View {
                 }
             }
             .onChange(of: defaultPanel) { _, newValue in
+                guard defaultPanelReady else { return }
+                let stored = store.activeProfile?.layout(for: deviceClass).defaultPanelOnOpen
+                guard stored != newValue.rawValue else { return }
                 store.setDefaultPanelOnOpen(newValue, device: deviceClass)
             }
             Text("Mac, iPad, Duo folded, and Duo unfolded keep separate default panels so one device never overwrites another.")
@@ -130,6 +134,7 @@ struct PilotProfileSettingsSections: View {
                 renameDraft = active.name
                 defaultPanel = Screen(rawValue: active.layout(for: deviceClass).defaultPanelOnOpen) ?? defaultPanel
             }
+            defaultPanelReady = true
         }
     }
 
@@ -137,6 +142,7 @@ struct PilotProfileSettingsSections: View {
         switch deviceClass {
         case .mac: return "Mac"
         case .iPad: return "iPad"
+        case .iPhone: return "iPhone"
         case .duoFolded: return "Duo folded"
         case .duoUnfolded: return "Duo unfolded"
         }

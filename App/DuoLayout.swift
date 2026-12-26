@@ -130,6 +130,17 @@ struct CockpitLayoutMetrics: Equatable, Sendable {
         return .tabletOrDesktop
     }
 
+    /// Duo hardware is identified by a hinge or Duo-sized canvas, not by ordinary iPhone compact width.
+    var isLikelyDuoHardware: Bool {
+        if isMac { return false }
+        if hasHardwareHinge { return true }
+        let maxSide = max(size.width, size.height)
+        let minSide = min(size.width, size.height)
+        if minSide >= 450 && minSide <= 490 && maxSide >= 650 && maxSide <= 710 { return true }
+        if minSide >= 600 && minSide <= 660 && maxSide >= 860 && maxSide <= 930 { return true }
+        return false
+    }
+
     /// True when the container is an iPhone Duo unfolded display (flat or flexed).
     var isDuoUnfolded: Bool {
         switch posture {

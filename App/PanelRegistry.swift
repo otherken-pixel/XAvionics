@@ -10,6 +10,7 @@ import UIKit
 enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
     case mac
     case iPad
+    case iPhone
     case duoFolded
     case duoUnfolded
 
@@ -24,17 +25,8 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         if isDuoFolded { return .duoFolded }
         if isDuoUnfolded { return .duoUnfolded }
         #if canImport(UIKit)
-        // Callers without posture metrics still need the true Duo class, not iPad.
         if UIDevice.current.userInterfaceIdiom == .phone {
-            let size = UIScreen.main.bounds.size
-            let maxSide = max(size.width, size.height)
-            let minSide = min(size.width, size.height)
-            if size.width < 560 || (maxSide < 700 && minSide < 500) {
-                return .duoFolded
-            }
-            if maxSide <= 1020 && minSide >= 520 {
-                return .duoUnfolded
-            }
+            return phoneClass(for: UIScreen.main.bounds.size)
         }
         #endif
         return .iPad
@@ -43,10 +35,31 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
     static func from(metrics: CockpitLayoutMetrics) -> DeviceClass {
         if metrics.isMac { return .mac }
         switch metrics.posture {
-        case .compactCover: return .duoFolded
-        case .duoLandscape, .duoPortrait, .flexTabletop: return .duoUnfolded
-        case .tabletOrDesktop: return .iPad
+        case .compactCover:
+            return metrics.isLikelyDuoHardware ? .duoFolded : .iPhone
+        case .duoLandscape, .duoPortrait, .flexTabletop:
+            return .duoUnfolded
+        case .tabletOrDesktop:
+            #if canImport(UIKit)
+            if UIDevice.current.userInterfaceIdiom == .phone { return .iPhone }
+            #endif
+            return .iPad
         }
+    }
+
+    /// Ordinary iPhones stay `.iPhone` in every orientation. Only Duo-sized canvases use Duo classes.
+    static func phoneClass(for size: CGSize) -> DeviceClass {
+        let maxSide = max(size.width, size.height)
+        let minSide = min(size.width, size.height)
+        // Duo cover is about 466×678. Ordinary iPhones are narrower than 450 pt on the short side.
+        if minSide >= 450 && minSide <= 490 && maxSide >= 650 && maxSide <= 710 {
+            return .duoFolded
+        }
+        // Unfolded Duo inner canvas is about 626×890.
+        if minSide >= 600 && minSide <= 660 && maxSide >= 860 && maxSide <= 930 {
+            return .duoUnfolded
+        }
+        return .iPhone
     }
 }
 

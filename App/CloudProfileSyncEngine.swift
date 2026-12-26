@@ -33,6 +33,9 @@ final class MockCloudProfileTransport: CloudProfileTransport {
     var presets: [PanelPresetRecord] = []
     var sessions: [CoachingSessionRecord] = []
     var tombstones: [SyncTombstone] = []
+    var failSaves = false
+    var inFlightSaves = 0
+    var maxConcurrentSaves = 0
 
     var isAvailable: Bool { get async { available } }
 
@@ -43,6 +46,10 @@ final class MockCloudProfileTransport: CloudProfileTransport {
 
     func saveProfiles(_ profiles: [PilotProfile]) async throws {
         try throwIfNeeded()
+        if failSaves { throw CloudProfileSyncError.recordFailed("mock save failed") }
+        inFlightSaves += 1
+        maxConcurrentSaves = max(maxConcurrentSaves, inFlightSaves)
+        defer { inFlightSaves -= 1 }
         var byID = Dictionary(uniqueKeysWithValues: self.profiles.map { ($0.id, $0) })
         for profile in profiles {
             if let existing = byID[profile.id], existing.updatedAt > profile.updatedAt { continue }
@@ -141,10 +148,17 @@ final class UnavailableCloudProfileTransport: CloudProfileTransport {
     func deletePresets(_ ids: [UUID]) async throws {}
 }
 
+enum CloudProfileSyncError: Error {
+    case recordFailed(String)
+    case conflict
+}
+
 /// CloudKit private database transport. Every call degrades when the user is signed out or offline.
 final class CloudKitPrivateTransport: CloudProfileTransport {
     private let container: CKContainer
     private var database: CKDatabase { container.privateCloudDatabase }
+    /// Last fetched server records, including change tags, keyed by `recordType/recordName`.
+    private var cachedRecords: [String: CKRecord] = [:]
 
     init(container: CKContainer) {
         self.container = container
@@ -222,6 +236,7 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
                     guard case .success(let record) = result,
                           let data = record["payload"] as? Data,
                           let item = try? decoder.decode(T.self, from: data) else { continue }
+                    cachedRecords[cacheKey(recordType, record.recordID.recordName)] = record
                     items.append(item)
                 }
                 cursor = page.1
@@ -240,7 +255,9 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
         encoder.dateEncodingStrategy = .iso8601
         var records: [CKRecord] = []
         for item in items {
-            let record = CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: name(item)))
+            let recordName = name(item)
+            let record = cachedRecords[cacheKey(recordType, recordName)]
+                ?? CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: recordName))
             record["payload"] = try encoder.encode(item) as CKRecordValue
             records.append(record)
         }
@@ -249,7 +266,12 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
         var index = 0
         while index < records.count {
             let end = min(index + batchSize, records.count)
-            _ = try await database.modifyRecords(saving: Array(records[index..<end]), deleting: [], savePolicy: .changedKeys)
+            let result = try await database.modifyRecords(
+                saving: Array(records[index..<end]),
+                deleting: [],
+                savePolicy: .ifServerRecordUnchanged
+            )
+            try inspectSaveResults(result.saveResults)
             index = end
         }
     }
@@ -261,9 +283,41 @@ final class CloudKitPrivateTransport: CloudProfileTransport {
         var index = 0
         while index < ids.count {
             let end = min(index + batchSize, ids.count)
-            _ = try await database.modifyRecords(saving: [], deleting: Array(ids[index..<end]), savePolicy: .changedKeys)
+            let result = try await database.modifyRecords(
+                saving: [],
+                deleting: Array(ids[index..<end]),
+                savePolicy: .ifServerRecordUnchanged
+            )
+            try inspectDeleteResults(result.deleteResults)
             index = end
         }
+    }
+
+    private func inspectSaveResults(_ results: [CKRecord.ID: Result<CKRecord, Error>]) throws {
+        for (id, result) in results {
+            switch result {
+            case .success(let record):
+                cachedRecords[cacheKey(record.recordType, id.recordName)] = record
+            case .failure(let error):
+                if let ck = error as? CKError, ck.code == .serverRecordChanged {
+                    throw CloudProfileSyncError.conflict
+                }
+                throw CloudProfileSyncError.recordFailed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func inspectDeleteResults(_ results: [CKRecord.ID: Result<Void, Error>]) throws {
+        for (_, result) in results {
+            if case .failure(let error) = result {
+                if let ck = error as? CKError, ck.code == .unknownItem { continue }
+                throw CloudProfileSyncError.recordFailed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func cacheKey(_ recordType: String, _ recordName: String) -> String {
+        "\(recordType)/\(recordName)"
     }
 
     static func isMissingSchema(_ error: CKError) -> Bool {
@@ -285,6 +339,8 @@ final class CloudProfileSyncEngine: ObservableObject {
     private let coaching: CoachingSessionStore
     private let transport: CloudProfileTransport
     private var started = false
+    private var syncInFlight = false
+    private var syncQueued = false
 
     init(
         profiles: PilotProfileStore = .shared,
@@ -312,6 +368,19 @@ final class CloudProfileSyncEngine: ObservableObject {
 
     /// Pull, merge, and push. Never throws to the UI and never asks the user to sign in.
     func sync() async {
+        if syncInFlight {
+            syncQueued = true
+            return
+        }
+        syncInFlight = true
+        defer { syncInFlight = false }
+        repeat {
+            syncQueued = false
+            await performSync()
+        } while syncQueued
+    }
+
+    private func performSync() async {
         lastError = nil
         let available = await transport.isAvailable
         guard available else {
@@ -320,26 +389,38 @@ final class CloudProfileSyncEngine: ObservableObject {
         }
         status = .syncing
         do {
-            profiles.captureActiveProfileFromRuntime()
-            let remoteTombstones = try await transport.fetchTombstones()
-            let remoteProfiles = try await transport.fetchProfiles()
-            let remotePresets = try await transport.fetchPresets()
-            let remoteSessions = try await transport.fetchSessions()
-            profiles.mergeRemoteTombstones(remoteTombstones)
-            profiles.mergeRemoteProfiles(remoteProfiles, reloadATC: false)
-            profiles.mergeRemotePresets(remotePresets)
-            coaching.unionMerge(remoteSessions)
-            profiles.applyActiveProfileToRuntime(atc: profiles.atcEngine)
-            try await transport.deleteProfiles(profiles.tombstonedProfileIDs())
-            try await transport.deletePresets(profiles.tombstonedPresetIDs())
-            try await transport.saveTombstones(profiles.tombstones)
-            try await transport.saveProfiles(profiles.profiles)
-            try await transport.savePresets(profiles.presets)
-            try await transport.saveSessions(coaching.sessions)
+            try await pullMergePush()
             status = .synced
+        } catch CloudProfileSyncError.conflict {
+            do {
+                try await pullMergePush()
+                status = .synced
+            } catch {
+                status = .offline
+                lastError = nil
+            }
         } catch {
             status = .offline
             lastError = nil
         }
+    }
+
+    private func pullMergePush() async throws {
+        profiles.captureActiveProfileFromRuntime()
+        let remoteTombstones = try await transport.fetchTombstones()
+        let remoteProfiles = try await transport.fetchProfiles()
+        let remotePresets = try await transport.fetchPresets()
+        let remoteSessions = try await transport.fetchSessions()
+        profiles.mergeRemoteTombstones(remoteTombstones)
+        profiles.mergeRemoteProfiles(remoteProfiles, reloadATC: false)
+        profiles.mergeRemotePresets(remotePresets)
+        coaching.unionMerge(remoteSessions)
+        profiles.applyActiveProfileToRuntime(atc: profiles.atcEngine)
+        try await transport.deleteProfiles(profiles.tombstonedProfileIDs())
+        try await transport.deletePresets(profiles.tombstonedPresetIDs())
+        try await transport.saveTombstones(profiles.tombstones)
+        try await transport.saveProfiles(profiles.profiles)
+        try await transport.savePresets(profiles.presets)
+        try await transport.saveSessions(coaching.sessions)
     }
 }

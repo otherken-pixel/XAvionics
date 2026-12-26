@@ -552,4 +552,76 @@ final class PilotProfileCloudSyncTests: XCTestCase {
         XCTAssertEqual(atc.debriefReports.first?.scenarioTitle, "Remote hop")
         XCTAssertEqual(atc.debriefReports.first?.totalSteps, 10)
     }
+
+    func testOrdinaryIPhoneSizesAreNotClassifiedAsDuo() {
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 393, height: 852)), .iPhone)
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 852, height: 393)), .iPhone)
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 430, height: 932)), .iPhone)
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 466, height: 678)), .duoFolded)
+        XCTAssertEqual(DeviceClass.phoneClass(for: CGSize(width: 890, height: 626)), .duoUnfolded)
+        XCTAssertNotEqual(DeviceClass.phoneClass(for: CGSize(width: 393, height: 852)), .duoFolded)
+    }
+
+    func testSettingsSaveCapturesHostAfterDefaultsAreWritten() {
+        let profile = profiles.migrateFromUserDefaultsIfNeeded()
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        defaults.set("10.0.0.4", forKey: SettingKey.host)
+        defaults.set(true, forKey: SettingKey.bench)
+        profiles.captureActiveProfileFromRuntime()
+        XCTAssertEqual(profiles.activeProfile?.xplane.host, "10.0.0.4")
+        XCTAssertEqual(profiles.activeProfile?.xplane.benchMode, true)
+    }
+
+    func testResurrectedRemoteProfileDropsStaleTombstone() {
+        var first = PilotProfile.makeDefault(name: "Keep", from: defaults)
+        var second = PilotProfile.makeDefault(name: "Gone", from: defaults, now: Date(timeIntervalSince1970: 10))
+        profiles.replaceForTests(profiles: [first, second], active: first.id)
+        profiles.deleteProfile(second.id)
+        XCTAssertTrue(profiles.tombstonedProfileIDs().contains(second.id))
+        second.updatedAt = Date().addingTimeInterval(60)
+        second.name = "Restored"
+        profiles.mergeRemoteProfiles([second], reloadATC: false)
+        XCTAssertTrue(profiles.profiles.contains { $0.id == second.id })
+        XCTAssertFalse(profiles.tombstonedProfileIDs().contains(second.id))
+    }
+
+    func testPartialMockSaveFailureIsNotReportedSynced() async {
+        _ = profiles.migrateFromUserDefaultsIfNeeded()
+        let mock = MockCloudProfileTransport()
+        mock.failSaves = true
+        let sync = CloudProfileSyncEngine.testing(profiles: profiles, coaching: coaching, transport: mock)
+        await sync.sync()
+        XCTAssertEqual(sync.status, .offline)
+    }
+
+    func testOverlappingSyncCallsDoNotRunConcurrentSaves() async {
+        _ = profiles.migrateFromUserDefaultsIfNeeded()
+        let mock = MockCloudProfileTransport()
+        let sync = CloudProfileSyncEngine.testing(profiles: profiles, coaching: coaching, transport: mock)
+        async let first: Void = sync.sync()
+        async let second: Void = sync.sync()
+        _ = await (first, second)
+        XCTAssertEqual(mock.maxConcurrentSaves, 1)
+        XCTAssertEqual(sync.status, .synced)
+    }
+
+    func testLegacyGeminiFallbackIsNotConsumedByOneProfile() {
+        let profileA = UUID()
+        let profileB = UUID()
+        ProviderKeychain.resetForTests()
+        ProviderKeychain.saveLegacyGeminiKeyForTests("shared-legacy")
+        XCTAssertEqual(ProviderKeychain.load(.gemini, profileID: profileA), "shared-legacy")
+        XCTAssertEqual(ProviderKeychain.load(.gemini, profileID: profileB), "shared-legacy")
+        ProviderKeychain.saveLegacyGeminiKeyForTests("shared-legacy")
+        XCTAssertEqual(ProviderKeychain.loadUnscoped(.gemini), "shared-legacy")
+    }
+
+    func testUnchangedDefaultPanelDoesNotNeedANewLayoutWrite() {
+        let profile = PilotProfile.makeDefault(from: defaults)
+        profiles.replaceForTests(profiles: [profile], active: profile.id)
+        let before = profiles.activeProfile!.layout(for: .iPad).updatedAt
+        let stored = profiles.activeProfile!.layout(for: .iPad).defaultPanelOnOpen
+        XCTAssertEqual(stored, Screen.pfd.rawValue)
+        XCTAssertEqual(profiles.activeProfile!.layout(for: .iPad).updatedAt, before)
+    }
 }

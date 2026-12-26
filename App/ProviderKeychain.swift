@@ -77,11 +77,10 @@ enum ProviderKeychain {
             return key
         }
         if slot == .gemini, let legacy = copyKey(service: legacyGeminiService, account: legacyGeminiAccount) {
-            save(legacy, slot: .gemini)
+            // Read the shared legacy item without consuming it so other profiles can still fall back.
             return legacy
         }
         if slot == .gemini, let fallback = lock.withLock({ legacyGeminiFallback }), !fallback.isEmpty {
-            save(fallback, slot: .gemini)
             return fallback
         }
         if let session = lock.withLock({ sessionKeys[slot.rawValue] }), !session.isEmpty {
@@ -90,7 +89,6 @@ enum ProviderKeychain {
         if slot == .gemini,
            let old = UserDefaults.standard.string(forKey: legacyPlaintextDefaultsKey),
            !old.isEmpty {
-            save(old, slot: .gemini)
             return old
         }
         if slot == .gemini {
@@ -115,7 +113,8 @@ enum ProviderKeychain {
             clearExplicitDeletion(slot, profileID: resolved)
         }
         if write(data, account: account) {
-            if slot == .gemini { clearLegacyGeminiCopies() }
+            // Profile-scoped saves must leave the shared legacy Gemini item for other profiles.
+            if slot == .gemini && resolved == nil { clearLegacyGeminiCopies() }
             return true
         }
 

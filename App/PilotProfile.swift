@@ -64,6 +64,7 @@ struct DeviceLayoutPreference: Codable, Equatable, Sendable {
         switch device {
         case .mac: panel = Screen.quad.rawValue
         case .iPad: panel = Screen.pfd.rawValue
+        case .iPhone: panel = Screen.pfd.rawValue
         case .duoFolded: panel = Screen.gi275.rawValue
         case .duoUnfolded: panel = Screen.duoStack.rawValue
         }
