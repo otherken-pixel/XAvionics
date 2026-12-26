@@ -58,6 +58,15 @@ final class IFRControllerDirector {
     private(set) var missedHandoffWarnings = 0
     private(set) var readbacksEvaluated = 0
     private(set) var readbacksAccurate = 0
+    private(set) var rejectedReplyLog: [RejectedReplyRecord] = []
+
+    /// Optional overrides for deterministic terrain/obstacle testing (nil uses live TerrainStore & ObstacleDatabase).
+    var terrainElevationFtProvider: ((GeoPoint) -> Double?)? = nil
+    var obstacleDatabaseOverride: ObstacleDatabase? = nil
+
+    func recordRejection(_ record: RejectedReplyRecord) {
+        rejectedReplyLog.append(record)
+    }
 
     /// Mandatory readback items expected from the pilot on their next transmission (online & offline).
     private(set) var expectedReadbackItems: [ReadbackItem] = []
@@ -100,6 +109,7 @@ final class IFRControllerDirector {
         missedHandoffWarnings = 0
         readbacksEvaluated = 0
         readbacksAccurate = 0
+        rejectedReplyLog = []
         expectedReadbackItems = []
         lastATCSpokenText = nil
         lastATCNumbersSummary = nil
@@ -296,6 +306,8 @@ final class IFRControllerDirector {
             ))
         }
 
+        let depRunways = Self.runwayEnds(for: depIdent, book: book)
+        let dstRunways = Self.runwayEnds(for: dstIdent, book: book)
         let depTaxiways = book.entries[depIdent]?.taxiways ?? []
         let dstTaxiways = book.entries[dstIdent]?.taxiways ?? []
 
@@ -337,6 +349,53 @@ final class IFRControllerDirector {
             navigator: navigator
         )
 
+        let hdgTrue = normalized(Double(hdgMag) + variation)
+        let mvaEstimate: SafeAltitudeEstimate? = onGround ? nil : SafeAltitudeEstimator.estimate(
+            at: position,
+            headingTrue: hdgTrue,
+            obstacles: obstacleDatabaseOverride ?? ObstacleDatabase.Store.shared.database,
+            elevationFtProvider: terrainElevationFtProvider
+        )
+
+        let positionState = IFRWorldSnapshot.PositionState(
+            lat: lat, lon: lon, altFt: altFt, iasKt: iasKt, gsKt: gsKt,
+            hdgMag: hdgMag, vsFpm: vsFpm, onGround: onGround
+        )
+        let filedPlanState = IFRWorldSnapshot.FiledIFRPlan(
+            departure: depIdent,
+            destination: dstIdent,
+            alternate: filedFlight?.alternate.isEmpty == false ? filedFlight?.alternate : nil,
+            routeString: filedFlight?.route ?? navigator?.plan.map(\.ident).joined(separator: " ") ?? "Direct",
+            cruiseAltFt: filedFlight?.cruiseAltitudeFt ?? 6000,
+            loadedApproach: loadedApproach,
+            activeFix: activeFix,
+            distToActiveNm: distActive.map { ($0 * 10).rounded() / 10 },
+            distToDestNm: distDest.map { ($0 * 10).rounded() / 10 }
+        )
+        let weatherState = IFRWorldSnapshot.WeatherContext(
+            depMetar: depMetarRaw,
+            dstMetar: dstMetarRaw,
+            depAtisLetter: depAtisLetter,
+            dstAtisLetter: dstAtisLetter,
+            activeDepRunway: depRwy,
+            activeDstRunway: dstRwy,
+            windDirMag: current.windDirMag ?? 0,
+            windSpeedKt: current.windSpeedKt,
+            altimeterInHg: current.altimeterInHg
+        )
+        let allowed = ATCRulesEngine.allowedActions(
+            position: positionState,
+            clearance: clearance,
+            filedPlan: filedPlanState,
+            weather: weatherState,
+            tactical: tactical,
+            availableApproaches: availableApproaches,
+            nearbyFacilities: nearby,
+            currentARTCC: artccInfo,
+            mva: mvaEstimate,
+            triggerReason: triggerReason
+        )
+
         let failures = Self.activeFailureNames(values: v)
         let profile = AircraftProfile.current
         let telephony = AircraftProfile.effectiveATCTelephony
@@ -350,37 +409,21 @@ final class IFRControllerDirector {
             aircraftTelephony: telephony,
             aircraftType: "\(profile.icaoType)\(filedFlight?.equipmentSuffix ?? "/G")",
             flightPhase: phase,
-            position: .init(lat: lat, lon: lon, altFt: altFt, iasKt: iasKt, gsKt: gsKt, hdgMag: hdgMag, vsFpm: vsFpm, onGround: onGround),
+            position: positionState,
             radios: .init(com1Khz: com1, com2Khz: com2, micSelect: mic, activeTxKhz: activeTx, tunedStationName: tunedStation, squawk: squawk, xpdrMode: xpdrMode, identActive: identActive),
-            filedPlan: .init(
-                departure: depIdent,
-                destination: dstIdent,
-                alternate: filedFlight?.alternate.isEmpty == false ? filedFlight?.alternate : nil,
-                routeString: filedFlight?.route ?? navigator?.plan.map(\.ident).joined(separator: " ") ?? "Direct",
-                cruiseAltFt: filedFlight?.cruiseAltitudeFt ?? 6000,
-                loadedApproach: loadedApproach,
-                activeFix: activeFix,
-                distToActiveNm: distActive.map { ($0 * 10).rounded() / 10 },
-                distToDestNm: distDest.map { ($0 * 10).rounded() / 10 }
-            ),
-            weather: .init(
-                depMetar: depMetarRaw,
-                dstMetar: dstMetarRaw,
-                depAtisLetter: depAtisLetter,
-                dstAtisLetter: dstAtisLetter,
-                activeDepRunway: depRwy,
-                activeDstRunway: dstRwy,
-                windDirMag: current.windDirMag ?? 0,
-                windSpeedKt: current.windSpeedKt,
-                altimeterInHg: current.altimeterInHg
-            ),
+            filedPlan: filedPlanState,
+            weather: weatherState,
             activeClearance: clearance,
             tacticalGeometry: tactical,
             availableApproaches: availableApproaches,
             nearbyFacilities: nearby,
+            depRunways: depRunways,
+            dstRunways: dstRunways,
             depTaxiways: depTaxiways,
             dstTaxiways: dstTaxiways,
             currentARTCC: artccInfo,
+            estimatedMVA: mvaEstimate,
+            allowedActions: allowed,
             activeFailures: failures,
             triggerReason: triggerReason
         )
@@ -403,8 +446,8 @@ final class IFRControllerDirector {
         clearance.pendingHandoff = nil
         clearance.handoffState = .complete
         handoffIssuedAt = nil
-        // Clear pending handoff frequency from readback expectations once checked in on new freq
-        expectedReadbackItems.removeAll { if case .frequency(let khz) = $0 { return abs(khz - pending.frequencyKhz) <= 5 }; return false }
+        // Checking in with a new facility starts a fresh exchange (old facility's readback expectations no longer apply)
+        expectedReadbackItems = []
         return true
     }
 
@@ -439,19 +482,57 @@ final class IFRControllerDirector {
     }
 
     func applyClearanceDelta(_ delta: ActiveClearanceDelta) {
+        if let v = delta.flightRules { clearance.flightRules = v }
         if let v = delta.clearanceLimit { clearance.clearanceLimit = v }
         if let v = delta.route { clearance.route = v }
         if let v = delta.assignedAltFt { clearance.assignedAltFt = v; altDeviationStart = nil }
+        if let v = delta.altitudeRestriction { clearance.altitudeRestriction = v }
         if let v = delta.expectAltFt { clearance.expectAltFt = v }
-        if let v = delta.assignedHdgMag { clearance.assignedHdgMag = v; hdgDeviationStart = nil }
+        if let v = delta.lateralMode { clearance.lateralMode = v }
+        if let v = delta.assignedHdgMag {
+            clearance.assignedHdgMag = v
+            clearance.lateralMode = .heading
+            hdgDeviationStart = nil
+        }
+        if let v = delta.assignedSpeedKt { clearance.assignedSpeedKt = v }
         if let v = delta.assignedSquawk { clearance.assignedSquawk = v; squawkMismatchStart = nil }
-        if let v = delta.clearedDirectFix { clearance.clearedDirectFix = v; clearance.assignedHdgMag = nil }
+        if let v = delta.clearedDirectFix {
+            clearance.clearedDirectFix = v
+            clearance.assignedHdgMag = nil
+            clearance.lateralMode = .directFix
+            hdgDeviationStart = nil
+        }
         if let v = delta.clearedApproach { clearance.clearedApproach = v }
         if let v = delta.clearedRunway { clearance.clearedRunway = v }
         if let v = delta.holdInstruction { clearance.holdInstruction = v }
+        if let v = delta.radarContact { clearance.radarContact = v; radarContactEstablished = v }
+        if let v = delta.airspacePermission { clearance.airspacePermission = v }
         if let v = delta.isReleasedForTakeoff { clearance.isReleasedForTakeoff = v }
+        if let v = delta.isLineUpAndWait { clearance.isLineUpAndWait = v }
         if let v = delta.isClearedToLand { clearance.isClearedToLand = v }
+        if let v = delta.landingClearanceKind { clearance.landingClearanceKind = v }
         if let v = delta.voidTimeUTC { clearance.voidTimeUTC = v }
+
+        // Explicit clearing semantics so new instructions can clear old ones (Spec 2.1)
+        if delta.resumeOwnNavigation == true || delta.clearHeading == true {
+            clearance.assignedHdgMag = nil
+            clearance.lateralMode = .ownNavigation
+            hdgDeviationStart = nil
+        }
+        if delta.clearSpeed == true {
+            clearance.assignedSpeedKt = nil
+        }
+        if delta.clearApproach == true {
+            clearance.clearedApproach = nil
+            clearance.isClearedToLand = false
+            clearance.landingClearanceKind = nil
+        }
+        if delta.clearHold == true {
+            clearance.holdInstruction = nil
+        }
+        if delta.clearAltitudeRestriction == true {
+            clearance.altitudeRestriction = nil
+        }
     }
 
     /// Evaluates a pilot's spoken readback against pending `expectedReadbackItems` (used offline & online).
@@ -1235,11 +1316,15 @@ final class IFRControllerDirector {
                 isReleasedForTakeoff: !hasTower ? true : nil,
                 voidTimeUTC: voidUTC
             )
-            // Do NOT prematurely switch away from Clearance Delivery; record expected Ground handoff as pending
-            let handoff = gnd.map { FacilityHandoff(stationName: $0.name, frequencyKhz: $0.frequencyKhz, facilityRole: "ground") }
+            // Only attach a Ground handoff if we are NOT already talking to Ground (e.g. separate Clearance Delivery)
+            let handoff: FacilityHandoff? = {
+                guard let gnd, abs(gnd.frequencyKhz - clearance.activeFacilityFreqKhz) >= 6 else { return nil }
+                return FacilityHandoff(stationName: gnd.name, frequencyKhz: gnd.frequencyKhz, facilityRole: "ground")
+            }()
+            let gndClause = handoff.map { " Contact \($0.stationName) on \(String(format: "%.3f", Double($0.frequencyKhz) / 1000.0)) when ready to taxi." } ?? ""
             return GeminiATCResponse(
                 shouldRespond: true, stationName: station, facilityRole: role,
-                spokenText: "\(cs), cleared to \(dst) airport via \(snapshot.filedPlan.routeString). Climb and maintain \(initAlt), expect \(snapshot.filedPlan.cruiseAltFt) one zero minutes after departure. Departure frequency \(depFreqStr), squawk \(sqkStr).\(voidClause)",
+                spokenText: "\(cs), cleared to \(dst) airport via \(snapshot.filedPlan.routeString). Climb and maintain \(initAlt), expect \(snapshot.filedPlan.cruiseAltFt) one zero minutes after departure. Departure frequency \(depFreqStr), squawk \(sqkStr).\(voidClause)\(gndClause)",
                 clearanceSegments: [
                     "\(cs), cleared to \(dst) airport,",
                     "via \(snapshot.filedPlan.routeString),",
@@ -1468,7 +1553,8 @@ final class IFRControllerDirector {
     }
 
     private func isLikelyReadback(_ low: String) -> Bool {
-        if low.contains("request") || low.contains("ready to copy") || low.contains("radio check") {
+        if low.contains("request") || low.contains("ready to copy") || low.contains("ready for departure")
+            || low.contains("ready for takeoff") || low.contains("ready to taxi") || low.contains("radio check") {
             return false
         }
         let parsed = ATCEngine.parseAviationReadback(low)
@@ -1481,7 +1567,7 @@ final class IFRControllerDirector {
 
     // MARK: - Geometric PTAC Vectors-to-Final Calculator & Published Approach Lookup
 
-    static func approachRunway(from cifpName: String) -> String {
+    nonisolated static func approachRunway(from cifpName: String) -> String {
         let trimmed = cifpName.trimmingCharacters(in: .whitespaces).uppercased()
         if trimmed.hasPrefix("VIS-RW") { return String(trimmed.dropFirst(6)) }
         if trimmed.hasPrefix("VISUAL RW") { return String(trimmed.dropFirst(9)).trimmingCharacters(in: .whitespaces) }
@@ -1513,7 +1599,7 @@ final class IFRControllerDirector {
 
     /// Formats a clean single-mention approach name per FAA JO 7110.65BB 2-4-17j (Spec 1.2):
     /// "ILS 04" -> "ILS runway 4 approach" (never "ILS RWY 04 runway 04 approach").
-    static func spokenApproachName(approachTitle: String, runway: String) -> String {
+    nonisolated static func spokenApproachName(approachTitle: String, runway: String) -> String {
         let canonicalRwy = ReadbackItem.canonicalRunway(runway.isEmpty ? approachRunway(from: approachTitle) : runway)
         let displayRwy = ReadbackItem.displayRunway(canonicalRwy)
 
@@ -1601,7 +1687,7 @@ final class IFRControllerDirector {
     }
 
     /// Pure deterministic FAA JO 7110.65BB 5-9-1 / 5-9-2 / 5-9-4 Vectors to Final geometry solver.
-    static func computeVectorGeometry(_ input: VectorGeometryInput) -> IFRWorldSnapshot.ApproachVectorHint {
+    nonisolated static func computeVectorGeometry(_ input: VectorGeometryInput) -> IFRWorldSnapshot.ApproachVectorHint {
         let facMag = normalizeHeading(input.finalApproachCourseMag)
         let facTrue = normalized(input.finalApproachCourseMag + input.variationDegEast)
         let dist = input.aircraft.distance(to: input.fafPoint)
@@ -1768,7 +1854,7 @@ final class IFRControllerDirector {
         )
     }
 
-    private static func turnDirectionPhrase(fromHeadingMag: Int, toHeadingMag: Int) -> String {
+    private nonisolated static func turnDirectionPhrase(fromHeadingMag: Int, toHeadingMag: Int) -> String {
         let delta = headingDelta(from: Double(fromHeadingMag), to: Double(toHeadingMag))
         let hdgStr = String(format: "%03d", toHeadingMag)
         if abs(delta) <= 3 {
@@ -1909,6 +1995,18 @@ final class IFRControllerDirector {
         facilities.first(where: { abs($0.frequencyKhz - freqKhz) < 6 })?.name
     }
 
+    static func runwayEnds(for ident: String, book: AirportBook) -> [String] {
+        guard let runways = book.entries[ident]?.runways else { return [] }
+        var ends: [String] = []
+        for rwy in runways {
+            for part in rwy.ends.split(separator: "/") {
+                let end = String(part).trimmingCharacters(in: .whitespaces)
+                if !end.isEmpty { ends.append(ReadbackItem.canonicalRunway(end)) }
+            }
+        }
+        return ends
+    }
+
     /// Best wind-favored runway from real AirportBook data; returns `nil` if no runways are in the data (Spec 1.3).
     static func bestRunway(for ident: String, windMag: Int, book: AirportBook) -> String? {
         guard let runways = book.entries[ident]?.runways, !runways.isEmpty else { return nil }
@@ -1945,13 +2043,13 @@ final class IFRControllerDirector {
         return list
     }
 
-    static func normalizeHeading(_ deg: Double) -> Int {
+    nonisolated static func normalizeHeading(_ deg: Double) -> Int {
         var h = Int(deg.rounded()) % 360
         if h <= 0 { h += 360 }
         return h
     }
 
-    static func headingDelta(from: Double, to: Double) -> Double {
+    nonisolated static func headingDelta(from: Double, to: Double) -> Double {
         var d = (to - from).truncatingRemainder(dividingBy: 360.0)
         if d > 180 { d -= 360 }
         if d < -180 { d += 360 }
@@ -1959,7 +2057,7 @@ final class IFRControllerDirector {
     }
 
     /// Returns spoken phonetic taxiway names ONLY from real data; `nil` if empty (never fabricates "Alpha").
-    static func spokenTaxiRoute(from taxiways: [String]) -> String? {
+    nonisolated static func spokenTaxiRoute(from taxiways: [String]) -> String? {
         let phonetic: [Character: String] = [
             "A": "Alpha", "B": "Bravo", "C": "Charlie", "D": "Delta", "E": "Echo",
             "F": "Foxtrot", "G": "Golf", "H": "Hotel", "I": "India", "J": "Juliet",

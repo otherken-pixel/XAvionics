@@ -237,11 +237,51 @@ struct IFRWorldSnapshot: Codable {
     let tacticalGeometry: ApproachVectorHint?
     let availableApproaches: [AvailableApproach]
     let nearbyFacilities: [FacilityFreq]
+    let depRunways: [String]
+    let dstRunways: [String]
     let depTaxiways: [String]
     let dstTaxiways: [String]
     let currentARTCC: ARTCCInfo
+    let estimatedMVA: SafeAltitudeEstimate?
+    let allowedActions: [AllowedATCAction]
     let activeFailures: [String]
     let triggerReason: String
+}
+
+/// Flight rules governing the active session (Spec 2.1 & 3.1).
+enum FlightRules: String, Codable, Equatable, CaseIterable, Identifiable {
+    case ifr = "IFR"
+    case vfr = "VFR"
+    case vfrFlightFollowing = "VFR Flight Following"
+
+    var id: String { rawValue }
+}
+
+/// Altitude restriction attached to an assigned altitude (Spec 2.1).
+enum AltitudeRestriction: String, Codable, Equatable {
+    case maintain
+    case atOrAbove
+    case atOrBelow
+    case maintainUntilEstablished
+    case climbVia
+    case descendVia
+}
+
+/// Active lateral clearance state (Spec 2.1).
+enum LateralNavigationMode: String, Codable, Equatable {
+    case ownNavigation
+    case heading
+    case directFix
+    case approachCourse
+    case runwayHeading
+}
+
+/// Airspace entry permission state for Class B / C / D (Spec 2.1 & 3.2).
+enum AirspacePermission: String, Codable, Equatable {
+    case none
+    case remainOutside
+    case twoWayEstablished
+    case clearedClassBravo
 }
 
 enum HandoffState: String, Codable, Equatable {
@@ -250,12 +290,19 @@ enum HandoffState: String, Codable, Equatable {
     case complete
 }
 
+/// Single authoritative clearance state shared by online, offline, IFR, VFR, and Live 1 modes (Spec 2.1).
+typealias ClearanceState = ActiveIFRClearance
+
 struct ActiveIFRClearance: Codable, Equatable {
+    var flightRules: FlightRules = .ifr
     var clearanceLimit: String? = nil
     var route: String? = nil
     var assignedAltFt: Int? = nil
+    var altitudeRestriction: AltitudeRestriction? = nil
     var expectAltFt: Int? = nil
+    var lateralMode: LateralNavigationMode = .ownNavigation
     var assignedHdgMag: Int? = nil
+    var assignedSpeedKt: Int? = nil
     var assignedSquawk: Int? = nil
     var clearedDirectFix: String? = nil
     var clearedApproach: String? = nil
@@ -268,25 +315,44 @@ struct ActiveIFRClearance: Codable, Equatable {
     var expectNextFacilityName: String? = nil
     var pendingHandoff: FacilityHandoff? = nil
     var handoffState: HandoffState = .none
+    var radarContact: Bool = false
+    var airspacePermission: AirspacePermission = .none
     var isReleasedForTakeoff: Bool = false
+    var isLineUpAndWait: Bool = false
     var isClearedToLand: Bool = false
+    var landingClearanceKind: String? = nil
     var voidTimeUTC: String? = nil
 }
 
 struct ActiveClearanceDelta: Codable, Equatable {
-    var clearanceLimit: String?
-    var route: String?
-    var assignedAltFt: Int?
-    var expectAltFt: Int?
-    var assignedHdgMag: Int?
-    var assignedSquawk: Int?
-    var clearedDirectFix: String?
-    var clearedApproach: String?
-    var clearedRunway: String?
-    var holdInstruction: String?
-    var isReleasedForTakeoff: Bool?
-    var isClearedToLand: Bool?
-    var voidTimeUTC: String?
+    var flightRules: FlightRules? = nil
+    var clearanceLimit: String? = nil
+    var route: String? = nil
+    var assignedAltFt: Int? = nil
+    var altitudeRestriction: AltitudeRestriction? = nil
+    var expectAltFt: Int? = nil
+    var lateralMode: LateralNavigationMode? = nil
+    var assignedHdgMag: Int? = nil
+    var assignedSpeedKt: Int? = nil
+    var assignedSquawk: Int? = nil
+    var clearedDirectFix: String? = nil
+    var clearedApproach: String? = nil
+    var clearedRunway: String? = nil
+    var holdInstruction: String? = nil
+    var radarContact: Bool? = nil
+    var airspacePermission: AirspacePermission? = nil
+    var isReleasedForTakeoff: Bool? = nil
+    var isLineUpAndWait: Bool? = nil
+    var isClearedToLand: Bool? = nil
+    var landingClearanceKind: String? = nil
+    var voidTimeUTC: String? = nil
+    // Explicit clearing flags so new instructions can clear old ones (Spec 2.1)
+    var resumeOwnNavigation: Bool? = nil
+    var clearHeading: Bool? = nil
+    var clearSpeed: Bool? = nil
+    var clearApproach: Bool? = nil
+    var clearHold: Bool? = nil
+    var clearAltitudeRestriction: Bool? = nil
 }
 
 struct FacilityHandoff: Codable, Equatable {
@@ -431,7 +497,8 @@ actor GeminiATCClient {
         snapshot: IFRWorldSnapshot,
         pilotTransmission: String?,
         previousInteractionId: String?,
-        coachMode: RadioCoachMode
+        coachMode: RadioCoachMode,
+        rejectionReason: String? = nil
     ) async throws -> (response: GeminiATCResponse, interactionId: String?) {
         guard let apiKey = GeminiKeychain.loadAPIKey(), !apiKey.isEmpty else {
             throw ClientError.missingAPIKey
@@ -442,6 +509,18 @@ actor GeminiATCClient {
         let snapData = try encoder.encode(snapshot)
         let snapJSON = String(data: snapData, encoding: .utf8) ?? "{}"
 
+        let retryClause: String
+        if let reason = rejectionReason, !reason.isEmpty {
+            retryClause = """
+
+            PREVIOUS_REPLY_REJECTED_REASON:
+            \(reason)
+            Fix ALL issues above. Pick strictly from WORLD_SNAPSHOT_JSON.allowedActions using the exact values provided.
+            """
+        } else {
+            retryClause = ""
+        }
+
         let userPrompt: String
         if let pilotText = pilotTransmission, !pilotText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             userPrompt = """
@@ -449,18 +528,18 @@ actor GeminiATCClient {
             \(snapJSON)
 
             PILOT_TRANSMISSION (on \(String(format: "%.3f", Double(snapshot.radios.activeTxKhz) / 1000.0)) MHz, tuned to \(snapshot.radios.tunedStationName)):
-            "\(pilotText)"
+            "\(pilotText)"\(retryClause)
 
-            Respond strictly as the tuned FAA IFR controller using ONLY real frequencies, fixes, runways, and tactical geometry from WORLD_SNAPSHOT_JSON.
+            Select one legal action from WORLD_SNAPSHOT_JSON.allowedActions and phrase it crisply under FAA JO 7110.65BB. Do NOT compute headings, altitudes, or frequencies yourself—use ONLY the exact values from allowedActions and WORLD_SNAPSHOT_JSON.
             """
         } else {
             userPrompt = """
             WORLD_SNAPSHOT_JSON:
             \(snapJSON)
 
-            PROACTIVE_TRIGGER: \(snapshot.triggerReason)
+            PROACTIVE_TRIGGER: \(snapshot.triggerReason)\(retryClause)
 
-            Initiate the appropriate proactive FAA 7110.65 IFR controller callout (handoff, radar contact, vector turn, PTAC approach clearance, or compliance correction) based on WORLD_SNAPSHOT_JSON.
+            Select the matching action from WORLD_SNAPSHOT_JSON.allowedActions and issue the FAA 7110.65BB controller callout using ONLY exact values from allowedActions and WORLD_SNAPSHOT_JSON.
             """
         }
 
@@ -720,14 +799,21 @@ actor GeminiATCClient {
                     "assignedAltFt": ["type": "integer"],
                     "expectAltFt": ["type": "integer"],
                     "assignedHdgMag": ["type": "integer"],
+                    "assignedSpeedKt": ["type": "integer"],
                     "assignedSquawk": ["type": "integer"],
                     "clearedDirectFix": ["type": "string"],
                     "clearedApproach": ["type": "string"],
                     "clearedRunway": ["type": "string"],
                     "holdInstruction": ["type": "string"],
                     "isReleasedForTakeoff": ["type": "boolean"],
+                    "isLineUpAndWait": ["type": "boolean"],
                     "isClearedToLand": ["type": "boolean"],
                     "voidTimeUTC": ["type": "string"],
+                    "resumeOwnNavigation": ["type": "boolean"],
+                    "clearHeading": ["type": "boolean"],
+                    "clearSpeed": ["type": "boolean"],
+                    "clearApproach": ["type": "boolean"],
+                    "clearHold": ["type": "boolean"],
                 ]
             ],
             "handoff": [
@@ -907,6 +993,21 @@ final class GeminiLiveATCSession: ObservableObject {
     func endPTT() {
         guard isConnected else { return }
         Task { try? await sendEvent(["event_type": "input.audio.activity_end"]) }
+    }
+
+    func sendSilentContext(_ snapshotJSON: String) {
+        guard isConnected else { return }
+        Task {
+            try? await sendEvent([
+                "event_type": "input",
+                "mode": "queue",
+                "content": [[
+                    "type": "text",
+                    "text": "UPDATED_WORLD_SNAPSHOT:\n\(snapshotJSON)",
+                    "input_mode": "silent"
+                ]]
+            ])
+        }
     }
 
     func sendTextTurn(_ text: String, immediate: Bool = false) {

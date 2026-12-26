@@ -322,6 +322,8 @@ final class ATCEngine: ObservableObject {
     let ifrDirector = IFRControllerDirector()
     var aiLastAudioData: Data? = nil
     var freeFlightPCM16Buffer = Data()
+    var livePendingPCMChunks: [Data] = []
+    var livePendingDelta: ActiveClearanceDelta? = nil
     var lastFreeFlightATISAt: Date = .distantPast
     var freeFlightATISLoopCount: Int = 0
     var freeFlightATISConfirmed: Bool = false

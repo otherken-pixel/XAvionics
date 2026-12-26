@@ -252,6 +252,20 @@ extension ATCEngine {
         hasUnreadATC = false
 
         if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+            let snap = ifrDirector.buildSnapshot(
+                callsign: tailNumber, link: link, navigator: navigator,
+                book: book, triggerReason: "pilot_transmission"
+            )
+            // Apply the exact same frequency check & two-state handoffs before Live 1 PTT (Spec 2.5)
+            guard gateFrequencyForPilotTransmission(snapshot: snap, pilotText: nil) else {
+                finishMicStart(start)
+                return
+            }
+            if let snapJSON = try? String(data: JSONEncoder().encode(snap), encoding: .utf8) {
+                liveSession.sendSilentContext(snapJSON)
+            }
+            livePendingPCMChunks.removeAll(keepingCapacity: true)
+            livePendingDelta = nil
             liveSession.beginPTT()
         }
         Task { @MainActor in
@@ -298,7 +312,24 @@ extension ATCEngine {
         hasUnreadATC = false
 
         if aiPipelineMode == .liveRealtime && liveSession.isConnected {
+            let snap = ifrDirector.buildSnapshot(
+                callsign: tailNumber, link: link, navigator: navigator,
+                book: book, triggerReason: "pilot_transmission"
+            )
             appendLog(.pilot, station: currentTxBadge(), text: trimmed, badge: "LIVE")
+            guard gateFrequencyForPilotTransmission(snapshot: snap, pilotText: trimmed) else {
+                broadcastATCSync()
+                return
+            }
+            if let audit = ifrDirector.gradePendingReadback(pilotText: trimmed) {
+                lastReadbackEvaluation = (audit.matchedItems, audit.missedItems)
+                needsReadbackCorrection = audit.requiresCorrection
+            }
+            if let snapJSON = try? String(data: JSONEncoder().encode(snap), encoding: .utf8) {
+                liveSession.sendSilentContext(snapJSON)
+            }
+            livePendingPCMChunks.removeAll(keepingCapacity: true)
+            livePendingDelta = nil
             liveSession.sendTextTurn(trimmed, immediate: true)
             broadcastATCSync()
             return
@@ -391,58 +422,7 @@ extension ATCEngine {
 
         // Enforce real COM1/COM2 frequency tuning, CTAF silence, and two-state handoffs (Spec 1.3 & 1.5)
         if triggerReason == "pilot_transmission" {
-            let activeTx = snapshot.radios.activeTxKhz
-            if let low = pilotText?.lowercased(),
-               (low.contains("information ") || low.contains("with information") || low.contains("have information") || low.contains("atis")) {
-                freeFlightATISConfirmed = true
-            }
-
-            // 1. Check if pilot tuned the pending handoff frequency -> complete the handoff!
-            if ifrDirector.completeHandoffIfTuned(activeTxKhz: activeTx) {
-                activeIFRClearance = ifrDirector.clearance
-                // If handed off to CTAF (untowered arrival), do not answer as a controller (Spec 1.3)
-                if activeIFRClearance.activeFacilityRole == "ctaf" {
-                    let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
-                    aiStatusLine = "CTAF \(freqStr) · Advisory Only (No ATC)"
-                    refreshFreeFlightLiveChecks()
-                    broadcastATCSync()
-                    return
-                }
-            } else if let tunedFacility = snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 }) {
-                if tunedFacility.role == "atis" {
-                    let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
-                    frequencyWarning = "You are transmitting on ATIS (receive-only). Tune \(activeIFRClearance.activeFacilityName) on \(expectedStr) MHz to talk."
-                    aiStatusLine = "ATIS is receive-only · Tune \(expectedStr)"
-                    broadcastATCSync()
-                    return
-                }
-                // No controller answers on CTAF or UNICOM (Spec 1.3)
-                if tunedFacility.role == "ctaf" {
-                    let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
-                    aiStatusLine = "\(tunedFacility.name) (\(freqStr)) · CTAF/UNICOM (No ATC)"
-                    broadcastATCSync()
-                    return
-                }
-                // If pilot is transmitting on the OLD frequency while a handoff is issued (reading back the handoff),
-                // keep the pending handoff intact — a readback on the old frequency must NOT cancel the handoff (Spec 1.5)!
-                let onOldFreq = activeIFRClearance.activeFacilityFreqKhz > 0
-                    && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) < 6
-                if !onOldFreq {
-                    // Pilot intentionally tuned another real controller (e.g. Ground/Tower/Approach)
-                    ifrDirector.clearance.activeFacilityName = tunedFacility.name
-                    ifrDirector.clearance.activeFacilityFreqKhz = tunedFacility.frequencyKhz
-                    ifrDirector.clearance.activeFacilityRole = tunedFacility.role
-                    activeIFRClearance = ifrDirector.clearance
-                }
-            } else if activeIFRClearance.activeFacilityFreqKhz > 0 && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
-                let targetFreq = activeIFRClearance.pendingHandoff?.frequencyKhz ?? activeIFRClearance.activeFacilityFreqKhz
-                let targetName = activeIFRClearance.pendingHandoff?.stationName ?? activeIFRClearance.activeFacilityName
-                let expectedStr = String(format: "%.3f", Double(targetFreq) / 1000.0)
-                if coachMode != .checkride {
-                    frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(targetName) on \(expectedStr)."
-                }
-                aiStatusLine = "No reply (check frequency)"
-                broadcastATCSync()
+            guard gateFrequencyForPilotTransmission(snapshot: snapshot, pilotText: pilotText) else {
                 return
             }
         }
@@ -450,24 +430,21 @@ extension ATCEngine {
         let response: GeminiATCResponse
         if hasGeminiAPIKey {
             aiStatusLine = "\(activeIFRClearance.activeFacilityName) thinking..."
-            do {
+            response = await resolveValidatedControllerTurn(
+                snapshot: snapshot,
+                pilotText: pilotText,
+                session: session
+            ) { [geminiClient, ifrDirector, coachMode] snap, text, rejectionReason in
                 let (res, newId) = try await geminiClient.requestControllerTurn(
-                    snapshot: snapshot,
-                    pilotTransmission: pilotText,
+                    snapshot: snap,
+                    pilotTransmission: text,
                     previousInteractionId: ifrDirector.previousInteractionId,
-                    coachMode: coachMode
+                    coachMode: coachMode,
+                    rejectionReason: rejectionReason
                 )
-                guard session == aiSession else { return }
-                ifrDirector.previousInteractionId = newId ?? ifrDirector.previousInteractionId
-                aiUsingOfflineFallback = false
-                response = res
-            } catch {
-                guard session == aiSession else { return }
-                Log.ai.error("Controller turn failed: \(error.localizedDescription, privacy: .public)")
-                aiUsingOfflineFallback = true
-                frequencyWarning = "Gemini offline fallback: \(error.localizedDescription)"
-                response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+                return (res, newId)
             }
+            guard session == aiSession else { return }
         } else {
             aiUsingOfflineFallback = true
             response = ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
@@ -520,6 +497,112 @@ extension ATCEngine {
 
         // Speak via Gemini 3.8 TTS through VHF AM DSP (or AVSpeechSynthesizer offline)
         await synthesizeAndPlayControllerAudio(response, session: session)
+    }
+
+    /// Shared frequency gate & two-state handoff handler used by Precision IFR, Offline, and Live 1 (Spec 1.3, 1.5, 2.5).
+    /// Returns `true` if a controller may respond; `false` on ATIS, CTAF/UNICOM, or unmonitored frequency.
+    func gateFrequencyForPilotTransmission(snapshot: IFRWorldSnapshot, pilotText: String?) -> Bool {
+        let activeTx = snapshot.radios.activeTxKhz
+        if let low = pilotText?.lowercased(),
+           (low.contains("information ") || low.contains("with information") || low.contains("have information") || low.contains("atis")) {
+            freeFlightATISConfirmed = true
+        }
+
+        // 1. Completing a pending handoff when pilot tunes the new frequency
+        if ifrDirector.completeHandoffIfTuned(activeTxKhz: activeTx) {
+            activeIFRClearance = ifrDirector.clearance
+            if activeIFRClearance.activeFacilityRole == "ctaf" {
+                let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+                aiStatusLine = "CTAF \(freqStr) · Advisory Only (No ATC)"
+                refreshFreeFlightLiveChecks()
+                broadcastATCSync()
+                return false
+            }
+            return true
+        }
+
+        if let tunedFacility = snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 }) {
+            if tunedFacility.role == "atis" {
+                let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+                frequencyWarning = "You are transmitting on ATIS (receive-only). Tune \(activeIFRClearance.activeFacilityName) on \(expectedStr) MHz to talk."
+                aiStatusLine = "ATIS is receive-only · Tune \(expectedStr)"
+                broadcastATCSync()
+                return false
+            }
+            if tunedFacility.role == "ctaf" {
+                let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+                aiStatusLine = "\(tunedFacility.name) (\(freqStr)) · CTAF/UNICOM (No ATC)"
+                broadcastATCSync()
+                return false
+            }
+            // Keep pending handoff intact if pilot is reading back on the old frequency
+            let onOldFreq = activeIFRClearance.activeFacilityFreqKhz > 0
+                && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) < 6
+            if !onOldFreq {
+                ifrDirector.clearance.activeFacilityName = tunedFacility.name
+                ifrDirector.clearance.activeFacilityFreqKhz = tunedFacility.frequencyKhz
+                ifrDirector.clearance.activeFacilityRole = tunedFacility.role
+                activeIFRClearance = ifrDirector.clearance
+            }
+            return true
+        }
+
+        if activeIFRClearance.activeFacilityFreqKhz > 0 && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
+            let targetFreq = activeIFRClearance.pendingHandoff?.frequencyKhz ?? activeIFRClearance.activeFacilityFreqKhz
+            let targetName = activeIFRClearance.pendingHandoff?.stationName ?? activeIFRClearance.activeFacilityName
+            let expectedStr = String(format: "%.3f", Double(targetFreq) / 1000.0)
+            if coachMode != .checkride {
+                frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(targetName) on \(expectedStr)."
+            }
+            aiStatusLine = "No reply (check frequency)"
+            broadcastATCSync()
+            return false
+        }
+        return true
+    }
+
+    /// Runs `onlineResponder`, validates with `ATCReplyValidator`, retries ONCE with the rejection reason on failure,
+    /// logs every rejection, and falls back to the deterministic offline reply if still invalid (Spec 2.3).
+    func resolveValidatedControllerTurn(
+        snapshot: IFRWorldSnapshot,
+        pilotText: String?,
+        session: Int,
+        onlineResponder: @escaping (IFRWorldSnapshot, String?, String?) async throws -> (GeminiATCResponse, String?)
+    ) async -> GeminiATCResponse {
+        var lastRejectionReason: String? = nil
+        for attempt in 1...2 {
+            do {
+                let (candidate, newId) = try await onlineResponder(snapshot, pilotText, lastRejectionReason)
+                guard session == aiSession else { return candidate }
+                let check = ATCReplyValidator.validate(response: candidate, snapshot: snapshot)
+                if check.isValid {
+                    ifrDirector.previousInteractionId = newId ?? ifrDirector.previousInteractionId
+                    aiUsingOfflineFallback = false
+                    return candidate
+                }
+                let record = RejectedReplyRecord(
+                    timestamp: Date(),
+                    attempt: attempt,
+                    spokenText: candidate.spokenText,
+                    reasons: check.reasons
+                )
+                ifrDirector.recordRejection(record)
+                let joined = check.reasons.joined(separator: " ")
+                Log.ai.warning("ATC reply rejected (attempt \(attempt)): \(joined, privacy: .public)")
+                lastRejectionReason = joined
+            } catch {
+                guard session == aiSession else {
+                    return ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+                }
+                Log.ai.error("Controller turn failed: \(error.localizedDescription, privacy: .public)")
+                aiUsingOfflineFallback = true
+                frequencyWarning = "Gemini offline fallback: \(error.localizedDescription)"
+                return ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
+            }
+        }
+        // Retry also failed validation -> use safe deterministic offline wording (Spec 2.3)
+        aiUsingOfflineFallback = true
+        return ifrDirector.offlineFallbackResponse(snapshot: snapshot, pilotText: pilotText, coachMode: coachMode)
     }
 
     private func synthesizeAndPlayControllerAudio(_ response: GeminiATCResponse, session: Int) async {
@@ -596,20 +679,75 @@ extension ATCEngine {
         liveSession.onUserTranscript = { [weak self] text in
             guard let self, !text.isEmpty else { return }
             self.appendLog(.pilot, station: self.currentTxBadge(), text: text, badge: "LIVE")
+            if let audit = self.ifrDirector.gradePendingReadback(pilotText: text) {
+                self.lastReadbackEvaluation = (audit.matchedItems, audit.missedItems)
+                self.needsReadbackCorrection = audit.requiresCorrection
+            }
             self.broadcastATCSync()
+        }
+        liveSession.onAudioPCM24k = { [weak self] pcm in
+            // Buffer Live 1 audio until transcript passes ATCReplyValidator (Spec 2.5: checks finish before audio plays)
+            self?.livePendingPCMChunks.append(pcm)
+        }
+        liveSession.onClearanceUpdate = { [weak self] delta in
+            // Hold delta until validated with the final transcript
+            self?.livePendingDelta = delta
         }
         liveSession.onModelTranscript = { [weak self] text, isFinal in
             guard let self, isFinal, !text.isEmpty else { return }
-            self.appendLog(.atc, station: self.activeIFRClearance.activeFacilityName, text: text, badge: "LIVE 1")
-            self.broadcastATCSync()
-        }
-        liveSession.onAudioPCM24k = { pcm in
-            CockpitAudio.shared.enqueueLiveRadioPCM(pcm, distanceFactor: 0.10)
-        }
-        liveSession.onClearanceUpdate = { [weak self] delta in
-            guard let self else { return }
-            self.ifrDirector.applyClearanceDelta(delta)
-            self.activeIFRClearance = self.ifrDirector.clearance
+            let currentSnap = self.ifrDirector.buildSnapshot(
+                callsign: self.tailNumber, link: self.link, navigator: self.navigator,
+                book: self.book, triggerReason: "live_validation"
+            )
+            let candidate = GeminiATCResponse(
+                shouldRespond: true,
+                stationName: self.activeIFRClearance.activeFacilityName,
+                facilityRole: self.activeIFRClearance.activeFacilityRole,
+                spokenText: text,
+                clearanceSegments: [text],
+                numbersSummary: nil,
+                maskInTranscript: self.livePendingDelta != nil,
+                updatedClearance: self.livePendingDelta,
+                handoff: nil,
+                readbackAudit: nil,
+                pilotSuggestion: nil
+            )
+            let check = ATCReplyValidator.validate(response: candidate, snapshot: currentSnap)
+            let bufferedAudio = self.livePendingPCMChunks
+            self.livePendingPCMChunks.removeAll(keepingCapacity: true)
+            self.livePendingDelta = nil
+
+            if check.isValid {
+                self.ifrDirector.apply(candidate)
+                self.activeIFRClearance = self.ifrDirector.clearance
+                self.appendLog(
+                    .atc,
+                    station: candidate.stationName,
+                    text: text,
+                    badge: "LIVE 1",
+                    isMasked: self.copyByEarEnabled && candidate.maskInTranscript
+                )
+                for chunk in bufferedAudio {
+                    CockpitAudio.shared.enqueueLiveRadioPCM(chunk, distanceFactor: 0.10)
+                }
+            } else {
+                // Rejected Live 1 reply: drop buffered audio, log rejection, speak deterministic offline reply
+                self.ifrDirector.recordRejection(RejectedReplyRecord(
+                    timestamp: Date(), attempt: 1, spokenText: text, reasons: check.reasons
+                ))
+                Log.ai.warning("Live 1 reply rejected: \(check.reasons.joined(separator: " "), privacy: .public)")
+                let safe = self.ifrDirector.offlineFallbackResponse(snapshot: currentSnap, pilotText: nil, coachMode: self.coachMode)
+                self.ifrDirector.apply(safe)
+                self.activeIFRClearance = self.ifrDirector.clearance
+                self.appendLog(
+                    .atc,
+                    station: safe.stationName,
+                    text: safe.spokenText,
+                    badge: "OFFLINE",
+                    isMasked: self.copyByEarEnabled && safe.maskInTranscript
+                )
+                self.speakFreeFlightText(safe.spokenText, facilityRole: safe.facilityRole, slower: false)
+            }
             self.refreshFreeFlightLiveChecks()
             self.broadcastATCSync()
         }
