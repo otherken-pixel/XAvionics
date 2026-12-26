@@ -714,7 +714,8 @@ private struct DockedTrainerTopBar: View {
         if atc.atcMode == .freeFlightAI {
             if atc.isListeningMic { return "TX" }
             if atc.filedIFRFlight != nil {
-                return String(format: "AI %.2f", Double(atc.activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+                let khz = atc.activeIFRClearance.pendingHandoff?.frequencyKhz ?? atc.activeIFRClearance.activeFacilityFreqKhz
+                return khz > 0 ? String(format: "AI %.2f", Double(khz) / 1000.0) : "AI IFR"
             }
             return "AI IFR"
         }

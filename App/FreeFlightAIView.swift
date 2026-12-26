@@ -311,16 +311,18 @@ struct FreeFlightAIView: View {
 
     private func activeClearanceCard(_ flight: FiledIFRFlight) -> some View {
         let c = atc.activeIFRClearance
-        let freqStr = String(format: "%.3f", Double(c.activeFacilityFreqKhz) / 1000.0)
+        let targetFreqKhz = (c.handoffState == .issued ? c.pendingHandoff?.frequencyKhz : nil) ?? c.activeFacilityFreqKhz
+        let targetName = (c.handoffState == .issued ? c.pendingHandoff?.stationName : nil) ?? c.activeFacilityName
+        let freqStr = targetFreqKhz > 0 ? String(format: "%.3f", Double(targetFreqKhz) / 1000.0) : "---"
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(flight.routeBadge)
                     .font(.caption.bold().monospaced())
                     .foregroundStyle(.cyan)
                 Spacer()
-                if atc.coachMode == .guided {
+                if atc.coachMode == .guided && targetFreqKhz > 0 {
                     Button("Tune \(freqStr)") {
-                        link.set(.com1Active, to: Double(c.activeFacilityFreqKhz))
+                        link.set(.com1Active, to: Double(targetFreqKhz))
                         link.set(.micSelect, to: 6)
                         link.set(.listenCom1, to: 1)
                         CockpitHaptics.softkeyTap()
@@ -346,7 +348,7 @@ struct FreeFlightAIView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    clearancePill(label: c.activeFacilityName, value: freqStr, color: .cyan)
+                    clearancePill(label: targetName.isEmpty ? "ATC" : targetName, value: freqStr, color: c.handoffState == .issued ? .orange : .cyan)
                     if let alt = c.assignedAltFt {
                         clearancePill(label: "ALT", value: "\(alt)", color: .green)
                     }

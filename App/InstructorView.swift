@@ -281,7 +281,7 @@ struct InstructorView: View {
             }
             HStack(spacing: 16) {
                 metric("Steps", "\(m.stepsCompleted)/\(m.totalSteps)")
-                metric("Readback", "\(m.readbackScorePct)%")
+                metric("Readback", m.readbackScorePct.map { "\($0)%" } ?? "Not graded")
                 metric("Freq Errors", "\(m.wrongFreqAttempts)")
             }
             ForEach(m.highlights, id: \.self) { note in

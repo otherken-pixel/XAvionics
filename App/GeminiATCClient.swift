@@ -99,14 +99,14 @@ enum GeminiKeychain {
 
 enum GeminiATCPipelineMode: String, CaseIterable, Identifiable, Codable {
     case structured = "Precision IFR (Transcribe + Helium + TTS)"
-    case liveRealtime = "Ultra-Low Latency (Gemini Live 1)"
+    case liveRealtime = "Gemini Live 1 (Experimental)"
 
     var id: String { rawValue }
 
     var shortLabel: String {
         switch self {
         case .structured: return "Precision IFR"
-        case .liveRealtime: return "Live 1 (Fast)"
+        case .liveRealtime: return "Live 1 (Experimental)"
         }
     }
 }
@@ -167,8 +167,8 @@ struct IFRWorldSnapshot: Codable {
         let dstMetar: String?
         let depAtisLetter: String
         let dstAtisLetter: String
-        let activeDepRunway: String
-        let activeDstRunway: String
+        let activeDepRunway: String?
+        let activeDstRunway: String?
         let windDirMag: Int
         let windSpeedKt: Int
         let altimeterInHg: Double
@@ -180,7 +180,7 @@ struct IFRWorldSnapshot: Codable {
         }
     }
 
-    struct ApproachVectorHint: Codable {
+    struct ApproachVectorHint: Codable, Equatable {
         let approachName: String
         let runway: String
         let fafIdent: String
@@ -191,6 +191,13 @@ struct IFRWorldSnapshot: Codable {
         let minSafeAltFt: Int
         let isLocalizer: Bool
         let suggestedPTAC: String
+        let canIssueApproachClearance: Bool
+        let needsResequence: Bool
+        let crossTrackNm: Double
+        let alongTrackToFafNm: Double
+        let approachGateFromFafNm: Double
+        let interceptAngleDeg: Int
+        let runwayMismatchWarning: String?
     }
 
     struct AvailableApproach: Codable {
@@ -237,6 +244,12 @@ struct IFRWorldSnapshot: Codable {
     let triggerReason: String
 }
 
+enum HandoffState: String, Codable, Equatable {
+    case none
+    case issued
+    case complete
+}
+
 struct ActiveIFRClearance: Codable, Equatable {
     var clearanceLimit: String? = nil
     var route: String? = nil
@@ -248,11 +261,13 @@ struct ActiveIFRClearance: Codable, Equatable {
     var clearedApproach: String? = nil
     var clearedRunway: String? = nil
     var holdInstruction: String? = nil
-    var activeFacilityName: String = "Clearance"
+    var activeFacilityName: String = ""
     var activeFacilityRole: String = "clearance"
-    var activeFacilityFreqKhz: Int = 121900
+    var activeFacilityFreqKhz: Int = 0
     var expectNextFreqKhz: Int? = nil
     var expectNextFacilityName: String? = nil
+    var pendingHandoff: FacilityHandoff? = nil
+    var handoffState: HandoffState = .none
     var isReleasedForTakeoff: Bool = false
     var isClearedToLand: Bool = false
     var voidTimeUTC: String? = nil
@@ -669,10 +684,10 @@ actor GeminiATCClient {
            - ATIS confirmation ("have Information Quebec", "with Alpha"): acknowledge the ATIS letter and immediately answer their request (or say "say request" if they only checked in).
            - Radio checks: reply crisply using shortCallsign (e.g. "<shortCallsign>, loud and clear").
            - IFR clearances: issue full CRAFT (Clearance limit, Route, Altitude + expect cruise in 10 minutes, Departure Frequency, Squawk) with clearanceSegments and maskInTranscript=true.
-           - Ground taxi: route using real taxiway designators from depTaxiways/dstTaxiways spoken phonetically (e.g., "Runway 20, taxi via Alpha, Bravo, hold short Runway 20").
-           - Arrival & Approach Assignment (CRITICAL): NEVER clear an IFR arrival merely "direct to the airport" in place of an instrument approach! When within 35 NM of destination, on arrival_approach_handoff, or when the pilot requests an approach, assign a real published approach from availableApproaches matching weather.activeDstRunway (prefer ILS when available/IMC or requested, otherwise RNAV). First hand off to Destination Approach if on Center/Departure and tell the pilot to expect the approach ("descend and maintain ..., expect vectors ILS Runway ... approach"); then when within ~15 NM of the FAF or on ptac_approach_clearance, issue a full FAA 7110.65 PTAC clearance using tacticalGeometry (Position, Turn/Heading, Altitude until established, Cleared approach) — or clear direct to a published transition/IAF from availableApproaches and cleared for the approach. Always set updatedClearance.clearedApproach and updatedClearance.clearedRunway when clearing an approach.
+           - Ground taxi: route using ONLY real taxiway designators from depTaxiways/dstTaxiways spoken phonetically (e.g., "Runway 20, taxi via Alpha, Bravo, hold short Runway 20"). If no taxiways are listed, say "taxi to runway <rwy>" without inventing a taxiway.
+           - Arrival & Approach Assignment (CRITICAL): NEVER clear an IFR arrival merely "direct to the airport" in place of an instrument approach! Always speak the runway that belongs to the approach itself (NEVER substitute wind runway, and NEVER repeat the runway twice—say "ILS runway 4 approach", never "ILS RWY 04 runway 04 approach"). If tacticalGeometry.runwayMismatchWarning is present, ask the pilot's intentions or offer an approach matching the active runway. NEVER issue an approach clearance when tacticalGeometry.canIssueApproachClearance is false or the aircraft is past the FAF/approach gate—vector for a downwind/re-sequence instead. For untowered destinations (no tower in nearbyFacilities), do NOT invent a tower frequency; issue FAA 7110.65BB 4-2-10 / 4-8-8: "report cancellation of IFR this frequency or with <facility>, change to advisory frequency approved."
            - En-route Center handoffs: use currentARTCC.name and currentARTCC.frequencyKhz.
-        4. Use crisp, realistic FAA radio phraseology. Pronounce digits individually for headings, frequencies, squawks, and runways.
+        4. Use crisp, realistic FAA radio phraseology (JO 7110.65BB 2-4-17). Pronounce digits individually for headings ("heading zero one zero"), frequencies ("one two zero point zero five"), squawks, and runways without leading zeros ("runway four").
         5. Verify mandatory pilot readbacks (altitude, heading, runway hold-short, clearance limit/route, squawk, frequency, approach clearance). If missed/misread, set readbackAudit.requiresCorrection=true and correct them.
         6. Never repeat the exact same clearance verbatim if the pilot already acknowledged it — advance the conversation naturally.
         7. If activeFailures is non-empty or the pilot declares unable/Pan-Pan/Mayday, adapt immediately (no-gyro vectors, ILS/VOR instead of RNAV, priority handling, nearest suitable airport).

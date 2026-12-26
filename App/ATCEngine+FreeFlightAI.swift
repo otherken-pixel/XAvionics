@@ -89,7 +89,9 @@ extension ATCEngine {
             hasGeminiAPIKey = (GeminiKeychain.loadAPIKey()?.isEmpty == false)
             aiUsingOfflineFallback = !hasGeminiAPIKey
 
-            let freqStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+            let freqStr = activeIFRClearance.activeFacilityFreqKhz > 0
+                ? String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+                : "Unavailable"
             let modeLabel = hasGeminiAPIKey ? "Gemini \(aiPipelineMode.shortLabel)" : "Offline IFR Fallback"
             aiStatusLine = "\(modeLabel) · \(activeIFRClearance.activeFacilityName) (\(freqStr))"
 
@@ -147,13 +149,20 @@ extension ATCEngine {
         _ = stopFreeFlightMicCapture()
         liveSession.disconnect()
         if let flight = filedIFRFlight {
-            let totalRB = max(1, ifrDirector.readbacksEvaluated)
-            let rbPct = ifrDirector.readbacksEvaluated == 0 ? 100 : Int((Double(ifrDirector.readbacksAccurate) / Double(totalRB) * 100).rounded())
+            let rbPct: Int? = ifrDirector.readbacksEvaluated == 0
+                ? nil
+                : Int((Double(ifrDirector.readbacksAccurate) / Double(ifrDirector.readbacksEvaluated) * 100).rounded())
             let devs = ifrDirector.altitudeDeviations + ifrDirector.headingDeviations + ifrDirector.squawkWarnings
             let grade: String
-            if rbPct >= 90 && devs == 0 { grade = "A (Checkride Ready)" }
-            else if rbPct >= 75 && devs <= 2 { grade = "B (Proficient IFR)" }
-            else { grade = "C (Review Readbacks & Vectors)" }
+            if let rbPct {
+                if rbPct >= 90 && devs == 0 { grade = "A (Checkride Ready)" }
+                else if rbPct >= 75 && devs <= 2 { grade = "B (Proficient IFR)" }
+                else { grade = "C (Review Readbacks & Vectors)" }
+            } else {
+                grade = devs == 0 ? "Completed (Not graded)" : "Review Compliance (\(devs) deviations)"
+            }
+            let rbHighlight = rbPct.map { "Readbacks verified: \(ifrDirector.readbacksAccurate)/\(ifrDirector.readbacksEvaluated) (\($0)%)" }
+                ?? "Readbacks: Not graded"
             let report = MissionDebriefReport(
                 scenarioTitle: "AI IFR · \(flight.routeBadge)",
                 route: flight.route.isEmpty ? "Direct" : flight.route,
@@ -169,7 +178,7 @@ extension ATCEngine {
                     "Altitude deviations: \(ifrDirector.altitudeDeviations)",
                     "Heading deviations: \(ifrDirector.headingDeviations)",
                     "Squawk/XPDR reminders: \(ifrDirector.squawkWarnings)",
-                    "Readbacks verified: \(ifrDirector.readbacksAccurate)/\(ifrDirector.readbacksEvaluated)"
+                    rbHighlight
                 ]
             )
             debriefReports.insert(report, at: 0)
@@ -380,14 +389,26 @@ extension ATCEngine {
             triggerReason: triggerReason
         )
 
-        // Enforce real COM1/COM2 frequency tuning & detect receive-only ATIS transmissions
+        // Enforce real COM1/COM2 frequency tuning, CTAF silence, and two-state handoffs (Spec 1.3 & 1.5)
         if triggerReason == "pilot_transmission" {
             let activeTx = snapshot.radios.activeTxKhz
             if let low = pilotText?.lowercased(),
                (low.contains("information ") || low.contains("with information") || low.contains("have information") || low.contains("atis")) {
                 freeFlightATISConfirmed = true
             }
-            if let tunedFacility = snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 }) {
+
+            // 1. Check if pilot tuned the pending handoff frequency -> complete the handoff!
+            if ifrDirector.completeHandoffIfTuned(activeTxKhz: activeTx) {
+                activeIFRClearance = ifrDirector.clearance
+                // If handed off to CTAF (untowered arrival), do not answer as a controller (Spec 1.3)
+                if activeIFRClearance.activeFacilityRole == "ctaf" {
+                    let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+                    aiStatusLine = "CTAF \(freqStr) · Advisory Only (No ATC)"
+                    refreshFreeFlightLiveChecks()
+                    broadcastATCSync()
+                    return
+                }
+            } else if let tunedFacility = snapshot.nearbyFacilities.first(where: { abs($0.frequencyKhz - activeTx) < 6 }) {
                 if tunedFacility.role == "atis" {
                     let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
                     frequencyWarning = "You are transmitting on ATIS (receive-only). Tune \(activeIFRClearance.activeFacilityName) on \(expectedStr) MHz to talk."
@@ -395,17 +416,30 @@ extension ATCEngine {
                     broadcastATCSync()
                     return
                 }
-                // Pilot tuned another valid controller (e.g. Approach for VFR flight following or Ground/Tower) — adopt it!
-                if abs(tunedFacility.frequencyKhz - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
+                // No controller answers on CTAF or UNICOM (Spec 1.3)
+                if tunedFacility.role == "ctaf" {
+                    let freqStr = String(format: "%.3f", Double(activeTx) / 1000.0)
+                    aiStatusLine = "\(tunedFacility.name) (\(freqStr)) · CTAF/UNICOM (No ATC)"
+                    broadcastATCSync()
+                    return
+                }
+                // If pilot is transmitting on the OLD frequency while a handoff is issued (reading back the handoff),
+                // keep the pending handoff intact — a readback on the old frequency must NOT cancel the handoff (Spec 1.5)!
+                let onOldFreq = activeIFRClearance.activeFacilityFreqKhz > 0
+                    && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) < 6
+                if !onOldFreq {
+                    // Pilot intentionally tuned another real controller (e.g. Ground/Tower/Approach)
                     ifrDirector.clearance.activeFacilityName = tunedFacility.name
                     ifrDirector.clearance.activeFacilityFreqKhz = tunedFacility.frequencyKhz
                     ifrDirector.clearance.activeFacilityRole = tunedFacility.role
                     activeIFRClearance = ifrDirector.clearance
                 }
-            } else if abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
-                let expectedStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
+            } else if activeIFRClearance.activeFacilityFreqKhz > 0 && abs(activeTx - activeIFRClearance.activeFacilityFreqKhz) >= 6 {
+                let targetFreq = activeIFRClearance.pendingHandoff?.frequencyKhz ?? activeIFRClearance.activeFacilityFreqKhz
+                let targetName = activeIFRClearance.pendingHandoff?.stationName ?? activeIFRClearance.activeFacilityName
+                let expectedStr = String(format: "%.3f", Double(targetFreq) / 1000.0)
                 if coachMode != .checkride {
-                    frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(activeIFRClearance.activeFacilityName) on \(expectedStr)."
+                    frequencyWarning = "No response on \(String(format: "%.3f", Double(activeTx) / 1000.0)) — tune \(targetName) on \(expectedStr)."
                 }
                 aiStatusLine = "No reply (check frequency)"
                 broadcastATCSync()
@@ -475,8 +509,12 @@ extension ATCEngine {
             simulator?.isPaused = true
         }
 
-        let freqStr = String(format: "%.3f", Double(activeIFRClearance.activeFacilityFreqKhz) / 1000.0)
-        aiStatusLine = "\(activeIFRClearance.activeFacilityName) · \(freqStr)"
+        let displayFreq = activeIFRClearance.pendingHandoff?.frequencyKhz ?? activeIFRClearance.activeFacilityFreqKhz
+        let displayName = activeIFRClearance.pendingHandoff?.stationName ?? activeIFRClearance.activeFacilityName
+        let freqStr = displayFreq > 0 ? String(format: "%.3f", Double(displayFreq) / 1000.0) : "---"
+        aiStatusLine = activeIFRClearance.handoffState == .issued
+            ? "Switch → \(displayName) · \(freqStr)"
+            : "\(displayName) · \(freqStr)"
         refreshFreeFlightLiveChecks()
         broadcastATCSync()
 
@@ -657,7 +695,9 @@ extension ATCEngine {
         let session = aiSession
         let trafficCount = link?.traffic.count ?? 0
         let station = activeIFRClearance.activeFacilityName
-        let rwy = activeIFRClearance.clearedRunway ?? "20"
+        let rwy = activeIFRClearance.clearedRunway
+            ?? ifrDirector.runway(at: flight.destination, weather: ifrDirector.weather(at: flight.destination, values: link?.values ?? [:], variation: navigator?.variation ?? 0), book: book)
+            ?? ""
 
         var line: String? = nil
         if hasGeminiAPIKey && !aiUsingOfflineFallback {
@@ -697,7 +737,7 @@ extension ATCEngine {
             "Delta 1482, contact Center on 132.97, good day.",
             "Bonanza 714 Kilo Bravo, traffic 11 o'clock, 4 miles, opposite direction, 6,500, Cirrus.",
             "Citation 525 Lima Juliet, cleared direct \(airport), maintain 4,000 until established.",
-            "American 2041, reduce speed to 180 knots, expect runway \(runway).",
+            runway.isEmpty ? "American 2041, reduce speed to 180 knots." : "American 2041, reduce speed to 180 knots, expect runway \(ReadbackItem.displayRunway(runway)).",
             "Piper 819 Echo Golf, altimeter 29.92, climb and maintain 7,000."
         ]
         return samples.randomElement() ?? samples[0]

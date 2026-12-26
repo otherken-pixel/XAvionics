@@ -135,7 +135,8 @@ struct MissionDebriefReport: Identifiable {
     let stepsCompleted: Int
     let totalSteps: Int
     let wrongFreqAttempts: Int
-    let readbackScorePct: Int
+    /// `nil` when no readbacks were graded during the flight ("Not graded", Spec 1.6).
+    let readbackScorePct: Int?
     let cockpitChecksPassed: Int
     let cockpitChecksTotal: Int
     let grade: String
@@ -480,9 +481,9 @@ final class ATCEngine: ObservableObject {
         steps = buildSteps(for: scenario)
         currentStepIndex = initialStepIndex(for: startPoint, in: steps)
 
-        let firstFreq = currentStep?.frequencyKhz ?? depAtisKhz ?? lookupFreq(airport: scenario.departure, codes: ["UNICOM", "CLNC", "GND"]) ?? 123050
+        let firstFreq = currentStep?.frequencyKhz ?? depAtisKhz ?? lookupFreq(airport: scenario.departure, codes: ["UNICOM", "CLNC", "GND"]) ?? 0
         let nextFreq = steps.indices.contains(currentStepIndex + 1) ? steps[currentStepIndex + 1].frequencyKhz
-            : (lookupFreq(airport: scenario.departure, codes: ["CLNC", "GND", "TWR", "APP", "UNICOM"], excluding: firstFreq) ?? 121900)
+            : (lookupFreq(airport: scenario.departure, codes: ["CLNC", "GND", "TWR", "APP", "UNICOM"], excluding: firstFreq) ?? firstFreq)
 
         simulator?.configureFlight(
             departure: scenario.departure,
@@ -1061,11 +1062,13 @@ final class ATCEngine: ObservableObject {
         case .enrouteHold(let fix, let radial, let rightTurns, let efc):
             eventTriggered = true
             hasUnreadATC = true
-            let dir = rightTurns ? "right" : "left"
+            let cardinal = Self.cardinalDirection(forRadial: radial)
+            let turnClause = rightTurns ? "" : ", left turns"
+            let efcTime = Self.utcClockTime(minutesFromNow: efc)
             let segs = [
-                "\(spokenCallsign), expect holding at \(fix).",
-                "Hold on the \(radial) radial, \(dir) turns, 1 minute legs.",
-                "Maintain \(Int(scenario.cruiseAltitudeFt)), expect further clearance in \(efc) minutes."
+                "\(spokenCallsign), expect holding \(cardinal) of \(fix),",
+                "on the \(String(format: "%03d", radial)) radial\(turnClause), 1 minute legs.",
+                "Maintain \(Int(scenario.cruiseAltitudeFt)), expect further clearance at \(efcTime) Zulu."
             ]
             appendLog(.atc, station: "CENTER", text: segs.joined(separator: " "), badge: "HOLD", isMasked: copyByEarEnabled, stepID: "enroute-hold")
             CockpitAudio.shared.speakRadioSegments(segs, pitch: 1.05, rate: controllerPace.speechRate, pauseSeconds: controllerPace.segmentPauseSeconds)
@@ -1235,7 +1238,7 @@ final class ATCEngine: ObservableObject {
                 return r.khz
             }
         }
-        return radios.first(where: { $0.isVhfCom && $0.khz != excluding })?.khz
+        return nil
     }
 
     func appendLog(_ speaker: RadioTranscriptEntry.Speaker, station: String, text: String, badge: String?, isMasked: Bool = false, stepID: String? = nil) {
@@ -1245,6 +1248,22 @@ final class ATCEngine: ObservableObject {
 
     static func fmt(_ khz: Int) -> String {
         String(format: "%.3f", Double(khz) / 1000.0)
+    }
+
+    /// Cardinal/intercardinal holding direction matching a radial from a fix (FAA JO 7110.65BB 4-6-4).
+    nonisolated static func cardinalDirection(forRadial radial: Int) -> String {
+        let deg = ((radial % 360) + 360) % 360
+        let dirs = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"]
+        let idx = Int(((Double(deg) + 22.5) / 45.0).rounded(.down)) % 8
+        return dirs[idx]
+    }
+
+    /// UTC clock time formatted as HHmm (e.g. "1830") for FAA 7110.65BB 4-6-1 EFC / 4-3-4 void times.
+    nonisolated static func utcClockTime(minutesFromNow minutes: Int, now: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HHmm"
+        fmt.timeZone = TimeZone(identifier: "UTC")
+        return fmt.string(from: now.addingTimeInterval(Double(minutes) * 60.0))
     }
 
     nonisolated static func phoneticCallsign(_ tail: String, aircraftType: String? = nil) -> String {
