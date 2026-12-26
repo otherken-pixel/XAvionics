@@ -216,6 +216,53 @@ final class FirstTimeSetupTests: XCTestCase {
         XCTAssertFalse(FirstTimeSetupStore.allowsLocalNetwork())
     }
 
+    func testRerunClearsPreviousScanTimeout() {
+        let setup = FirstTimeSetupController()
+        setup.presentIfNeeded(device: .iPad)
+        setup.noteScanStarted()
+        setup.scanStartedAt = Date().addingTimeInterval(-(FirstTimeSetupStore.discoveryTimeout + 1))
+        XCTAssertTrue(setup.scanTimedOut)
+        setup.finish()
+        XCTAssertNil(setup.scanStartedAt)
+        XCTAssertFalse(setup.scanTimedOut)
+
+        setup.noteScanStarted()
+        setup.scanStartedAt = Date().addingTimeInterval(-(FirstTimeSetupStore.discoveryTimeout + 1))
+        setup.presentFullAssistant(device: .iPad)
+        XCTAssertNil(setup.scanStartedAt)
+        XCTAssertFalse(setup.scanTimedOut)
+        XCTAssertFalse(setup.isScanning)
+    }
+
+    func testRestartedScanGetsANewGeneration() {
+        let setup = FirstTimeSetupController()
+        setup.noteScanStarted()
+        let first = setup.nextScanGeneration()
+        setup.noteScanRestartedAfterInterruption()
+        XCTAssertTrue(setup.isScanning)
+        XCTAssertNotEqual(setup.scanGeneration, first)
+        XCTAssertNotNil(setup.scanStartedAt)
+    }
+
+    func testConnectionOnlyDismissRestoresInterruptedLiveSession() {
+        let setup = FirstTimeSetupController()
+        setup.presentConnectionStep()
+        setup.restoreLiveAfterConnectionOnly = true
+        XCTAssertTrue(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
+        setup.choseCompanionPairing = true
+        XCTAssertFalse(setup.shouldRestoreLiveAfterConnectionOnlyDismiss())
+    }
+
+    func testLeavingCompanionForSetupUsesSoloRole() {
+        UserDefaults.standard.set(PanelSync.Role.companion.rawValue, forKey: "panelSyncRole")
+        let sync = PanelSync()
+        XCTAssertEqual(sync.role, .companion)
+        sync.leaveCompanionForLocalSetup()
+        XCTAssertEqual(sync.role, .solo)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "panelSyncRole"), PanelSync.Role.solo.rawValue)
+        UserDefaults.standard.set(PanelSync.Role.solo.rawValue, forKey: "panelSyncRole")
+    }
+
     func testSceneActivationPreservesScanAndLiveSession() {
         XCTAssertTrue(
             FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(

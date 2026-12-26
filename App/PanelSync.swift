@@ -209,6 +209,12 @@ final class PanelSync: ObservableObject {
         if role == .master { restart() }
     }
 
+    /// Setup rerun must use local Bench / Connect sockets, so a saved Companion role is dropped until Pair or a skip-restore.
+    func leaveCompanionForLocalSetup() {
+        guard role == .companion else { return }
+        role = .solo
+    }
+
     func start(navigator: Navigator, link: XPlaneLink? = nil, atc: ATCEngine? = nil) {
         self.navigator = navigator
         if let link { self.link = link }

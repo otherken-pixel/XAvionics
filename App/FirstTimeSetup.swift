@@ -272,6 +272,8 @@ final class FirstTimeSetupController: ObservableObject {
     @Published var scanGeneration = 0
     /// Connection-only Scan temporarily leaves Bench Mode; restore it if the card is dismissed without connecting.
     var restoreBenchAfterConnectionOnlyScan = false
+    /// Connection-only card opened over a live X-Plane session; restore that session if the card is dismissed without a new choice.
+    var restoreLiveAfterConnectionOnly = false
     private var didSeedPresentation = false
     private(set) var activeDevice: DeviceClass = .iPad
     private var pausedTrainerForReduceMotion = false
@@ -314,6 +316,7 @@ final class FirstTimeSetupController: ObservableObject {
         choseLiveConnection = false
         choseCompanionPairing = false
         restoreBenchAfterConnectionOnlyScan = false
+        restoreLiveAfterConnectionOnly = false
     }
 
     /// A fresh Scan must not inherit an earlier Connect or Pair from this card.
@@ -329,12 +332,20 @@ final class FirstTimeSetupController: ObservableObject {
         isScanning = false
     }
 
+    /// Backgrounding stopped discovery; give the restarted scan a new generation and a full timeout window.
+    func noteScanRestartedAfterInterruption() {
+        isScanning = true
+        scanStartedAt = Date()
+        scanGeneration += 1
+    }
+
     func noteLiveConnectionChosen() {
         choseLiveConnection = true
         choseCompanionPairing = false
         choseBench = false
         isScanning = false
         restoreBenchAfterConnectionOnlyScan = false
+        restoreLiveAfterConnectionOnly = false
     }
 
     /// Remember Bench Mode across repeated connection-only scans until the card is dismissed or a live choice is made.
@@ -349,6 +360,14 @@ final class FirstTimeSetupController: ObservableObject {
         restoreBenchAfterConnectionOnlyScan && !choseLiveConnection && !choseCompanionPairing
     }
 
+    func shouldRestoreLiveAfterConnectionOnlyDismiss() -> Bool {
+        restoreLiveAfterConnectionOnly
+            && !restoreBenchAfterConnectionOnlyScan
+            && !choseLiveConnection
+            && !choseCompanionPairing
+            && !choseBench
+    }
+
     func presentFullAssistant(device: DeviceClass) {
         FirstTimeSetupStore.resetForRerun()
         connectionOnly = false
@@ -356,6 +375,8 @@ final class FirstTimeSetupController: ObservableObject {
         choseBench = false
         choseLiveConnection = false
         choseCompanionPairing = false
+        isScanning = false
+        scanStartedAt = nil
         showAISetup = false
         didSeedPresentation = true
         activeDevice = device
@@ -418,6 +439,7 @@ final class FirstTimeSetupController: ObservableObject {
         isPresenting = false
         connectionOnly = false
         isScanning = false
+        scanStartedAt = nil
         showAISetup = false
         didSeedPresentation = false
     }
@@ -426,6 +448,7 @@ final class FirstTimeSetupController: ObservableObject {
         isPresenting = false
         connectionOnly = false
         isScanning = false
+        scanStartedAt = nil
         step = .connect
     }
 

@@ -20,6 +20,8 @@ final class Cockpit: ObservableObject {
     nonisolated(unsafe) private var tick: Timer?
     private var didStartFMSBridge = false
     private var didStartPanelSync = false
+    private var panelSyncRoleSuspendedForSetup: PanelSync.Role?
+    private var setupScanTimeoutTask: Task<Void, Never>?
 
     deinit {
         tick?.invalidate()
@@ -93,6 +95,8 @@ final class Cockpit: ObservableObject {
     }
 
     func stopLocalNetworkServicesForSetupRerun() {
+        panelSyncRoleSuspendedForSetup = panelSync.role
+        panelSync.leaveCompanionForLocalSetup()
         panelSync.stop()
         fmsBridge.stop()
         didStartPanelSync = false
@@ -107,6 +111,15 @@ final class Cockpit: ObservableObject {
         link.onCompanionSetESPInterrupted = nil
         link.onCompanionToggleVFR = nil
         link.stop()
+    }
+
+    /// If setup is skipped after a companion rerun, restore the previous Companion role.
+    /// Bench, Connect, and Pair keep the role chosen in the assistant.
+    func restorePanelSyncRoleAfterSetupIfNeeded() {
+        defer { panelSyncRoleSuspendedForSetup = nil }
+        guard panelSyncRoleSuspendedForSetup == .companion else { return }
+        guard !setup.choseBench, !setup.choseLiveConnection, !setup.choseCompanionPairing else { return }
+        panelSync.role = .companion
     }
 
     func resumeLink(host: String) {
@@ -141,9 +154,24 @@ final class Cockpit: ObservableObject {
             }
             if setup.isScanning {
                 if !link.isBeaconListening {
+                    setup.noteScanRestartedAfterInterruption()
                     link.beginUserDiscovery(host: setup.manualHost)
+                    armSetupScanTimeout()
                 }
                 return
+            }
+            if setup.connectionOnly {
+                if setup.restoreBenchAfterConnectionOnlyScan || setup.choseBench {
+                    if !link.isBench { link.startBenchPreview() }
+                    return
+                }
+                if setup.restoreLiveAfterConnectionOnly {
+                    let saved = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !saved.isEmpty {
+                        link.resume(host: saved)
+                    }
+                    return
+                }
             }
             if !setup.choseBench,
                !link.isBeaconListening,
@@ -153,6 +181,24 @@ final class Cockpit: ObservableObject {
             }
         }
         link.resume(host: host)
+    }
+
+    /// One timeout for the current scan generation, including a scan restarted after backgrounding.
+    func armSetupScanTimeout() {
+        setupScanTimeoutTask?.cancel()
+        let generation = setup.scanGeneration
+        setupScanTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(FirstTimeSetupStore.discoveryTimeout * 1_000_000_000))
+            guard !Task.isCancelled, setup.scanGeneration == generation else { return }
+            setup.noteScanTimedOut()
+            setup.objectWillChange.send()
+            guard setup.isPresenting else { return }
+            guard !setup.choseLiveConnection, !setup.choseCompanionPairing else { return }
+            guard link.session.discoveredHost == nil, !link.isLive || link.isBench else { return }
+            if !link.isBench {
+                link.startBenchPreview()
+            }
+        }
     }
 }
 

@@ -272,7 +272,7 @@ struct RootView: View {
                             onOpenScenarios: { showScenarios = true },
                             onOpenInstructor: { showInstructor = true },
                             onOpenSettings: { showSettings = true },
-                            onOpenConnection: { setup.presentConnectionStep() },
+                            onOpenConnection: { openConnectionSetup() },
                             onCollapseBar: { withAnimation(.easeInOut(duration: 0.18)) { trainerBarCollapsed = true } },
                             onOpenWindow: { openWindow(value: $0) }
                         )
@@ -355,7 +355,7 @@ struct RootView: View {
                 if !dockedTrainerBar {
                     HStack(spacing: 4) {
                         CockpitStatusPill(status: CockpitConnectionStatus.from(isLive: session.isLive && !session.isBench, isBench: session.isBench)) {
-                            setup.presentConnectionStep()
+                            openConnectionSetup()
                             CockpitHaptics.softkeyTap()
                         }
                         if session.isBench && metrics.posture != .compactCover {
@@ -554,10 +554,18 @@ struct RootView: View {
             CockpitAudio.shared.setupMuted = presenting && !setup.connectionOnly && setup.step != .aiATC
             if !presenting, setup.shouldRestoreBenchAfterConnectionOnlyDismiss() {
                 _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
+                setup.restoreLiveAfterConnectionOnly = false
                 bench = true
                 navigator.release()
                 link.start(host: host)
+            } else if !presenting, setup.shouldRestoreLiveAfterConnectionOnlyDismiss() {
+                setup.restoreLiveAfterConnectionOnly = false
+                _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
+                bench = false
+                navigator.release()
+                cockpit.resumeLink(host: host)
             } else if !presenting {
+                setup.restoreLiveAfterConnectionOnly = false
                 _ = setup.consumeBenchRestoreAfterConnectionOnlyScan()
             }
         }
@@ -577,6 +585,12 @@ struct RootView: View {
         }
     }
 
+    private func openConnectionSetup() {
+        let wasLive = !bench && session.isLive && !session.isBench
+        setup.presentConnectionStep()
+        setup.restoreLiveAfterConnectionOnly = wasLive
+    }
+
     private func beginSetupScan() {
         FirstTimeSetupStore.unlockLocalNetwork()
         cockpit.startLocalNetworkServicesIfAllowed()
@@ -586,19 +600,13 @@ struct RootView: View {
         )
         bench = false
         setup.noteScanStarted()
-        let generation = setup.nextScanGeneration()
+        _ = setup.nextScanGeneration()
         if link.isBenchPreview || link.isBench {
             link.stop()
         }
         link.beginUserDiscovery(host: setup.manualHost)
+        cockpit.armSetupScanTimeout()
         CockpitHaptics.softkeyTap()
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(FirstTimeSetupStore.discoveryTimeout * 1_000_000_000))
-            guard setup.scanGeneration == generation else { return }
-            setup.noteScanTimedOut()
-            setup.objectWillChange.send()
-            restoreBenchPreviewIfNeeded()
-        }
     }
 
     private func connectFromSetup(_ rawHost: String) {
@@ -635,6 +643,7 @@ struct RootView: View {
         setup.choseCompanionPairing = false
         setup.isScanning = false
         setup.restoreBenchAfterConnectionOnlyScan = false
+        setup.restoreLiveAfterConnectionOnly = false
         bench = true
         navigator.release()
         link.start(host: host)
@@ -654,6 +663,7 @@ struct RootView: View {
         setup.choseLiveConnection = false
         setup.isScanning = false
         setup.restoreBenchAfterConnectionOnlyScan = false
+        setup.restoreLiveAfterConnectionOnly = false
         CockpitHaptics.modeEngage()
         if setup.connectionOnly {
             setup.dismissConnectionOnly()
@@ -696,6 +706,7 @@ struct RootView: View {
         setup.finish()
         CockpitAudio.shared.setupMuted = false
         cockpit.startLocalNetworkServicesIfAllowed()
+        cockpit.restorePanelSyncRoleAfterSetupIfNeeded()
         if !setup.choseBench && !link.isBench {
             cockpit.resumeLink(host: host)
         }
