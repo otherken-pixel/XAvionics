@@ -728,7 +728,7 @@ final class Phase3RealtimeTests: XCTestCase {
         XCTAssertTrue(atc.grokRealtimeSession.isConnected)
 
         let snap = atc.ifrDirector.buildSnapshot(callsign: "N224SR", link: link, navigator: nil, book: atc.book, triggerReason: "pilot_transmission")
-        atc.finishRealtimeControllerTurn(transcript: "\(snap.shortCallsign), Greer Approach, radar contact.")
+        atc.finishRealtimeControllerTurn(transcript: "\(snap.shortCallsign), Greer Approach, climb and maintain 6000.")
         XCTAssertTrue(atc.realtimeTurnAccepted)
 
         var invalid = ActiveClearanceDelta()
