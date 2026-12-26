@@ -4,7 +4,7 @@ import Foundation
 /// permanent entitlement; it expires after a few minutes or when the session ends.
 @MainActor
 final class DemoModeManager: ObservableObject {
-    static let sessionDuration: TimeInterval = 5 * 60
+    nonisolated static let sessionDuration: TimeInterval = 5 * 60
 
     @Published private(set) var activePanel: AvionicsPanelID?
     @Published private(set) var startedAt: Date?

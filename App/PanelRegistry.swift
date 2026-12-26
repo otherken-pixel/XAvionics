@@ -322,6 +322,7 @@ extension Screen {
     /// Existing picker labels stay on `rawValue` so the free SR22 suite looks unchanged.
     var pickerTitle: String { rawValue }
 
+    @MainActor
     func isAvailable(on device: DeviceClass, entitlements: EntitlementManager, demo: DemoModeManager) -> Bool {
         panelIDs.allSatisfy { id in
             PanelRegistry.isSupported(id, on: device)
@@ -344,6 +345,7 @@ extension CoverTab {
     /// Cover tabs keep their short labels; availability still comes from the registry.
     var pickerTitle: String { rawValue }
 
+    @MainActor
     func isAvailable(on device: DeviceClass, entitlements: EntitlementManager, demo: DemoModeManager) -> Bool {
         PanelRegistry.isSupported(panelID, on: device)
             && (entitlements.isUnlocked(panelID) || demo.isDemoActive(for: panelID))
@@ -351,6 +353,7 @@ extension CoverTab {
 }
 
 extension Screen {
+    @MainActor
     static func availableInstruments(
         on device: DeviceClass,
         entitlements: EntitlementManager,
@@ -359,6 +362,7 @@ extension Screen {
         instruments.filter { $0.isAvailable(on: device, entitlements: entitlements, demo: demo) }
     }
 
+    @MainActor
     static func availableLayouts(
         on device: DeviceClass,
         entitlements: EntitlementManager,
