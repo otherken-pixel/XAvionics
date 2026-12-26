@@ -53,6 +53,7 @@ final class RealSimGearGFC500: ObservableObject {
     }
     @Published private(set) var isConnected = false
     @Published private(set) var statusText = "Not connected"
+    @Published private(set) var lastError: String?
     @Published private(set) var deviceBanner = ""
     @Published private(set) var lastRawToken = "Waiting for hardware…"
     @Published private(set) var customBindings: [GFCAction: String] = [:]
@@ -121,6 +122,7 @@ final class RealSimGearGFC500: ObservableObject {
         let handle = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard handle >= 0 else {
             let err = String(cString: strerror(errno))
+            lastError = err
             statusText = "Cannot open \(URL(fileURLWithPath: path).lastPathComponent): \(err)"
             return
         }
@@ -137,6 +139,7 @@ final class RealSimGearGFC500: ObservableObject {
 
         fd = handle
         isConnected = true
+        lastError = nil
         lineBuffer = ""
         statusText = "Connected: \(URL(fileURLWithPath: path).lastPathComponent)"
 
@@ -167,14 +170,15 @@ final class RealSimGearGFC500: ObservableObject {
         }
     }
 
-    func disconnect() {
+    func disconnect(error: String? = nil) {
         readSource?.cancel()
         readSource = nil
         fd = -1
         isConnected = false
         deviceBanner = ""
         lastLEDKey = ""
-        statusText = enabled ? "Disconnected" : "Disabled"
+        lastError = error
+        statusText = error ?? (enabled ? "Disconnected" : "Disabled")
     }
 
     func clearCustomBinding(for action: GFCAction) {
@@ -207,8 +211,10 @@ final class RealSimGearGFC500: ObservableObject {
                 disconnect()
                 break
             } else {
-                if errno != EAGAIN && errno != EWOULDBLOCK {
-                    disconnect()
+                let errCode = errno
+                if errCode != EAGAIN && errCode != EWOULDBLOCK {
+                    let msg = String(cString: strerror(errCode))
+                    disconnect(error: "Serial read error: \(msg)")
                 }
                 break
             }

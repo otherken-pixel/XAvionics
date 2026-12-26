@@ -5,7 +5,6 @@ import SwiftUI
 /// Assisted Touchdown, and 1-tap ForeFlight/EFB GDL90 Broadcast.
 struct SimControlsPopover: View {
     @EnvironmentObject private var simulator: FlightSimulator
-    @EnvironmentObject private var link: XPlaneLink
     @EnvironmentObject private var atc: ATCEngine
     @EnvironmentObject private var connext: ConnextBridge
 

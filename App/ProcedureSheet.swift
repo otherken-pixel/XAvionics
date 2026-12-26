@@ -44,7 +44,7 @@ extension GTNView {
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, minHeight: height)
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -54,7 +54,7 @@ extension GTNView {
             Text(title).font(.system(size: 19)).multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: 80)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
@@ -75,16 +75,16 @@ extension GTNView {
         procTransition = nil
         procRunway = nil
         procOpen = nil
+        refreshChosenAirport()
         show(.procedure(kind))
     }
 
-    private var chosenAirport: AirportProcedures? {
-        navigator.database.find(procIdent, near: navigator.position).first { $0.type == "A" }
+    func refreshChosenAirport() {
+        chosenAirport = navigator.database.find(procIdent, near: navigator.position).first { $0.type == "A" }
             .flatMap { navigator.database.procedures(for: $0) }
     }
 
     /// In the pilot guide's order: airport, procedure, transition, runway, load.
-    @ViewBuilder
     func procedurePage(_ kind: ProcedureKind) -> some View {
         let procedures = chosenAirport
         let vectors = "Vectors"
@@ -93,61 +93,65 @@ extension GTNView {
         } ?? []
         let runways = procedures.flatMap { found in procName.map { found.runwayChoices(kind, $0) } } ?? []
 
-        if let open = procOpen, let procedures {
-            let choices = open == .procedure ? procedures.names(kind) : open == .transition ? joins : runways
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
-                ForEach(choices, id: \.self) { choice in
-                    key(open == .procedure ? AirportProcedures.title(choice) : choice) {
-                        switch open {
-                        case .procedure:
-                            procName = choice
-                            procTransition = nil
-                            procRunway = nil
-                        case .transition: procTransition = choice
-                        case .runway: procRunway = choice
-                        }
-                        procOpen = nil
-                    }
-                }
-            }
-            if choices.isEmpty {
-                Text("None published").foregroundStyle(.gray)
-            }
-        } else {
-            let ready = procName != nil && (joins.isEmpty || procTransition != nil)
-                && (runways.isEmpty || procRunway != nil)
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    valueKey("Airport", procIdent.isEmpty ? nil : procIdent, height: 68) {
-                        show(.entry(.procedureAirport(kind)))
-                    }
-                    valueKey(kind.rawValue, procName.map { AirportProcedures.title($0) }, height: 68) {
-                        procOpen = .procedure
-                    }
-                }
-                HStack(spacing: 8) {
-                    valueKey("Transition", procTransition, height: 68) { procOpen = .transition }
-                        .disabled(joins.isEmpty)
-                        .opacity(joins.isEmpty ? 0.35 : 1)
-                    valueKey("Runway", procRunway, height: 68) { procOpen = .runway }
-                        .disabled(runways.isEmpty)
-                        .opacity(runways.isEmpty ? 0.35 : 1)
-                }
-                if procedures == nil {
-                    Text("No procedures for \(procIdent). Only US airports are included.").foregroundStyle(.gray)
-                }
-                HStack(spacing: 8) {
-                    key("Preview", enabled: ready) { show(.preview(kind)) }
-                    key("Load \(kind.rawValue)", enabled: ready) { loadProcedure(kind, activate: false) }
-                    if kind == .approach {
-                        key("Load Approach & Activate", enabled: ready && navigator.position != nil) {
-                            loadProcedure(kind, activate: true)
+        return Group {
+            if let open = procOpen, let procedures {
+                let choices = open == .procedure ? procedures.names(kind) : open == .transition ? joins : runways
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
+                    ForEach(choices, id: \.self) { choice in
+                        key(open == .procedure ? AirportProcedures.title(choice) : choice) {
+                            switch open {
+                            case .procedure:
+                                procName = choice
+                                procTransition = nil
+                                procRunway = nil
+                            case .transition: procTransition = choice
+                            case .runway: procRunway = choice
+                            }
+                            procOpen = nil
                         }
                     }
                 }
+                if choices.isEmpty {
+                    Text("None published").foregroundStyle(.gray)
+                }
+            } else {
+                let ready = procName != nil && (joins.isEmpty || procTransition != nil)
+                    && (runways.isEmpty || procRunway != nil)
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        valueKey("Airport", procIdent.isEmpty ? nil : procIdent, height: 68) {
+                            show(.entry(.procedureAirport(kind)))
+                        }
+                        valueKey(kind.rawValue, procName.map { AirportProcedures.title($0) }, height: 68) {
+                            procOpen = .procedure
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        valueKey("Transition", procTransition, height: 68) { procOpen = .transition }
+                            .disabled(joins.isEmpty)
+                            .opacity(joins.isEmpty ? 0.35 : 1)
+                        valueKey("Runway", procRunway, height: 68) { procOpen = .runway }
+                            .disabled(runways.isEmpty)
+                            .opacity(runways.isEmpty ? 0.35 : 1)
+                    }
+                    if procedures == nil {
+                        Text("No procedures for \(procIdent). Only US airports are included.").foregroundStyle(.gray)
+                    }
+                    HStack(spacing: 8) {
+                        key("Preview", enabled: ready) { show(.preview(kind)) }
+                        key("Load \(kind.rawValue)", enabled: ready) { loadProcedure(kind, activate: false) }
+                        if kind == .approach {
+                            key("Load Approach & Activate", enabled: ready && navigator.position != nil) {
+                                loadProcedure(kind, activate: true)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 6)
             }
-            .padding(.horizontal, 6)
         }
+        .onAppear { refreshChosenAirport() }
+        .onChange(of: procIdent) { _, _ in refreshChosenAirport() }
     }
 
     /// The fixes of the chosen procedure, before loading it.

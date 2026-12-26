@@ -117,7 +117,7 @@ extension GTNView {
                     }
                     .padding(8)
                     .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(magenta.opacity(0.7), lineWidth: 1))
+                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(magenta.opacity(0.7), lineWidth: 1) }
 
                     // Longest Runway + Wind Components card (Pilot's Guide p. 6-11)
                     HStack(spacing: 8) {
@@ -143,7 +143,7 @@ extension GTNView {
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
+                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1) }
                 } else {
                     Text("No reachable airport within glide range. Establish best glide (\(glide.vgKtInt) kt) and select a landing area.")
                         .font(.subheadline).foregroundStyle(.yellow).multilineTextAlignment(.center)
@@ -209,7 +209,7 @@ extension GTNView {
                             }
                             .padding(.horizontal, 10).frame(height: 54)
                             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(selected ? magenta : Color(white: 0.38), lineWidth: 1))
+                            .overlay { RoundedRectangle(cornerRadius: 6).stroke(selected ? magenta : Color(white: 0.38), lineWidth: 1) }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -974,8 +974,10 @@ struct PageKey: View {
             Text(title).font(.system(size: 16)).lineLimit(1).minimumScaleFactor(0.5)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6)
-                    .stroke(lit ? Color.cyan : Color(white: 0.4), lineWidth: lit ? 2 : 1))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(lit ? Color.cyan : Color(white: 0.4), lineWidth: lit ? 2 : 1)
+                }
         }
         .buttonStyle(.plain)
     }
@@ -1231,7 +1233,7 @@ struct DefaultNav650View: View {
                 .padding(.horizontal, 10)
                 .frame(height: 36)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(glide.isActive ? Color.yellow : Color(white: 0.38), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(glide.isActive ? Color.yellow : Color(white: 0.38), lineWidth: 1) }
             }
             .buttonStyle(.plain)
 
@@ -1319,7 +1321,7 @@ struct DefaultNav650View: View {
             }
             .padding(.vertical, 6)
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.38), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.38), lineWidth: 1) }
 
             // 3. 4 Customizable GTN 650Xi Data Fields (2x2)
             VStack(spacing: 4) {
@@ -1366,7 +1368,7 @@ struct DefaultNav650View: View {
             .padding(.horizontal, 10).padding(.vertical, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }

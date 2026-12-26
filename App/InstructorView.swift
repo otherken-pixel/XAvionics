@@ -1,28 +1,57 @@
 import SwiftUI
 
-/// IFR Instructor, Failure Drills, Approach Debrief Scorecard, CoreMIDI Hardware Knobs,
-/// and Mac <-> iPad Multi-Device Panel Sync console.
+/// Persistent controller for armed timed IFR surprise failures so dismissing and
+/// reopening `InstructorView` preserves any armed drill and lets the pilot inspect or cancel it.
+@MainActor
+final class InstructorSurpriseController: ObservableObject {
+    static let shared = InstructorSurpriseController()
+
+    @Published private(set) var isArmed = false
+    @Published private(set) var surpriseStatus = ""
+    private var surpriseTask: Task<Void, Never>?
+
+    private init() {}
+
+    func armSurpriseFailure(link: XPlaneLink) {
+        cancelSurpriseFailure()
+        let pool: [DataRef] = [.failAhars, .failPitot, .gpsFailure, .failBus1, .failServo]
+        let chosen = pool.randomElement() ?? .failAhars
+        let delaySecs = Int.random(in: 120...300)
+        isArmed = true
+        surpriseStatus = "Armed: random IFR failure will trigger silently in ~\(delaySecs / 60) min…"
+        surpriseTask = Task { @MainActor [weak self, weak link] in
+            try? await Task.sleep(for: .seconds(delaySecs))
+            guard !Task.isCancelled, let self else { return }
+            link?.set(chosen, to: 6)
+            self.surpriseTask = nil
+            self.isArmed = false
+            self.surpriseStatus = "Surprise drill triggered! Identify & manage the failure."
+        }
+    }
+
+    func cancelSurpriseFailure() {
+        surpriseTask?.cancel()
+        surpriseTask = nil
+        isArmed = false
+        surpriseStatus = ""
+    }
+}
+
+/// IFR Instructor, Failure Drills, and Approach Debrief Scorecard.
 struct InstructorView: View {
     @EnvironmentObject private var link: XPlaneLink
-    @EnvironmentObject private var navigator: Navigator
     @EnvironmentObject private var tracker: ApproachTracker
-    @EnvironmentObject private var midi: MIDIKnobController
-    @EnvironmentObject private var rsg: RealSimGearGFC500
-    @EnvironmentObject private var panelSync: PanelSync
     @EnvironmentObject private var simulator: FlightSimulator
     @EnvironmentObject private var atc: ATCEngine
-    @ObservedObject private var audio = CockpitAudio.shared
+    @ObservedObject private var surprise = InstructorSurpriseController.shared
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: String, CaseIterable {
         case drills = "Failure Drills"
         case debrief = "Approach Debrief"
-        case hardware = "Hardware & Sync"
     }
 
-    @State private var tab = Tab.drills
-    @State private var surpriseTask: Task<Void, Never>?
-    @State private var surpriseStatus = ""
+    @AppStorage("instructorTab") private var tab: Tab = .drills
 
     private struct FailureItem: Identifiable {
         let id: String
@@ -56,7 +85,6 @@ struct InstructorView: View {
                 switch tab {
                 case .drills: drillsTab
                 case .debrief: debriefTab
-                case .hardware: hardwareTab
                 }
             }
             .navigationTitle("XAVIONICS Instructor")
@@ -72,8 +100,7 @@ struct InstructorView: View {
         Form {
             Section("Quick Actions") {
                 Button("Clear All Failures", role: .cancel) {
-                    surpriseTask?.cancel()
-                    surpriseStatus = ""
+                    surprise.cancelSurpriseFailure()
                     simulator.setEngineFailure(false)
                     for f in failures { link.set(f.ref, to: 0) }
                 }
@@ -86,19 +113,17 @@ struct InstructorView: View {
                     .foregroundStyle(simulator.engineFailureActive ? .green : .red)
                 }
 
-                Button(surpriseTask == nil ? "Arm Surprise Timed Failure (2–5 min)" : "Cancel Armed Surprise Drill") {
-                    if let t = surpriseTask {
-                        t.cancel()
-                        surpriseTask = nil
-                        surpriseStatus = ""
+                Button(surprise.isArmed ? "Cancel Armed Surprise Drill" : "Arm Surprise Timed Failure (2–5 min)") {
+                    if surprise.isArmed {
+                        surprise.cancelSurpriseFailure()
                     } else {
-                        armSurpriseFailure()
+                        surprise.armSurpriseFailure(link: link)
                     }
                 }
-                .foregroundStyle(surpriseTask == nil ? .orange : .red)
+                .foregroundStyle(surprise.isArmed ? .red : .orange)
 
-                if !surpriseStatus.isEmpty {
-                    Text(surpriseStatus).font(.caption).foregroundStyle(.yellow)
+                if !surprise.surpriseStatus.isEmpty {
+                    Text(surprise.surpriseStatus).font(.caption).foregroundStyle(.yellow)
                 }
             }
 
@@ -118,22 +143,6 @@ struct InstructorView: View {
                         .tint(isFailed ? .red : .gray)
                     }
                 }
-            }
-        }
-    }
-
-    private func armSurpriseFailure() {
-        let pool: [DataRef] = [.failAhars, .failPitot, .gpsFailure, .failBus1, .failServo]
-        let chosen = pool.randomElement() ?? .failAhars
-        let delaySecs = Int.random(in: 120...300)
-        surpriseStatus = "Armed: random IFR failure will trigger silently in ~\(delaySecs / 60) min…"
-        surpriseTask = Task {
-            try? await Task.sleep(nanoseconds: UInt64(delaySecs) * 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                link.set(chosen, to: 6)
-                surpriseTask = nil
-                surpriseStatus = "Surprise drill triggered! Identify & manage the failure."
             }
         }
     }
@@ -325,131 +334,6 @@ struct InstructorView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label).font(.caption2).foregroundStyle(.secondary)
             Text(value).font(.subheadline.bold().monospacedDigit())
-        }
-    }
-
-    // MARK: - Tab 3: CoreMIDI Physical Knobs & Multi-Device Panel Sync
-
-    private var hardwareTab: some View {
-        Form {
-            Section("RealSimGear GFC 500 (Native USB-Serial · Zero Plugins)") {
-                Toggle("Auto-Connect RealSimGear GFC 500", isOn: $rsg.enabled)
-                Toggle("Physical GFC 500 Mode (Show GI 275 Standby on Screen)", isOn: $rsg.physicalReplacesOnScreen)
-                HStack {
-                    Circle().fill(rsg.isConnected ? Color.green : Color.orange).frame(width: 10, height: 10)
-                    Text(rsg.statusText).font(.subheadline)
-                    Spacer()
-                    if rsg.isConnected {
-                        Button("Disconnect") { rsg.disconnect() }
-                    } else {
-                        Button("Scan USB") { rsg.scanAndConnect() }
-                    }
-                }
-                if !rsg.availablePorts.isEmpty {
-                    Picker("USB Serial Port", selection: Binding(
-                        get: { rsg.selectedPort },
-                        set: { rsg.connect(port: $0) }
-                    )) {
-                        Text("None").tag("")
-                        ForEach(rsg.availablePorts, id: \.self) { port in
-                            Text(URL(fileURLWithPath: port).lastPathComponent).tag(port)
-                        }
-                    }
-                }
-                if !rsg.deviceBanner.isEmpty {
-                    LabeledContent("Firmware", value: rsg.deviceBanner).font(.caption.monospaced())
-                }
-                LabeledContent("Last Serial Token", value: rsg.lastRawToken).font(.caption.monospaced())
-                DisclosureGroup("Customize / Learn GFC 500 Tokens") {
-                    ForEach(RealSimGearGFC500.GFCAction.allCases) { action in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(action.rawValue).font(.subheadline)
-                                Text(rsg.customBindings[action] ?? "Default RSG mapping")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if rsg.learningAction == action {
-                                Button("Press / Turn…") { rsg.learningAction = nil }
-                                    .buttonStyle(.borderedProminent).tint(.orange)
-                            } else {
-                                Button("Learn") { rsg.learningAction = action }
-                                    .buttonStyle(.bordered)
-                            }
-                            if rsg.customBindings[action] != nil {
-                                Button(role: .destructive) { rsg.clearCustomBinding(for: action) } label: {
-                                    Image(systemName: "xmark.circle")
-                                }
-                                .accessibilityLabel("Clear binding for \(action.rawValue)")
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    if !rsg.customBindings.isEmpty {
-                        Button("Reset All to RSG Defaults", role: .destructive) { rsg.clearAllCustomBindings() }
-                    }
-                }
-            }
-
-            Section("Multi-Device Mac ↔ iPad Live Panel Sync") {
-                Picker("Sync Role", selection: $panelSync.role) {
-                    ForEach(PanelSync.Role.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                LabeledContent("Status", value: panelSync.status)
-                Text("Run Mac as Master (PFD + MFD driving X-Plane) and your iPad as Companion (touchscreen GTN 650Xi) on the same Wi-Fi — flight plans, OBS, VNAV, and ForeFlight imports stay 100% synced.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("Garmin Cockpit Audio & Voice Callouts") {
-                Toggle("Master Cockpit Audio (Cavalry Charge, C-Chord)", isOn: $audio.enabled)
-                Toggle("Voice Callouts (Minimums, 500, Traffic, Terrain)", isOn: $audio.voiceEnabled)
-                    .disabled(!audio.enabled)
-                HStack {
-                    Button("Test Cavalry Charge") { audio.playAutopilotDisconnect() }
-                    Spacer()
-                    Button("Test Minimums") { audio.callMinimums() }
-                }
-            }
-
-            Section("CoreMIDI Physical Rotary Knobs (X-Touch Mini / Encoders)") {
-                HStack {
-                    Text(midi.connectedSources.isEmpty ? "No MIDI devices connected" : midi.connectedSources.joined(separator: ", "))
-                        .font(.caption).foregroundStyle(midi.connectedSources.isEmpty ? Color.secondary : Color.green)
-                    Spacer()
-                    Button("Rescan") { midi.refreshSources() }
-                }
-                Toggle("Relative Endless Encoders (e.g. X-Touch MC Mode)", isOn: $midi.relativeEncoders)
-                LabeledContent("Last MIDI Event", value: midi.lastEventDescription)
-                    .font(.caption.monospaced())
-
-                ForEach(MIDIKnobController.Action.allCases) { action in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(action.rawValue).font(.subheadline)
-                            Text(midi.bindings[action]?.label ?? "Not bound")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if midi.learningAction == action {
-                            Button("Twist / Press…") { midi.learningAction = nil }
-                                .buttonStyle(.borderedProminent).tint(.orange)
-                        } else {
-                            Button("Learn") { midi.learningAction = action }
-                                .buttonStyle(.bordered)
-                        }
-                        if midi.bindings[action] != nil {
-                            Button(role: .destructive) { midi.clearBinding(for: action) } label: {
-                                Image(systemName: "xmark.circle")
-                            }
-                            .accessibilityLabel("Clear binding for \(action.rawValue)")
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                if !midi.bindings.isEmpty {
-                    Button("Clear All MIDI Bindings", role: .destructive) { midi.clearAllBindings() }
-                }
-            }
         }
     }
 }

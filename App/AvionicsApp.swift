@@ -16,7 +16,11 @@ final class Cockpit: ObservableObject {
     let simulator = FlightSimulator()
     let atc = ATCEngine()
     let keyboard = KeyboardShortcutManager()
-    private var tick: Timer?
+    nonisolated(unsafe) private var tick: Timer?
+
+    deinit {
+        tick?.invalidate()
+    }
 
     init() {
         navigator.attach(link)
@@ -29,7 +33,7 @@ final class Cockpit: ObservableObject {
                     // Wait for NavDatabase, AirportBook, and RunwayDatabase before building cold-boot scenario
                     var tries = 0
                     while self.navigator.isLoading && tries < 40 {
-                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        try? await Task.sleep(for: .milliseconds(100))
                         tries += 1
                     }
                     await self.simulator.ensureDatabasesLoaded()

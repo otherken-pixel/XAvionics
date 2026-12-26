@@ -4,7 +4,7 @@ import SwiftUI
 /// Supports 1-tap GTN flight filing, Keychain Gemini API key setup, Precision IFR vs Live 1 modes,
 /// press-and-hold PTT with live mic meter, active clearance pills, Copy-by-Ear transcript, and VHF DSP settings.
 struct FreeFlightAIView: View {
-    @EnvironmentObject private var link: XPlaneLink
+    @Environment(\.cockpitLink) private var link
     @EnvironmentObject private var navigator: Navigator
     @EnvironmentObject private var atc: ATCEngine
     @EnvironmentObject private var keyboard: KeyboardShortcutManager
@@ -19,46 +19,53 @@ struct FreeFlightAIView: View {
     @State private var showGeminiSettings = false
     @State private var apiKeyDraft = ""
     @State private var elevenLabsDraft = ""
-    @State private var isHoldingPTT = false
     @State private var vhfFilterOn = CockpitAudio.shared.vhfDSP.vhfFilterEnabled
     @State private var subTab: Int = 0 // 0 = Free-Flight IFR, 1 = Rapid-Fire Readback Drills
     @StateObject private var drillEngine = ReadbackDrillEngine()
     @State private var drillTypedReadback = ""
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                topStatusStrip
-                Picker("AI Mode", selection: $subTab) {
-                    Text("Free-Flight IFR").tag(0)
-                    Text("Readback Drills").tag(1)
-                }
-                .pickerStyle(.segmented)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    topStatusStrip
+                    Picker("AI Mode", selection: $subTab) {
+                        Text("Free-Flight IFR").tag(0)
+                        Text("Readback Drills").tag(1)
+                    }
+                    .pickerStyle(.segmented)
 
-                if showGeminiSettings {
-                    geminiSettingsCard
-                }
+                    if showGeminiSettings {
+                        geminiSettingsCard
+                    }
 
-                if subTab == 1 {
-                    readbackDrillsCard
-                } else if let flight = atc.filedIFRFlight {
-                    activeClearanceCard(flight)
-                    pttControlCard
-                    if let suggestion = atc.aiLastSuggestion, atc.coachMode != .checkride {
-                        suggestionCard(suggestion)
+                    if subTab == 1 {
+                        readbackDrillsCard
+                    } else if let flight = atc.filedIFRFlight {
+                        activeClearanceCard(flight)
+                        pttControlCard
+                        if let suggestion = atc.aiLastSuggestion, atc.coachMode != .checkride {
+                            suggestionCard(suggestion)
+                        }
+                        if let warning = atc.frequencyWarning {
+                            warningBanner(warning)
+                        }
+                        if !atc.liveChecks.isEmpty {
+                            liveChecksCard
+                        }
+                        transcriptCard
+                            .id("transcriptTop")
+                    } else {
+                        flightFilingCard
                     }
-                    if let warning = atc.frequencyWarning {
-                        warningBanner(warning)
-                    }
-                    if !atc.liveChecks.isEmpty {
-                        liveChecksCard
-                    }
-                    transcriptCard
-                } else {
-                    flightFilingCard
+                }
+                .padding(10)
+            }
+            .onChange(of: atc.transcript.last?.id) { _, _ in
+                withAnimation {
+                    proxy.scrollTo("transcriptTop", anchor: .top)
                 }
             }
-            .padding(10)
         }
         .onAppear {
             prefillFromNavigator()
@@ -134,7 +141,7 @@ struct FreeFlightAIView: View {
                 SecureField(atc.aiProvider.keyPlaceholder, text: $apiKeyDraft)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.primary)
                 Button("Save") {
                     atc.saveProviderAPIKey(apiKeyDraft, provider: atc.aiProvider)
                     apiKeyDraft = ""
@@ -164,7 +171,7 @@ struct FreeFlightAIView: View {
             }
 
             if ATCRealtimeCapability.supportsRealtimeVoice(atc.aiProvider) {
-                Picker("Pipeline", selection: $atc.aiPipelineMode) {
+                Picker("Voice Mode", selection: $atc.aiPipelineMode) {
                     ForEach(GeminiATCPipelineMode.allCases) { mode in
                         Text(mode.transportLabel).tag(mode)
                     }
@@ -183,22 +190,22 @@ struct FreeFlightAIView: View {
                     .foregroundStyle(.gray)
             }
 
-            Picker("Hybrid Voice / TTS", selection: $atc.aiVoiceEngine) {
+            Picker("Controller Voice", selection: $atc.aiVoiceEngine) {
                 ForEach(ATCVoiceEngine.allCases) { engine in
                     Text(engine.displayName).tag(engine)
                 }
             }
             .pickerStyle(.menu)
             .font(.caption)
-            Text("The voice picker applies to hybrid mode. Realtime voice sessions already return native audio.")
+            Text("Used when controller responses are generated as text. Live voice sessions use built-in audio.")
                 .font(.caption2)
                 .foregroundStyle(.gray)
 
             if atc.aiVoiceEngine == .elevenLabs {
-                SecureField("Paste ELEVENLABS_API_KEY", text: $elevenLabsDraft)
+                SecureField("Paste your ElevenLabs API key", text: $elevenLabsDraft)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.primary)
                 HStack {
                     Button("Save ElevenLabs Key") {
                         atc.saveElevenLabsAPIKey(elevenLabsDraft)
@@ -234,7 +241,9 @@ struct FreeFlightAIView: View {
         }
         .padding(10)
         .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.45), lineWidth: 1)
+        }
     }
 
     // MARK: - 1-Tap IFR Flight Filing Card
@@ -290,14 +299,14 @@ struct FreeFlightAIView: View {
                     TextField("KUZA", text: $depInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
-                        .foregroundStyle(.black)
+                        .foregroundStyle(.primary)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("DEST").font(.caption2).foregroundStyle(.gray)
                     TextField("KGSP", text: $dstInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
-                        .foregroundStyle(.black)
+                        .foregroundStyle(.primary)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("CRUISE FT").font(.caption2).foregroundStyle(.gray)
@@ -315,7 +324,7 @@ struct FreeFlightAIView: View {
                 TextField("Direct or V-airways / fixes", text: $routeInput)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.primary)
             }
 
             Button {
@@ -363,9 +372,9 @@ struct FreeFlightAIView: View {
                 Spacer()
                 if atc.coachMode == .guided && targetFreqKhz > 0 {
                     Button("Tune \(freqStr)") {
-                        link.set(.com1Active, to: Double(targetFreqKhz))
-                        link.set(.micSelect, to: 6)
-                        link.set(.listenCom1, to: 1)
+                        link?.set(.com1Active, to: Double(targetFreqKhz))
+                        link?.set(.micSelect, to: 6)
+                        link?.set(.listenCom1, to: 1)
                         CockpitHaptics.softkeyTap()
                     }
                     .font(.caption2.bold())
@@ -483,7 +492,7 @@ struct FreeFlightAIView: View {
                 TextField("Or type radio call (quiet mode)...", text: $manualCallText)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.primary)
                     .onSubmit { submitTypedCall() }
                 Button("TX") { submitTypedCall() }
                     .buttonStyle(.borderedProminent)
@@ -688,7 +697,7 @@ struct FreeFlightAIView: View {
                     TextField("Type or dictate your readback...", text: $drillTypedReadback)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption)
-                        .foregroundStyle(.black)
+                        .foregroundStyle(.primary)
                         .onSubmit { submitDrillReadback() }
                     Button("Grade") { submitDrillReadback() }
                         .buttonStyle(.borderedProminent)

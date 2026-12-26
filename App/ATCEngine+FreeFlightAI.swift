@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import QuartzCore
 import Speech
 
 /// Operating mode for XAvionics's ATC & Radio Coach.
@@ -60,10 +61,6 @@ extension ATCEngine {
             aiUsingOfflineFallback = true
             aiStatusLine = "Offline IFR Fallback"
         }
-    }
-
-    func clearGeminiAPIKey() {
-        clearProviderAPIKey(.gemini)
     }
 
     func saveElevenLabsAPIKey(_ key: String) {
@@ -139,10 +136,6 @@ extension ATCEngine {
     }
 
     /// Live diagnostic ping for the selected provider key. Gemini still checks TTS when that voice is selected.
-    func testGeminiKeyAndVoice() {
-        testSelectedProviderKey()
-    }
-
     func testSelectedProviderKey() {
         testProviderKey(aiProvider)
     }
@@ -1341,16 +1334,32 @@ extension ATCEngine {
         }
 
         let isLiveMode = usesRealtimeVoice && isRealtimeSessionConnected
+        var lastMeterUpdate: CFTimeInterval = 0
+        var lastQuantizedLevel: Float = -1
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             localReq.append(buffer)
 
-            // RMS mic meter
-            var norm: Float = 0
-            if let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                let n = Int(buffer.frameLength)
-                var sum: Float = 0
-                for i in 0..<n { sum += ch[i] * ch[i] }
-                norm = min(1.0, max(0.0, sqrt(sum / Float(n)) * 14.0))
+            // RMS mic meter, throttled to ~15 Hz and quantized to 5% steps (decoupled from PCM streaming)
+            let now = CACurrentMediaTime()
+            if now - lastMeterUpdate >= 0.066 {
+                var norm: Float = 0
+                if let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+                    let n = Int(buffer.frameLength)
+                    var sum: Float = 0
+                    for i in 0..<n { sum += ch[i] * ch[i] }
+                    norm = min(1.0, max(0.0, sqrt(sum / Float(n)) * 14.0))
+                }
+                let quantized = (norm * 20).rounded() / 20
+                lastMeterUpdate = now
+                if quantized != lastQuantizedLevel {
+                    lastQuantizedLevel = quantized
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if self.micInputLevel != quantized {
+                            self.micInputLevel = quantized
+                        }
+                    }
+                }
             }
 
             // Convert to 16 kHz Int16 mono PCM
@@ -1370,7 +1379,6 @@ extension ATCEngine {
                 let chunk = Data(bytes: int16Ptr, count: byteCount)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.micInputLevel = norm
                     if isLiveMode {
                         self.activeRealtimeProvider?.appendPCM16k(chunk)
                     } else {

@@ -1,7 +1,7 @@
 import Foundation
 import AudioToolbox
 
-struct Guidance {
+struct Guidance: Equatable {
     let to: Waypoint
     let course: Double      // magnetic
     let bearing: Double     // magnetic
@@ -363,10 +363,12 @@ final class Navigator: ObservableObject {
         if obsCourse == nil {
             let initial = (guidance?.course ?? liveValues[.course] ?? 0).rounded()
             obsCourse = normalized(initial)
+            pattern = nil
             command(.course, normalized(initial))
         } else {
             obsCourse = nil
         }
+        update()
     }
 
     func turnOBS(_ degrees: Double) {
@@ -400,10 +402,11 @@ final class Navigator: ObservableObject {
 
     private func updateVNAV() {
         guard vnavOn, let altitude = link?.values[.altitude], let speed = link?.values[.groundSpeed] else {
-            vertical = nil
+            if vertical != nil { vertical = nil }
             return
         }
-        vertical = verticalPath(altitude: altitude, speed: speed, angle: vnavAngle)
+        let next = verticalPath(altitude: altitude, speed: speed, angle: vnavAngle)
+        if vertical != next { vertical = next }
     }
 
     func edit(_ index: Int, _ change: (inout Waypoint) -> Void) {
@@ -597,6 +600,34 @@ final class Navigator: ObservableObject {
         return imported
     }
 
+    /// Parses imported route text off the main actor, then enqueues the result on `@MainActor`.
+    @discardableResult
+    func receiveImportedTextAsync(_ text: String, source: String) async -> ImportedFlightPlan? {
+        let db = database
+        let pos = position
+        let magVar = variation
+        let imported = await Task.detached(priority: .userInitiated) {
+            FlightPlanImport.parse(text: text, source: source, database: db, near: pos, variation: magVar)
+        }.value
+        guard let imported else { return nil }
+        enqueueImport(imported)
+        return imported
+    }
+
+    /// Parses an imported flight plan file off the main actor, then enqueues the result on `@MainActor`.
+    @discardableResult
+    func receiveImportedFileAsync(_ url: URL) async -> ImportedFlightPlan? {
+        let db = database
+        let pos = position
+        let magVar = variation
+        let imported = await Task.detached(priority: .userInitiated) {
+            FlightPlanImport.parse(fileURL: url, database: db, near: pos, variation: magVar)
+        }.value
+        guard let imported else { return nil }
+        enqueueImport(imported)
+        return imported
+    }
+
     private func enqueueImport(_ imported: ImportedFlightPlan) {
         pendingImports.removeAll { $0.rawRoute == imported.rawRoute && $0.waypoints == imported.waypoints }
         pendingImports.insert(imported, at: 0)
@@ -715,9 +746,16 @@ final class Navigator: ObservableObject {
     func update() {
         defer { refreshAdvisories() }
         if selfTest { return driveSelfTest() }
+        if let link, (link.values[.gpsFailure] ?? 0) >= 6 {
+            if vertical != nil { vertical = nil }
+            if guidance != nil { guidance = nil }
+            if message != nil { message = nil }
+            invalidateGPSOutputs(link: link)
+            return
+        }
         guard let link, let position, let to = target else {
-            vertical = nil
-            guidance = nil
+            if vertical != nil { vertical = nil }
+            if guidance != nil { guidance = nil }
             release()
             return
         }
@@ -826,7 +864,7 @@ final class Navigator: ObservableObject {
         var phase = nearProcedure ? "TERM" : "ENR"
         if onFinal {
             phase = approachMode(leg)
-            if ["LPV", "LP", "LP+V", "VISUAL"].contains(phase) {
+            if obsCourse == nil && ["LPV", "LP", "LP+V", "VISUAL"].contains(phase) {
                 // True SBAS angular lateral scaling: narrows to ±350 ft (0.0576 NM) at threshold, capped at 0.3 NM.
                 let angular = 0.0576 + max(distance, 0) * tan(2.0.radians)
                 fullScale = min(max(angular, 0.0576), 0.3)
@@ -847,6 +885,9 @@ final class Navigator: ObservableObject {
             let end = active.flatMap { index in plan[index...].first { $0.leg?.role == .map }?.leg }
             phase = approachMode(end ?? leg)
         }
+        if obsCourse != nil {
+            fullScale = min(fullScale, 1.0)
+        }
 
         let magCourse = normalized(track.course - variation)
         var new = Guidance(to: to, course: magCourse,
@@ -854,8 +895,8 @@ final class Navigator: ObservableObject {
                            distance: distance, cross: track.cross, isFrom: track.remaining < 0,
                            fullScale: fullScale, phase: phase)
 
-        // Glidepath (LPV / LNAV+V / LP+V / VISUAL), from 3 NM before FAF through runway.
-        if !suspended, let index = active,
+        // Glidepath (LPV / LNAV+V / LP+V / VISUAL), from 3 NM before FAF through runway (suppressed in OBS).
+        if obsCourse == nil, !suspended, let index = active,
            let end = plan.indices.first(where: { $0 >= index && plan[$0].leg?.role == .map }),
            let angle = plan[end].leg?.glidepath, let threshold = plan[end].leg?.altitude,
            end == index || (end == index + 1 && distance < 3) {
@@ -872,9 +913,9 @@ final class Navigator: ObservableObject {
             new.lowAltitude = altitude < floor - 164
         }
         if sequences { switchToLocalizer(leg, course: magCourse, cross: track.cross, distance: distance, link: link) }
-        guidance = new
-        message = advice(leg, link: link)
-        if new.lowAltitude { message = "LOW ALT" }
+        if guidance != new { guidance = new }
+        let nextMessage = new.lowAltitude ? "LOW ALT" : advice(leg, link: link)
+        if message != nextMessage { message = nextMessage }
         updateVNAV()
         // Reset Cold Temperature Compensation if the destination airport changed (Pilot's Guide p. 3-94).
         let currentDest = destinationIdent
@@ -939,17 +980,59 @@ final class Navigator: ObservableObject {
             return update()
         }
         let variation = variation
+        let leg = fix.leg
+        let airports = [plan.first, plan.last, offPlan].compactMap { $0 }.filter { $0.type == "A" }
+        let minAirportDist = airports.map { position.distance(to: $0.point) }.min() ?? 999
+        let patternPhase: String
+        let patternScale: Double
+        if leg?.missed == true {
+            patternPhase = "MAPR"
+            patternScale = 0.3
+        } else if leg != nil || minAirportDist < 30 {
+            patternPhase = "TERM"
+            patternScale = 1.0
+        } else {
+            patternPhase = "ENR"
+            patternScale = 2.0
+        }
         let new = Guidance(to: fix, course: normalized(track.course - variation),
                            bearing: normalized(position.bearing(to: flying.end) - variation),
                            distance: position.distance(to: fix.point), cross: track.cross,
-                           isFrom: false, fullScale: 1, phase: "TERM")
-        guidance = new
+                           isFrom: false, fullScale: patternScale, phase: patternPhase)
+        if guidance != new { guidance = new }
+        let nextMessage: String
         if flying.loop == nil {
-            message = "\(flying.name): sequences on by itself"
+            nextMessage = "\(flying.name): sequences on by itself"
         } else {
-            message = suspended ? "\(flying.name): tap UNSUSP to leave at the fix" : "Leaving the hold at the fix"
+            nextMessage = suspended ? "\(flying.name): tap UNSUSP to leave at the fix" : "Leaving the hold at the fix"
         }
+        if message != nextMessage { message = nextMessage }
         drive(new, speed: speed)
+    }
+
+    private func invalidateGPSOutputs(link: XPlaneLink) {
+        guard !isCompanionSlave else { return }
+        if link.isBench {
+            if Int(link.values[.source] ?? 2) == 2 {
+                link.setOfflineValue(.hasLateral, 0)
+                link.setOfflineValue(.lateralDots, 0)
+                link.setOfflineValue(.hasVertical, 0)
+                link.setOfflineValue(.verticalDots, 0)
+                link.setOfflineValue(.hasDistance, 0)
+                link.setOfflineValue(.distance, 0)
+                link.setOfflineValue(.minutes, 0)
+                link.setOfflineValue(.fromTo, 0)
+            }
+            return
+        }
+        if overriding {
+            for (name, value) in [("gps_has_glideslope", 0.0), ("gps_has_dme", 0.0), ("gps_fromto", 0.0),
+                                  ("gps_fromto2", 0.0), ("gps_hdef_dot", 0.0), ("gps_hdef_dot2", 0.0),
+                                  ("gps_vdef_dot", 0.0), ("gps_vdef_dot2", 0.0)] {
+                link.write("sim/cockpit/radios/" + name, value)
+            }
+            release()
+        }
     }
 
     /// GTN pilot guide (p. 3-137): auto-switches CDI from GPS to VLOC when:
@@ -1220,6 +1303,41 @@ final class Navigator: ObservableObject {
         return total
     }
 
+    /// Cumulative distance in NM to each waypoint in `plan` (from current position along the active leg
+    /// when navigating a plan leg, or from the start of the plan otherwise).
+    func cumulativeDistances() -> [Double] {
+        guard !plan.isEmpty else { return [] }
+        var result = Array(repeating: 0.0, count: plan.count)
+        if let active, offPlan == nil, plan.indices.contains(active), let dist = guidance?.distance {
+            var total = dist
+            result[active] = total
+            if active + 1 < plan.count {
+                for index in (active + 1)..<plan.count {
+                    total += plan[index - 1].point.distance(to: plan[index].point)
+                    result[index] = total
+                }
+            }
+            return result
+        }
+        var total = 0.0
+        for index in 1..<plan.count {
+            total += plan[index - 1].point.distance(to: plan[index].point)
+            result[index] = total
+        }
+        return result
+    }
+
+    /// Whether the flight plan row at `index` should be hidden because its airway is collapsed.
+    func isAirwayCollapsedRow(at index: Int, collapsedAirways: Set<String>) -> Bool {
+        guard plan.indices.contains(index),
+              let name = plan[index].airway,
+              collapsedAirways.contains(name) else { return false }
+        if let active, plan.indices.contains(active), plan[active].airway == name {
+            return false
+        }
+        return plan.indices.contains(index + 1) && plan[index + 1].airway == name
+    }
+
     /// Active destination ident for summary displays (prefers Direct-To target or last non-missed plan waypoint).
     var navDestinationIdent: String? {
         if let off = offPlan { return off.ident }
@@ -1269,5 +1387,21 @@ final class Navigator: ObservableObject {
         formatter.dateFormat = format
         formatter.timeZone = zone
         return formatter
+    }
+}
+
+extension VerticalPath: Equatable {
+    static func == (lhs: VerticalPath, rhs: VerticalPath) -> Bool {
+        lhs.ident == rhs.ident
+            && lhs.waypointIndex == rhs.waypointIndex
+            && lhs.altitude == rhs.altitude
+            && lhs.kind == rhs.kind
+            && lhs.distance == rhs.distance
+            && lhs.toTop == rhs.toTop
+            && lhs.deviation == rhs.deviation
+            && lhs.required == rhs.required
+            && lhs.target == rhs.target
+            && lhs.todPoint == rhs.todPoint
+            && lhs.bodPoint == rhs.bodPoint
     }
 }

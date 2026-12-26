@@ -143,10 +143,6 @@ final class IFRControllerDirector {
         }
     }
 
-    func recordDeduction(_ deduction: DebriefDeduction) {
-        debriefDeductions.append(deduction)
-    }
-
     /// Computes separate scores for all 5 debrief categories; any untested category returns `nil` ("Not graded", Spec 6.2).
     func buildDebriefCategoryScores() -> DebriefCategoryScores {
         let rbPct: Int? = readbacksEvaluated == 0
@@ -171,10 +167,6 @@ final class IFRControllerDirector {
             airspacePct: airspacePct,
             phraseologyPct: phrasePct
         )
-    }
-
-    func setLightGunSignal(_ signal: LightGunSignal?) {
-        activeLightGunSignal = signal
     }
 
     func clearExpectedReadbacks() {

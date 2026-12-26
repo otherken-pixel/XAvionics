@@ -184,14 +184,6 @@ struct DebriefCategoryScores: Equatable, Codable, Sendable {
         case .phraseology:     return phraseologyPct
         }
     }
-
-    static let ungraded = DebriefCategoryScores(
-        readbacksPct: nil,
-        frequencyUsePct: nil,
-        altitudeHeadingPct: nil,
-        airspacePct: nil,
-        phraseologyPct: nil
-    )
 }
 
 /// Post-flight Radio & Procedural Debrief report shown alongside ApproachTracker.

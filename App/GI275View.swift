@@ -51,6 +51,7 @@ struct GI275View: View {
     private let cyan = Color(red: 0, green: 0.90, blue: 1)
     private let magenta = Color(red: 1, green: 0.24, blue: 0.94)
     private let green = Color(red: 0.18, green: 0.90, blue: 0.42)
+    private let amber = Color(red: 1.0, green: 0.78, blue: 0.0)
 
     private var stbyBaro: Double { (values[.baro] ?? 29.92) + stbyBaroOffset }
     private var stbyAltitude: Double? {
@@ -65,8 +66,8 @@ struct GI275View: View {
     }
     private var ahrsFailed: Bool { (values[.failAhars] ?? 0) >= 6 }
     private var airDataFailed: Bool { (values[.failPitot] ?? 0) >= 6 || (values[.failStatic] ?? 0) >= 6 }
-    private var headingFailed: Bool { (values[.failHeading] ?? 0) >= 6 }
     private var primaryPFDFault: Bool { ahrsFailed || airDataFailed }
+    private var gpsLOI: Bool { Int(values[.source] ?? 2) == 2 && (values[.gpsFailure] ?? 0) >= 6 }
 
     var body: some View {
         GeometryReader { space in
@@ -75,11 +76,11 @@ struct GI275View: View {
             ZStack {
                 RoundedRectangle(cornerRadius: side * 0.12)
                     .fill(Color(white: 0.12))
-                    .overlay(RoundedRectangle(cornerRadius: side * 0.12).stroke(Color(white: 0.3), lineWidth: 2))
+                    .overlay { RoundedRectangle(cornerRadius: side * 0.12).stroke(Color(white: 0.3), lineWidth: 2) }
 
                 instrumentFace(side: side)
                     .frame(width: side * 0.78, height: side * 0.78)
-                    .overlay(Circle().stroke(Color(white: 0.45), lineWidth: 3))
+                    .overlay { Circle().stroke(Color(white: 0.45), lineWidth: 3) }
 
                 cornerButtons(side: side, compact: compact)
                 dualKnob(side: side, compact: compact)
@@ -97,7 +98,7 @@ struct GI275View: View {
             .gesture(swipeGesture)
         }
         .foregroundStyle(.white)
-        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .overlay { Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false) }
         .onAppear { refreshBatteryAndFaults() }
         .onChange(of: onBattery) { _, _ in refreshBatteryAndFaults() }
         .onChange(of: primaryPFDFault) { _, fault in
@@ -141,8 +142,11 @@ struct GI275View: View {
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black))
 
             guard isLive else {
-                context.draw(Text("NO DATA").font(.system(size: r * 0.16, weight: .bold)).foregroundColor(.red),
+                context.draw(Text("NO DATA").font(.system(size: r * 0.16, weight: .bold)).foregroundStyle(.red),
                              at: center)
+                return
+            }
+            if onBattery && batteryMinutesLeft == 0 {
                 return
             }
             if page == .adi {
@@ -154,12 +158,12 @@ struct GI275View: View {
                 let box = CGRect(x: center.x - r * 0.22, y: center.y + r * 0.28, width: r * 0.44, height: r * 0.16)
                 context.fill(Path(box), with: .color(.black))
                 context.stroke(Path(box), with: .color(.white), lineWidth: 1.2)
-                context.draw(Text("PFT").font(.system(size: r * 0.11, weight: .bold)).foregroundColor(.white),
+                context.draw(Text("PFT").font(.system(size: r * 0.11, weight: .bold)).foregroundStyle(.white),
                              at: CGPoint(x: box.midX, y: box.midY))
             } else if gfc.pftFailed {
                 let box = CGRect(x: center.x - r * 0.18, y: center.y + r * 0.28, width: r * 0.36, height: r * 0.16)
                 context.fill(Path(box), with: .color(.yellow))
-                context.draw(Text("AP").font(.system(size: r * 0.11, weight: .bold)).foregroundColor(.black),
+                context.draw(Text("AP").font(.system(size: r * 0.11, weight: .bold)).foregroundStyle(.black),
                              at: CGPoint(x: box.midX, y: box.midY))
                 var x = Path()
                 x.move(to: CGPoint(x: box.minX, y: box.minY))
@@ -222,7 +226,7 @@ struct GI275View: View {
                 .foregroundStyle(activeField == field ? .black : .white)
                 .frame(width: size, height: size)
                 .background(activeField == field ? cyan : Color(white: 0.18), in: Circle())
-                .overlay(Circle().stroke(Color(white: 0.4), lineWidth: 1))
+                .overlay { Circle().stroke(Color(white: 0.4), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -232,9 +236,9 @@ struct GI275View: View {
         let inner = outer * 0.52
         return ZStack {
             Circle().fill(Color(white: 0.18)).frame(width: outer, height: outer)
-                .overlay(Circle().stroke(Color.gray, lineWidth: 2))
+                .overlay { Circle().stroke(Color.gray, lineWidth: 2) }
             Circle().fill(Color(white: 0.08)).frame(width: inner, height: inner)
-                .overlay(Circle().stroke(Color.gray.opacity(0.8), lineWidth: 1.5))
+                .overlay { Circle().stroke(Color.gray.opacity(0.8), lineWidth: 1.5) }
             Text("GI").font(.system(size: max(8, inner * 0.28), weight: .bold)).foregroundStyle(.gray)
         }
         .position(x: side * 0.16, y: side * 0.92)
@@ -381,7 +385,7 @@ struct GI275View: View {
         .padding(10)
         .frame(width: side * 0.72)
         .background(Color(white: 0.08).opacity(0.96), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(white: 0.3), lineWidth: 1))
+        .overlay { RoundedRectangle(cornerRadius: 10).stroke(Color(white: 0.3), lineWidth: 1) }
     }
 
     private func activateMenuItem(_ item: MenuItem) {
@@ -450,142 +454,130 @@ struct GI275View: View {
     }
 
     private func drawADI(_ context: GraphicsContext, center: CGPoint, r: CGFloat) {
-        if ahrsFailed {
-            drawFailureX(context, center: center, r: r, color: .red, label: "ATTITUDE FAIL")
-        } else {
-            let pitch = values[.pitch] ?? 0
-            let roll = values[.roll] ?? 0
-            let pxPerDeg = Double(r) * 0.042
+        let pitch = values[.pitch] ?? 0
+        let roll = values[.roll] ?? 0
+        let pxPerDeg = Double(r) * 0.042
 
-            var world = context
-            world.translateBy(x: center.x, y: center.y)
-            world.rotate(by: .degrees(-roll))
+        var world = context
+        world.translateBy(x: center.x, y: center.y)
+        world.rotate(by: .degrees(-roll))
 
-            var ladder = world
-            ladder.translateBy(x: 0, y: pitch * pxPerDeg)
-            ladder.fill(Path(CGRect(x: -r * 3, y: -r * 3, width: r * 6, height: r * 3)),
-                        with: .color(Color(red: 0.11, green: 0.28, blue: 0.72)))
-            ladder.fill(Path(CGRect(x: -r * 3, y: 0, width: r * 6, height: r * 3)),
-                        with: .color(Color(red: 0.45, green: 0.28, blue: 0.12)))
-            var horiz = Path()
-            horiz.move(to: CGPoint(x: -r * 3, y: 0))
-            horiz.addLine(to: CGPoint(x: r * 3, y: 0))
-            ladder.stroke(horiz, with: .color(.white), lineWidth: 2)
+        var ladder = world
+        ladder.translateBy(x: 0, y: pitch * pxPerDeg)
+        ladder.fill(Path(CGRect(x: -r * 3, y: -r * 3, width: r * 6, height: r * 3)),
+                    with: .color(Color(red: 0.11, green: 0.28, blue: 0.72)))
+        ladder.fill(Path(CGRect(x: -r * 3, y: 0, width: r * 6, height: r * 3)),
+                    with: .color(Color(red: 0.45, green: 0.28, blue: 0.12)))
+        var horiz = Path()
+        horiz.move(to: CGPoint(x: -r * 3, y: 0))
+        horiz.addLine(to: CGPoint(x: r * 3, y: 0))
+        ladder.stroke(horiz, with: .color(.white), lineWidth: 2)
 
-            for deg in stride(from: -30, through: 30, by: 5) where deg != 0 {
-                let y = -Double(deg) * pxPerDeg
-                let half: Double = deg % 10 == 0 ? Double(r) * 0.22 : Double(r) * 0.11
-                var p = Path()
-                p.move(to: CGPoint(x: -half, y: y))
-                p.addLine(to: CGPoint(x: half, y: y))
-                ladder.stroke(p, with: .color(.white), lineWidth: 1.5)
-            }
-
-            var fixed = context
-            fixed.translateBy(x: center.x, y: center.y)
-            for angle in [-45.0, -30, -20, -10, 0, 10, 20, 30, 45] {
-                var tick = fixed
-                tick.rotate(by: .degrees(angle))
-                var p = Path()
-                p.move(to: CGPoint(x: 0, y: -r * 0.78))
-                p.addLine(to: CGPoint(x: 0, y: -r * (angle == 0 ? 0.88 : 0.84)))
-                tick.stroke(p, with: .color(.white), lineWidth: 2)
-            }
-            var ptr = Path()
-            ptr.addLines([CGPoint(x: 0, y: -r * 0.77), CGPoint(x: -7, y: -r * 0.68), CGPoint(x: 7, y: -r * 0.68)])
-            ptr.closeSubpath()
-            world.fill(ptr, with: .color(.white))
-
-            var ac = Path()
-            ac.addLines([CGPoint(x: 0, y: 0), CGPoint(x: -r * 0.32, y: r * 0.12),
-                         CGPoint(x: -r * 0.18, y: r * 0.12), CGPoint(x: 0, y: r * 0.05),
-                         CGPoint(x: r * 0.18, y: r * 0.12), CGPoint(x: r * 0.32, y: r * 0.12)])
-            ac.closeSubpath()
-            fixed.fill(ac, with: .color(.yellow))
-            fixed.stroke(ac, with: .color(.black), lineWidth: 1)
+        for deg in stride(from: -30, through: 30, by: 5) where deg != 0 {
+            let y = -Double(deg) * pxPerDeg
+            let half: Double = deg % 10 == 0 ? Double(r) * 0.22 : Double(r) * 0.11
+            var p = Path()
+            p.move(to: CGPoint(x: -half, y: y))
+            p.addLine(to: CGPoint(x: half, y: y))
+            ladder.stroke(p, with: .color(.white), lineWidth: 1.5)
         }
+
+        var fixed = context
+        fixed.translateBy(x: center.x, y: center.y)
+        for angle in [-45.0, -30, -20, -10, 0, 10, 20, 30, 45] {
+            var tick = fixed
+            tick.rotate(by: .degrees(angle))
+            var p = Path()
+            p.move(to: CGPoint(x: 0, y: -r * 0.78))
+            p.addLine(to: CGPoint(x: 0, y: -r * (angle == 0 ? 0.88 : 0.84)))
+            tick.stroke(p, with: .color(.white), lineWidth: 2)
+        }
+        var ptr = Path()
+        ptr.addLines([CGPoint(x: 0, y: -r * 0.77), CGPoint(x: -7, y: -r * 0.68), CGPoint(x: 7, y: -r * 0.68)])
+        ptr.closeSubpath()
+        world.fill(ptr, with: .color(.white))
+
+        var ac = Path()
+        ac.addLines([CGPoint(x: 0, y: 0), CGPoint(x: -r * 0.32, y: r * 0.12),
+                     CGPoint(x: -r * 0.18, y: r * 0.12), CGPoint(x: 0, y: r * 0.05),
+                     CGPoint(x: r * 0.18, y: r * 0.12), CGPoint(x: r * 0.32, y: r * 0.12)])
+        ac.closeSubpath()
+        fixed.fill(ac, with: .color(.yellow))
+        fixed.stroke(ac, with: .color(.black), lineWidth: 1)
 
         let iasRect = CGRect(x: center.x - r * 0.92, y: center.y - r * 0.14, width: r * 0.36, height: r * 0.28)
         context.fill(Path(iasRect), with: .color(.black.opacity(0.85)))
         context.stroke(Path(iasRect), with: .color(.white), lineWidth: 1.5)
-        if airDataFailed {
-            drawFailureX(context, rect: iasRect, color: .red)
-        } else {
-            let ias = values[.airspeed].map { "\(Int($0.rounded()))" } ?? "---"
-            context.draw(Text(ias).font(.system(size: r * 0.13, weight: .bold, design: .monospaced)).foregroundColor(.white),
-                         at: CGPoint(x: iasRect.midX, y: iasRect.midY))
-            if let bug = selectedBugIAS {
-                context.draw(Text("B \(Int(bug.rounded()))")
-                    .font(.system(size: r * 0.07, weight: .bold, design: .monospaced)).foregroundColor(cyan),
-                             at: CGPoint(x: iasRect.midX, y: iasRect.maxY + r * 0.08))
-            }
+        let ias = values[.airspeed].map { "\(Int($0.rounded()))" } ?? "---"
+        context.draw(Text(ias).font(.system(size: r * 0.13, weight: .bold, design: .monospaced)).foregroundStyle(.white),
+                     at: CGPoint(x: iasRect.midX, y: iasRect.midY))
+        if let bug = selectedBugIAS {
+            context.draw(Text("B \(Int(bug.rounded()))")
+                .font(.system(size: r * 0.07, weight: .bold, design: .monospaced)).foregroundStyle(cyan),
+                         at: CGPoint(x: iasRect.midX, y: iasRect.maxY + r * 0.08))
         }
 
         let altRect = CGRect(x: center.x + r * 0.52, y: center.y - r * 0.14, width: r * 0.42, height: r * 0.28)
         context.fill(Path(altRect), with: .color(.black.opacity(0.85)))
         context.stroke(Path(altRect), with: .color(.white), lineWidth: 1.5)
-        if airDataFailed {
-            drawFailureX(context, rect: altRect, color: .red)
-        } else {
-            let altStr = stbyAltitude.map { "\(Int($0.rounded()))" } ?? "----"
-            context.draw(Text(altStr).font(.system(size: r * 0.12, weight: .bold, design: .monospaced)).foregroundColor(.white),
-                         at: CGPoint(x: altRect.midX, y: altRect.midY))
-            if let bug = selectedBugAlt {
-                context.draw(Text("B \(Int(bug.rounded()))")
-                    .font(.system(size: r * 0.07, weight: .bold, design: .monospaced)).foregroundColor(cyan),
-                             at: CGPoint(x: altRect.midX, y: altRect.maxY + r * 0.08))
-            }
+        let altStr = stbyAltitude.map { "\(Int($0.rounded()))" } ?? "----"
+        context.draw(Text(altStr).font(.system(size: r * 0.12, weight: .bold, design: .monospaced)).foregroundStyle(.white),
+                     at: CGPoint(x: altRect.midX, y: altRect.midY))
+        if let bug = selectedBugAlt {
+            context.draw(Text("B \(Int(bug.rounded()))")
+                .font(.system(size: r * 0.07, weight: .bold, design: .monospaced)).foregroundStyle(cyan),
+                         at: CGPoint(x: altRect.midX, y: altRect.maxY + r * 0.08))
         }
 
         let hdgRect = CGRect(x: center.x - r * 0.22, y: center.y - r * 0.94, width: r * 0.44, height: r * 0.17)
         context.fill(Path(hdgRect), with: .color(.black.opacity(0.85)))
         context.stroke(Path(hdgRect), with: .color(.white), lineWidth: 1)
-        if headingFailed {
-            drawFailureX(context, rect: hdgRect, color: .yellow)
-        } else {
-            let hdg = values[.heading].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---"
-            context.draw(Text(hdg).font(.system(size: r * 0.11, weight: .bold, design: .monospaced)).foregroundColor(.white),
-                         at: CGPoint(x: hdgRect.midX, y: hdgRect.midY))
-        }
+        let hdg = values[.heading].map { String(format: "%03.0f°", $0 == 0 ? 360 : $0) } ?? "---"
+        context.draw(Text(hdg).font(.system(size: r * 0.11, weight: .bold, design: .monospaced)).foregroundStyle(.white),
+                     at: CGPoint(x: hdgRect.midX, y: hdgRect.midY))
 
         let srcColor = Int(values[.source] ?? 2) == 2 ? magenta : green
-        if (values[.hasVertical] ?? 0) >= 1, let vDots = values[.verticalDots] {
-            let vx = center.x + r * 0.44
-            for dy in [-0.34, -0.17, 0.17, 0.34] {
-                let dRect = CGRect(x: vx - 2.5, y: center.y + r * dy - 2.5, width: 5, height: 5)
-                context.stroke(Path(ellipseIn: dRect), with: .color(.white), lineWidth: 1.5)
+        if gpsLOI {
+            let loiRect = CGRect(x: center.x - r * 0.18, y: center.y + r * 0.48, width: r * 0.36, height: r * 0.16)
+            context.fill(Path(loiRect), with: .color(.black.opacity(0.9)))
+            context.stroke(Path(loiRect), with: .color(amber), lineWidth: 1.5)
+            context.draw(Text("LOI").font(.system(size: r * 0.10, weight: .bold, design: .monospaced)).foregroundStyle(amber),
+                         at: CGPoint(x: loiRect.midX, y: loiRect.midY))
+        } else {
+            if (values[.hasVertical] ?? 0) >= 1, let vDots = values[.verticalDots] {
+                let vx = center.x + r * 0.44
+                for dy in [-0.34, -0.17, 0.17, 0.34] {
+                    let dRect = CGRect(x: vx - 2.5, y: center.y + r * dy - 2.5, width: 5, height: 5)
+                    context.stroke(Path(ellipseIn: dRect), with: .color(.white), lineWidth: 1.5)
+                }
+                let vy = center.y + max(-2.5, min(2.5, vDots)) * r * 0.14
+                var diam = Path()
+                diam.addLines([CGPoint(x: vx, y: vy - 6), CGPoint(x: vx + 5, y: vy),
+                               CGPoint(x: vx, y: vy + 6), CGPoint(x: vx - 5, y: vy)])
+                diam.closeSubpath()
+                context.fill(diam, with: .color(srcColor))
             }
-            let vy = center.y + max(-2.5, min(2.5, vDots)) * r * 0.14
-            var diam = Path()
-            diam.addLines([CGPoint(x: vx, y: vy - 6), CGPoint(x: vx + 5, y: vy),
-                           CGPoint(x: vx, y: vy + 6), CGPoint(x: vx - 5, y: vy)])
-            diam.closeSubpath()
-            context.fill(diam, with: .color(srcColor))
-        }
-        if (values[.hasLateral] ?? 0) >= 1, let dots = values[.lateralDots] {
-            let cy = center.y + r * 0.56
-            for dx in [-0.36, -0.18, 0.18, 0.36] {
-                let dRect = CGRect(x: center.x + r * dx - 3, y: cy - 3, width: 6, height: 6)
-                context.stroke(Path(ellipseIn: dRect), with: .color(.white), lineWidth: 1.5)
+            if (values[.hasLateral] ?? 0) >= 1, let dots = values[.lateralDots] {
+                let cy = center.y + r * 0.56
+                for dx in [-0.36, -0.18, 0.18, 0.36] {
+                    let dRect = CGRect(x: center.x + r * dx - 3, y: cy - 3, width: 6, height: 6)
+                    context.stroke(Path(ellipseIn: dRect), with: .color(.white), lineWidth: 1.5)
+                }
+                let x = center.x + max(-2.5, min(2.5, dots)) * r * 0.15
+                var tri = Path()
+                tri.addLines([CGPoint(x: x, y: cy - 7), CGPoint(x: x + 6, y: cy + 7), CGPoint(x: x - 6, y: cy + 7)])
+                tri.closeSubpath()
+                context.fill(tri, with: .color(srcColor))
             }
-            let x = center.x + max(-2.5, min(2.5, dots)) * r * 0.15
-            var tri = Path()
-            tri.addLines([CGPoint(x: x, y: cy - 7), CGPoint(x: x + 6, y: cy + 7), CGPoint(x: x - 6, y: cy + 7)])
-            tri.closeSubpath()
-            context.fill(tri, with: .color(srcColor))
         }
         let baroRect = CGRect(x: center.x - r * 0.28, y: center.y + r * 0.72, width: r * 0.56, height: r * 0.16)
         context.fill(Path(baroRect), with: .color(.black.opacity(0.85)))
         context.draw(Text(String(format: "%.2f IN", stbyBaro))
-            .font(.system(size: r * 0.10, weight: .bold, design: .monospaced)).foregroundColor(cyan),
+            .font(.system(size: r * 0.10, weight: .bold, design: .monospaced)).foregroundStyle(cyan),
                      at: CGPoint(x: baroRect.midX, y: baroRect.midY))
     }
 
     private func drawHSI(_ context: GraphicsContext, center: CGPoint, r: CGFloat) {
-        if headingFailed {
-            drawFailureX(context, center: center, r: r, color: .yellow, label: "HDG FAIL")
-            return
-        }
         let heading = values[.heading] ?? 0
         let roseR = r * 0.82
         var card = context
@@ -600,12 +592,18 @@ struct GI275View: View {
             tick.stroke(p, with: .color(.white), lineWidth: 1.5)
             if deg % 30 == 0 {
                 let lbl = [0: "N", 90: "E", 180: "S", 270: "W"][deg] ?? "\(deg / 10)"
-                tick.draw(Text(lbl).font(.system(size: r * 0.11, weight: .bold)).foregroundColor(.white),
+                tick.draw(Text(lbl).font(.system(size: r * 0.11, weight: .bold)).foregroundStyle(.white),
                           at: CGPoint(x: 0, y: -roseR + 22))
             }
         }
         let srcColor = Int(values[.source] ?? 2) == 2 ? magenta : green
-        if let course = values[.course] {
+        if gpsLOI {
+            let loiRect = CGRect(x: center.x - r * 0.18, y: center.y + r * 0.26, width: r * 0.36, height: r * 0.16)
+            context.fill(Path(loiRect), with: .color(.black.opacity(0.9)))
+            context.stroke(Path(loiRect), with: .color(amber), lineWidth: 1.5)
+            context.draw(Text("LOI").font(.system(size: r * 0.10, weight: .bold, design: .monospaced)).foregroundStyle(amber),
+                         at: CGPoint(x: loiRect.midX, y: loiRect.midY))
+        } else if let course = values[.course] {
             var needle = card
             needle.rotate(by: .degrees(course))
             var line = Path()
@@ -626,27 +624,7 @@ struct GI275View: View {
         context.fill(Path(hdgRect), with: .color(.black))
         context.stroke(Path(hdgRect), with: .color(.white), lineWidth: 1)
         context.draw(Text(String(format: "%03.0f°", heading == 0 ? 360 : heading))
-            .font(.system(size: r * 0.10, weight: .bold, design: .monospaced)).foregroundColor(.white),
+            .font(.system(size: r * 0.10, weight: .bold, design: .monospaced)).foregroundStyle(.white),
                      at: CGPoint(x: hdgRect.midX, y: hdgRect.midY))
-    }
-
-    private func drawFailureX(_ context: GraphicsContext, center: CGPoint, r: CGFloat, color: Color, label: String) {
-        var x = Path()
-        x.move(to: CGPoint(x: center.x - r * 0.55, y: center.y - r * 0.55))
-        x.addLine(to: CGPoint(x: center.x + r * 0.55, y: center.y + r * 0.55))
-        x.move(to: CGPoint(x: center.x - r * 0.55, y: center.y + r * 0.55))
-        x.addLine(to: CGPoint(x: center.x + r * 0.55, y: center.y - r * 0.55))
-        context.stroke(x, with: .color(color), lineWidth: 3)
-        context.draw(Text(label).font(.system(size: r * 0.10, weight: .bold)).foregroundColor(color),
-                     at: CGPoint(x: center.x, y: center.y + r * 0.08))
-    }
-
-    private func drawFailureX(_ context: GraphicsContext, rect: CGRect, color: Color) {
-        var x = Path()
-        x.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        x.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-        x.move(to: CGPoint(x: rect.minX, y: rect.maxY))
-        x.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        context.stroke(x, with: .color(color), lineWidth: 2)
     }
 }

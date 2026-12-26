@@ -28,8 +28,14 @@ enum SafeAltitudeEstimator {
         obstacles: ObstacleDatabase = .empty,
         elevationFtProvider: ((GeoPoint) -> Double?)? = nil
     ) -> SafeAltitudeEstimate {
-        let provider: (GeoPoint) -> Double? = elevationFtProvider ?? { pt in
-            TerrainStore.shared.elevationMeters(lat: pt.lat, lon: pt.lon).map { Double($0) * 3.28084 }
+        let provider: (GeoPoint) -> Double?
+        if let customProvider = elevationFtProvider {
+            provider = customProvider
+        } else {
+            let snapshot = TerrainStore.shared.snapshotTiles()
+            provider = { pt in
+                TerrainStore.shared.elevationMeters(lat: pt.lat, lon: pt.lon, in: snapshot).map { Double($0) * 3.28084 }
+            }
         }
         let obsDB = obstacles
 
@@ -118,8 +124,8 @@ enum SafeAltitudeEstimator {
         // Alaska (majority of mainland & Aleutians per 14 CFR 95.15)
         if point.lat >= 54.0 && (-172.0 ... -130.0).contains(point.lon) { return true }
         // Western US & Eastern US (Appalachian) designated mountainous areas (14 CFR 95.13)
-        return contains(point: point, polygon: westernUSMountainous)
-            || contains(point: point, polygon: easternUSMountainous)
+        return point.isInside(polygon: westernUSMountainous)
+            || point.isInside(polygon: easternUSMountainous)
     }
 
     /// 14 CFR § 95.13 Western United States Designated Mountainous Area (Rockies, Sierra, Cascades, Basin/Range).
@@ -138,21 +144,4 @@ enum SafeAltitudeEstimator {
         (37.2, -83.2), (38.5, -82.0), (40.5, -80.2), (42.3, -78.8),
         (44.2, -75.5), (45.0, -73.5)
     ]
-
-    private static func contains(point: GeoPoint, polygon: [(Double, Double)]) -> Bool {
-        guard polygon.count >= 3 else { return false }
-        var inside = false
-        let x = point.lon
-        let y = point.lat
-        var j = polygon.count - 1
-        for i in 0..<polygon.count {
-            let yi = polygon[i].0, xi = polygon[i].1
-            let yj = polygon[j].0, xj = polygon[j].1
-            let intersect = ((yi > y) != (yj > y)) &&
-                (x < (xj - xi) * (y - yi) / ((yj - yi) == 0 ? 1e-9 : (yj - yi)) + xi)
-            if intersect { inside.toggle() }
-            j = i
-        }
-        return inside
-    }
 }

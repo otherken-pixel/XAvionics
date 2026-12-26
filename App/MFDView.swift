@@ -63,6 +63,7 @@ struct MFDView: View {
     @State private var recent: [Waypoint] = []
     @State private var nearestType = "A"
     @State private var editingColumns = false
+    @State private var metarIdent = ""
     @State private var metarText = ""
     @State private var metarLoading = false
     @State private var loadedFreqKhz: Int?
@@ -101,7 +102,7 @@ struct MFDView: View {
             }
         }
         .foregroundStyle(.white)
-        .overlay(Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false))
+        .overlay { Color.black.opacity(max(0, 1.0 - brightness) * 0.7).allowsHitTesting(false) }
         .task {
             mapData = await NavLibrary.map()
             book = await NavLibrary.airports()
@@ -132,11 +133,19 @@ struct MFDView: View {
 
     private var weatherPage: some View {
         let airports = navigator.planAirports
+        let activeIdent = metarIdent.isEmpty ? (airports.last ?? "") : metarIdent
         return VStack(spacing: 10) {
-            Text("FAA Live METAR / TAF").font(.headline).foregroundStyle(.cyan)
+            HStack {
+                Text("FAA Live METAR / TAF").font(.headline).foregroundStyle(.cyan)
+                Spacer()
+                key("Refresh", enabled: !metarLoading && !activeIdent.isEmpty) {
+                    loadMetar(activeIdent)
+                }
+                .frame(width: 110)
+            }
             HStack(spacing: 8) {
                 ForEach(airports, id: \.self) { ident in
-                    key(ident) { loadMetar(ident) }
+                    key(ident, lit: metarIdent == ident) { loadMetar(ident) }
                 }
                 if airports.isEmpty {
                     Text("Load a flight plan or open Waypoint Info → Weather Data").foregroundStyle(.gray)
@@ -162,6 +171,8 @@ struct MFDView: View {
     }
 
     private func loadMetar(_ ident: String) {
+        guard !ident.isEmpty else { return }
+        metarIdent = ident
         metarLoading = true
         metarText = ""
         Task {
@@ -271,11 +282,12 @@ struct MFDView: View {
     /// Sleek 1-row EIS summary bar used in Portrait / Split MFD mode (443 pt wide)
     /// so 100% of the pane width stays open for Map, FliteCharts, Traffic, and Terrain.
     private var compactEngineBar: some View {
+        let profile = AircraftProfile.current
         func val(_ ref: DataRef) -> Double? { isLive ? values[ref] : nil }
         let rpm = val(.rpm).map { "\(Int($0.rounded()))" } ?? "---"
         let man = val(.manifold).map { String(format: "%.1f", $0) } ?? "--.-"
         let gph = isLive ? EngineComputer.gph(values).map { String(format: "%.1f", $0) } ?? "--.-" : "--.-"
-        let chtVal = isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil
+        let chtVal = isLive ? EngineComputer.cht(values).prefix(profile.cylinders).compactMap { $0 }.max() : nil
         let cht = chtVal.map { "\(Int($0.rounded()))°" } ?? "---"
         let fuelGal = val(.fuelLeft).flatMap { l in val(.fuelRight).map { EngineComputer.tankGallons(l + $0) } }
         let fuel = fuelGal.map { String(format: "%.0fg", $0) } ?? "--"
@@ -286,12 +298,12 @@ struct MFDView: View {
             CockpitHaptics.softkeyTap()
         } label: {
             HStack(spacing: 6) {
-                compactEisCell("RPM", rpm, warn: (val(.rpm) ?? 0) > 2710)
+                compactEisCell("RPM", rpm, warn: (val(.rpm) ?? 0) > profile.maxRPM)
                 compactEisCell("MAN", man)
                 compactEisCell("GPH", gph)
-                compactEisCell("CHT", cht, warn: (chtVal ?? 0) > 420)
+                compactEisCell("CHT", cht, warn: (chtVal ?? 0) > profile.cautionCHT)
                 compactEisCell("FUEL", fuel)
-                compactEisCell("BUS", volts, warn: (val(.volts) ?? 28) < 24 || (val(.volts) ?? 28) > 30)
+                compactEisCell("BUS", volts, warn: (val(.volts) ?? 28) < profile.minVolts || (val(.volts) ?? 28) > profile.maxVolts)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -354,8 +366,10 @@ struct MFDView: View {
                                     .frame(minHeight: 44)
                                     .background(page == item ? Color.cyan.opacity(0.18) : Color(white: 0.2),
                                                 in: RoundedRectangle(cornerRadius: 7))
-                                    .overlay(RoundedRectangle(cornerRadius: 7)
-                                        .stroke(page == item ? Color.cyan : Color.clear, lineWidth: 1))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .stroke(page == item ? Color.cyan : Color.clear, lineWidth: 1)
+                                    }
                             }
                             .buttonStyle(.plain)
                         }
@@ -441,27 +455,33 @@ struct MFDView: View {
     // MARK: - SR22 G1 Engine Strip (Fixed °F Oil Temp & 40.5 gal/side Fuel)
 
     private func engine(width: CGFloat) -> some View {
+        let profile = AircraftProfile.current
         func value(_ ref: DataRef) -> Double? { isLive ? values[ref] : nil }
         let percent = value(.power).flatMap { power in
             value(.maxPower).flatMap { $0 > 0 ? power / $0 * 100 : nil }
         }
-        let cht = isLive ? EngineComputer.cht(values).compactMap { $0 }.max() : nil
-        let egt = isLive ? EngineComputer.egt(values).compactMap { $0 }.max() : nil
-        let tankMax = max(10.0, AircraftProfile.current.fuelFullGal / 2.0)
+        let cht = isLive ? EngineComputer.cht(values).prefix(profile.cylinders).compactMap { $0 }.max() : nil
+        let egt = isLive ? EngineComputer.egt(values).prefix(profile.cylinders).compactMap { $0 }.max() : nil
+        let tankMax = max(10.0, profile.fuelFullGal / 2.0)
         return VStack(spacing: 6) {
             GaugeBar(name: "% PWR", value: percent, range: 0...100)
-            GaugeBar(name: "RPM", value: value(.rpm), range: 0...2700, limit: 2710)
-            GaugeBar(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...31)
+            GaugeBar(name: "RPM", value: value(.rpm), range: 0...profile.maxRPM,
+                     caution: profile.cautionRPM, limit: profile.maxRPM)
+            GaugeBar(name: "MAN IN", value: value(.manifold), format: "%.1f", range: 10...profile.maxMAP)
             GaugeBar(name: "FFLOW GPH", value: isLive ? EngineComputer.gph(values) : nil,
-                     format: "%.1f", range: 0...30)
+                     format: "%.1f", range: 0...profile.maxFuelFlow)
             GaugeBar(name: "OIL °F", value: isLive ? EngineComputer.oilTempF(values) : nil,
-                     range: 0...250, caution: 220, limit: 240)
+                     range: 0...max(250, profile.redlineOilTemp + 10),
+                     caution: profile.cautionOilTemp, limit: profile.redlineOilTemp)
             GaugeBar(name: "OIL PSI", value: value(.oilPressure), range: 0...100)
-            GaugeBar(name: "CHT °F", value: cht, range: 0...500, caution: 420, limit: 460)
+            GaugeBar(name: "CHT °F", value: cht,
+                     range: 0...max(260, profile.redlineCHT + 40),
+                     caution: profile.cautionCHT, limit: profile.redlineCHT)
             GaugeBar(name: "EGT °F", value: egt, range: 0...1800)
             GaugeBar(name: "FUEL L GAL", value: value(.fuelLeft).map(EngineComputer.tankGallons), format: "%.1f", range: 0...tankMax)
             GaugeBar(name: "FUEL R GAL", value: value(.fuelRight).map(EngineComputer.tankGallons), format: "%.1f", range: 0...tankMax)
-            GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f", range: 0...32, limit: 30)
+            GaugeBar(name: "VOLTS", value: value(.volts), format: "%.1f",
+                     range: 0...max(32, profile.maxVolts + 2), limit: profile.maxVolts)
         }
         .padding(8)
         .frame(width: width)
@@ -470,18 +490,6 @@ struct MFDView: View {
     }
 
     // MARK: - Active flight plan
-
-    private var cumulative: [Int: Double] {
-        let plan = navigator.plan
-        guard let active = navigator.active, navigator.offPlan == nil, plan.indices.contains(active),
-              var total = navigator.guidance?.distance else { return [:] }
-        var result = [active: total]
-        for index in plan.indices where index > active {
-            total += plan[index - 1].point.distance(to: plan[index].point)
-            result[index] = total
-        }
-        return result
-    }
 
     private func value(_ column: Column, _ index: Int, _ total: Double?) -> String {
         let waypoint = navigator.plan[index]
@@ -500,23 +508,22 @@ struct MFDView: View {
         case .ete:
             let shown = current ? navigator.guidance?.distance : leg
             guard let shown, speed > 30 else { return "__:__" }
-            return clock(shown / speed * 3600)
+            return Navigator.formatETE(shown / speed * 3600)
         case .eta:
             guard let total, speed > 30 else { return "__:__" }
-            return Date().addingTimeInterval(total / speed * 3600)
-                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            return Navigator.formatETA(total / speed * 3600, useUTC: navTimeUTC)
         }
     }
 
     private func hidden(_ index: Int) -> Bool {
-        guard collapse, let name = navigator.plan[index].airway else { return false }
-        if navigator.plan.indices.contains(navigator.active ?? -1),
-           navigator.plan[navigator.active!].airway == name { return false }
-        return navigator.plan.indices.contains(index + 1) && navigator.plan[index + 1].airway == name
+        guard collapse else { return false }
+        let allAirways = Set(navigator.plan.compactMap(\.airway))
+        return navigator.isAirwayCollapsedRow(at: index, collapsedAirways: allAirways)
     }
 
     private var flightPlan: some View {
-        let totals = cumulative
+        let totals = navigator.cumulativeDistances()
+        let activeIdx = navigator.offPlan == nil ? navigator.active : nil
         let columns = [column1, column2, column3]
         return VStack(spacing: 4) {
             HStack {
@@ -573,7 +580,9 @@ struct MFDView: View {
                                                                     tempComp: isTC, pilotEdited: waypoint.target != nil)
                                                 .frame(width: 100, alignment: .trailing)
                                         } else {
-                                            Text(value(column, index, totals[index]))
+                                            let rowTotal: Double? = totals.indices.contains(index) && (activeIdx.map { index >= $0 } ?? (navigator.offPlan == nil))
+                                                ? totals[index] : nil
+                                            Text(value(column, index, rowTotal))
                                                 .frame(width: 100, alignment: .trailing)
                                         }
                                     }
@@ -806,10 +815,10 @@ struct MFDView: View {
                                     }
                                     .padding(10)
                                     .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(
+                                    .overlay {
                                         RoundedRectangle(cornerRadius: 8)
                                             .stroke(justLoaded || inStandby ? Color.green.opacity(0.75) : Color.clear, lineWidth: 1)
-                                    )
+                                    }
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -876,7 +885,7 @@ struct MFDView: View {
                 let color: Color = item.ident == waypoint.ident ? magenta : item.type == "A" ? .cyan : .green
                 context.stroke(Path(ellipseIn: CGRect(x: at.x - 5, y: at.y - 5, width: 10, height: 10)),
                                with: .color(color), lineWidth: 2)
-                context.draw(Text(item.ident).font(.caption).foregroundColor(color),
+                context.draw(Text(item.ident).font(.caption).foregroundStyle(color),
                              at: CGPoint(x: at.x, y: at.y + 14))
             }
         }

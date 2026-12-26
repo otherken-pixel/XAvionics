@@ -29,10 +29,10 @@ enum AIProviderID: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var keyPlaceholder: String {
         switch self {
-        case .gemini: return "Paste GEMINI_API_KEY"
-        case .grok: return "Paste XAI_API_KEY"
-        case .openai: return "Paste OPENAI_API_KEY"
-        case .claude: return "Paste ANTHROPIC_API_KEY"
+        case .gemini: return "Paste your Gemini API key"
+        case .grok: return "Paste your Grok API key"
+        case .openai: return "Paste your OpenAI API key"
+        case .claude: return "Paste your Claude API key"
         }
     }
 }

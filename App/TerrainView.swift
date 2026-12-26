@@ -94,9 +94,9 @@ struct TerrainView: View {
         }
 
         // Range labels
-        ctx.draw(Text("\(Int(range)) NM").font(.system(size: 13, weight: .bold).monospacedDigit()).foregroundColor(.cyan),
+        ctx.draw(Text("\(Int(range)) NM").font(.system(size: 13, weight: .bold).monospacedDigit()).foregroundStyle(.cyan),
                  at: CGPoint(x: anchor.x - outerR * 0.52, y: anchor.y - outerR * 0.84))
-        ctx.draw(Text("\(Int(range / 2)) NM").font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(.cyan),
+        ctx.draw(Text("\(Int(range / 2)) NM").font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundStyle(.cyan),
                  at: CGPoint(x: anchor.x - innerR * 0.52, y: anchor.y - innerR * 0.84))
 
         // Heading label at top of ring
@@ -105,7 +105,7 @@ struct TerrainView: View {
         let hdgRect = CGRect(x: anchor.x - 32, y: anchor.y - outerR - 14, width: 64, height: 24)
         ctx.fill(Path(hdgRect), with: .color(.black))
         ctx.stroke(Path(hdgRect), with: .color(.white), lineWidth: 1)
-        ctx.draw(Text(hdgLabel).font(.system(size: 14, weight: .bold, design: .monospaced)).foregroundColor(.white),
+        ctx.draw(Text(hdgLabel).font(.system(size: 14, weight: .bold, design: .monospaced)).foregroundStyle(.white),
                  at: CGPoint(x: hdgRect.midX, y: hdgRect.midY))
 
         // Flight plan overlay
@@ -163,6 +163,20 @@ struct TerrainView: View {
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
                 }
+                if let error = terrain.lastError, !terrain.isDownloading {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(error).foregroundStyle(.white)
+                        Button("Retry") { terrain.retryFailedTiles() }
+                            .font(.caption.bold())
+                            .foregroundStyle(.cyan)
+                            .buttonStyle(.plain)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.7), lineWidth: 1) }
+                }
             }
 
             VStack(alignment: .leading, spacing: 3) {
@@ -213,7 +227,7 @@ struct TerrainView: View {
             Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 .padding(.horizontal, 10).frame(minWidth: 64, minHeight: 34)
                 .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.7), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.7), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }

@@ -281,11 +281,11 @@ final class FlightSimulator: ObservableObject {
             .selectedAltitude: min(cruiseAltFt, max(3000, ((depFieldElevFt + 2500) / 500).rounded() * 500)),
             .selectedVerticalSpeed: 0,
             .selectedAirspeed: Double(profile.vy),
-            .vso: Double(max(45, profile.vr - 11)),
-            .vs1: Double(profile.vr),
-            .vfe: 119,
-            .vno: 178,
-            .vne: 204,
+            .vso: profile.vso,
+            .vs1: profile.vs1,
+            .vfe: profile.vfe,
+            .vno: profile.vno,
+            .vne: profile.vne,
             .com1Active: initCom1,
             .com1Standby: stbyCom1,
             .com2Active: initCom2,
@@ -618,7 +618,7 @@ final class FlightSimulator: ObservableObject {
             ias = 0; vs = 0; pitch = 0; roll = 0
             alt = localGroundFt
             // Auto-start taxi if pilot pushes throttle above 25%
-            if throttle > 0.25 { phase = .taxi }
+            if throttle > 0.25 && phase != .taxi { phase = .taxi }
 
         case .taxi:
             let distToThresh = pos.distance(to: takeoffRunway.threshold)
@@ -639,7 +639,7 @@ final class FlightSimulator: ObservableObject {
             ias = 0; vs = 0; pitch = 0; roll = 0
             alt = localGroundFt
             // Auto-start takeoff roll if pilot pushes throttle above 70%
-            if throttle > 0.70 { phase = .takeoffRoll }
+            if throttle > 0.70 && phase != .takeoffRoll { phase = .takeoffRoll }
 
         case .takeoffRoll:
             let rwyHdgMag = normalized(takeoffRunway.headingTrue - magVar)
@@ -653,7 +653,7 @@ final class FlightSimulator: ObservableObject {
                 vs = max(0, (ias - vr + 4) * 55.0)
                 alt = max(localGroundFt, alt + (vs / 60.0) * dt)
                 if alt > localGroundFt + 35 {
-                    phase = .climb
+                    if phase != .climb { phase = .climb }
                     flaps = 0
                 }
             } else {
@@ -670,7 +670,7 @@ final class FlightSimulator: ObservableObject {
             if ias < 1.0 {
                 ias = 0
                 throttle = 0.08
-                phase = .ramp
+                if phase != .ramp { phase = .ramp }
                 let departure = Runway(threshold: depRunwayThreshold, headingTrue: depRunwayHeadingTrue, elevationFt: depFieldElevFt)
                 let destination = destRunwayThreshold.map {
                     Runway(threshold: $0, headingTrue: destRunwayHeadingTrue ?? 0, elevationFt: destFieldElevFt)
@@ -746,7 +746,7 @@ final class FlightSimulator: ObservableObject {
                         link.setOfflineValue(.togaStatus, 0)
                         link.setOfflineValue(.altitudeMode, 2)
                         link.setOfflineValue(.altitudeHoldFt, altSel)
-                        phase = .climb
+                        if phase != .climb { phase = .climb }
                     }
                 } else if (link.values[.glideslopeMode] ?? 0) >= 2 {
                     let vDots = link.values[.verticalDots] ?? 0
@@ -754,7 +754,7 @@ final class FlightSimulator: ObservableObject {
                     let nomFpm = -max(ias, 85) * 5.2
                     targetVS = max(-1200, min(200, nomFpm - vDots * 260.0))
                     targetIAS = Double(profile.vref + (flaps >= 2 ? 0 : flaps == 1 ? 10 : 18))
-                    phase = .approach
+                    if phase != .approach { phase = .approach }
                 } else if (link.values[.vsMode] ?? 0) >= 2 {
                     targetVS = link.values[.selectedVerticalSpeed] ?? 0
                     let towardAltSel = (altSel - indicatedAlt) * targetVS > 0
@@ -821,15 +821,19 @@ final class FlightSimulator: ObservableObject {
                 let gsCaptured = (link.values[.glideslopeMode] ?? 0) >= 2
                 let descendingNearDest = (vs < -120 || phase == .descent) && distDest < 10 && agl < 3500
                     && (departureIdent == destinationIdent ? agl > 300 : distDep > 3.0)
+                let newPhase: SimFlightPhase
                 if gsCaptured || descendingNearDest {
-                    phase = .approach
+                    newPhase = .approach
                 } else if vs > 250 {
-                    phase = .climb
+                    newPhase = .climb
                 } else if vs < -250 {
-                    phase = .descent
+                    newPhase = .descent
                 } else if agl > 1200 {
-                    phase = .cruise
+                    newPhase = .cruise
+                } else {
+                    newPhase = phase
                 }
+                if phase != newPhase { phase = newPhase }
             }
 
             // Smooth flare & touchdown when descending to runway elevation
@@ -845,7 +849,7 @@ final class FlightSimulator: ObservableObject {
             if alt <= localGroundFt {
                 alt = localGroundFt
                 vs = 0
-                phase = .landingRoll
+                if phase != .landingRoll { phase = .landingRoll }
                 link.setOfflineValue(.autopilot, 0)
                 link.setOfflineValue(.glideslopeMode, 0)
                 link.setOfflineValue(.approachMode, 0)
@@ -1140,37 +1144,35 @@ final class FlightSimulator: ObservableObject {
         }
 
         // 2. Check nearest VOR matching frequency in NavDatabase
-        if let db = navigator?.database {
-            let vors = db.nearby(pos, radius: 130).filter { $0.type == "V" && $0.runway == freq }
-            if let vor = vors.min(by: { pos.distance(to: $0.point) < pos.distance(to: $1.point) }) {
-                let dist = pos.distance(to: vor.point)
-                guard dist <= 130.0 else { return nil }
-                let bearingToMag = normalized(pos.bearing(to: vor.point) - magVar)
-                let diff = normalized(bearingToMag - obsMag + 180) - 180
-                let isFrom = abs(diff) > 90
-                let errDeg: Double
-                if isFrom {
-                    let fromRadial = normalized(bearingToMag + 180)
-                    errDeg = normalized(obsMag - fromRadial + 180) - 180
-                } else {
-                    errDeg = diff
-                }
-                // VOR full scale = ±10° = 2.5 dots (4°/dot)
-                let hdef = max(-2.5, min(2.5, errDeg / 4.0))
-                return RadioNavSignal(
-                    received: true,
-                    hdefDots: hdef,
-                    vdefDots: 0,
-                    hasGs: false,
-                    hasDme: true,
-                    dmeDist: dist,
-                    bearingMag: bearingToMag,
-                    fromTo: isFrom ? 2 : 1,
-                    courseMag: obsMag,
-                    isLocalizer: false,
-                    distToThresholdNM: nil
-                )
+        if let db = navigator?.database,
+           let vor = db.nearestVOR(frequency: freq, near: pos, radius: 130) {
+            let dist = pos.distance(to: vor.point)
+            guard dist <= 130.0 else { return nil }
+            let bearingToMag = normalized(pos.bearing(to: vor.point) - magVar)
+            let diff = normalized(bearingToMag - obsMag + 180) - 180
+            let isFrom = abs(diff) > 90
+            let errDeg: Double
+            if isFrom {
+                let fromRadial = normalized(bearingToMag + 180)
+                errDeg = normalized(obsMag - fromRadial + 180) - 180
+            } else {
+                errDeg = diff
             }
+            // VOR full scale = ±10° = 2.5 dots (4°/dot)
+            let hdef = max(-2.5, min(2.5, errDeg / 4.0))
+            return RadioNavSignal(
+                received: true,
+                hdefDots: hdef,
+                vdefDots: 0,
+                hasGs: false,
+                hasDme: true,
+                dmeDist: dist,
+                bearingMag: bearingToMag,
+                fromTo: isFrom ? 2 : 1,
+                courseMag: obsMag,
+                isLocalizer: false,
+                distToThresholdNM: nil
+            )
         }
         return nil
     }

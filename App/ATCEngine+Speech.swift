@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import QuartzCore
 import Speech
 
 extension ATCEngine {
@@ -59,18 +60,29 @@ extension ATCEngine {
 
             let inputNode = audioEngine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
+            var lastMeterUpdate: CFTimeInterval = 0
+            var lastQuantizedLevel: Float = -1
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
                 request.append(buffer)
-                // Compute RMS level for live PTT mic bar
+                // Compute RMS level for live PTT mic bar, throttled to ~15 Hz and quantized to 5% steps
+                let now = CACurrentMediaTime()
+                guard now - lastMeterUpdate >= 0.066 else { return }
                 guard let ch = buffer.floatChannelData?[0] else { return }
                 let count = Int(buffer.frameLength)
                 guard count > 0 else { return }
                 var sum: Float = 0
                 for i in 0..<count { sum += ch[i] * ch[i] }
                 let rms = sqrt(sum / Float(count))
-                let normalizedLvl = min(1.0, max(0.0, rms * 14.0))
+                let norm = min(1.0, max(0.0, rms * 14.0))
+                let quantized = (norm * 20).rounded() / 20
+                lastMeterUpdate = now
+                guard quantized != lastQuantizedLevel else { return }
+                lastQuantizedLevel = quantized
                 Task { @MainActor [weak self] in
-                    self?.micInputLevel = normalizedLvl
+                    guard let self else { return }
+                    if self.micInputLevel != quantized {
+                        self.micInputLevel = quantized
+                    }
                 }
             }
 

@@ -42,6 +42,7 @@ struct RootView: View {
     @AppStorage(SettingKey.duoSplitRightPane) private var duoSplitRightPane = "MFD"
     @AppStorage("floatingPTTEnabled") private var floatingPTTEnabled = !ProcessInfo.processInfo.isiOSAppOnMac
     @AppStorage(SettingKey.gduFullPFD) private var gduFullPFD = false
+    @AppStorage("didCompleteOnboarding") private var didCompleteOnboarding = false
     /// What this window shows when unfolded / full-screen.
     @Binding var screen: Screen
     /// Plain reference to the shared cockpit so RootView never re-evaluates on 20–30 Hz telemetry ticks.
@@ -50,6 +51,7 @@ struct RootView: View {
     @EnvironmentObject private var entitlements: EntitlementManager
     @EnvironmentObject private var demoMode: DemoModeManager
 
+    @State private var showFirstLaunch = false
     @State private var showSettings = false
     @State private var showStore = false
     @State private var showInstructor = false
@@ -198,11 +200,11 @@ struct RootView: View {
                     HStack(spacing: 4) {
                         pfd
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
+                            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1) }
                         if !gduFullPFD {
                             mfd(splitFull: true)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
+                                .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1) }
                         }
                     }
                     .frame(height: topHeight)
@@ -210,11 +212,11 @@ struct RootView: View {
                     HStack(spacing: 4) {
                         controls(topPadding: 8)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
+                            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1) }
 
                         navigatorUnit(1, topPadding: 4)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1))
+                            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.22), lineWidth: 1) }
                     }
                     .frame(height: bottomHeight)
                 }
@@ -331,7 +333,7 @@ struct RootView: View {
                         .frame(width: drawerWidth)
                         .frame(maxHeight: max(300, proxy.size.height - topOffset - 10))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                        .overlay { RoundedRectangle(cornerRadius: 14).stroke(Color.cyan.opacity(0.45), lineWidth: 1) }
                         .shadow(color: .black.opacity(0.65), radius: 14)
                         .padding(.top, topOffset)
                         .padding(.trailing, 10)
@@ -359,27 +361,49 @@ struct RootView: View {
                             }
                             .accessibilityLabel("Show Flight Trainer Bar")
                         }
+                        if metrics.posture == .compactCover && !session.isLive {
+                            Button {
+                                bench.toggle()
+                                navigator.release()
+                                link.start(host: host)
+                                CockpitHaptics.modeEngage()
+                            } label: {
+                                Text(session.isBench ? "Trainer ON" : "Offline")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(session.isBench ? .black : .cyan)
+                                    .padding(.horizontal, 8).padding(.vertical, 5)
+                                    .background(session.isBench ? Color.cyan : Color.cyan.opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Toggle Offline Flight Trainer")
+                        }
                         if metrics.posture != .compactCover && !(metrics.posture == .flexTabletop && autoFlexPose) {
                             QuickLayoutToggleButton(screen: $screen)
+                            ScreenSwitcherButton(
+                                screen: $screen,
+                                isDuoUnfolded: metrics.isDuoUnfolded,
+                                deviceClass: DeviceClass.from(metrics: metrics),
+                                supportsWindows: supportsWindows,
+                                onOpenWindow: { openWindow(value: $0) }
+                            )
                         }
-                        ScreenSwitcherButton(
-                            screen: $screen,
-                            isDuoUnfolded: metrics.isDuoUnfolded,
-                            deviceClass: DeviceClass.from(metrics: metrics),
-                            supportsWindows: supportsWindows,
-                            onOpenWindow: { openWindow(value: $0) }
-                        )
                         InstructorToolbarButton(tracker: cockpit.tracker) {
                             showInstructor = true
                             CockpitHaptics.softkeyTap()
                         }
                         Button {
-                            withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
+                            if usingSplit {
+                                duoSplitRightPane = (duoSplitRightPane == "ATC") ? "MFD" : "ATC"
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
+                            }
+                            cockpit.atc.markATCRead()
                             CockpitHaptics.softkeyTap()
                         } label: {
+                            let atcActive = usingSplit ? (duoSplitRightPane == "ATC") : (showATC || screen == .atcCoach)
                             Image(systemName: "waveform.and.mic")
                                 .font(.body)
-                                .foregroundStyle(showATC ? .cyan : (cockpit.atc.filedIFRFlight != nil ? .green : .gray))
+                                .foregroundStyle(atcActive ? .cyan : (cockpit.atc.filedIFRFlight != nil ? .green : .gray))
                                 .padding(6)
                         }
                         .accessibilityLabel("AI IFR ATC & Radio Coach")
@@ -392,7 +416,7 @@ struct RootView: View {
                     }
                     .foregroundStyle(.gray)
                     .background(Color.black.opacity(0.72), in: Capsule())
-                    .overlay(Capsule().stroke(Color(white: 0.25), lineWidth: 1))
+                    .overlay { Capsule().stroke(Color(white: 0.25), lineWidth: 1) }
                     .padding(metrics.topTrailingOcclusionPadding)
                 }
 
@@ -421,7 +445,7 @@ struct RootView: View {
                             }
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(Color.black.opacity(0.88), in: Capsule())
-                            .overlay(Capsule().stroke(Color.cyan.opacity(0.65), lineWidth: 1.2))
+                            .overlay { Capsule().stroke(Color.cyan.opacity(0.65), lineWidth: 1.2) }
                             .shadow(color: .black.opacity(0.6), radius: 10)
                         }
                         .buttonStyle(.plain)
@@ -433,8 +457,31 @@ struct RootView: View {
                 NavigatorAlertsHost(navigator: navigator)
             }
         }
+        .environment(\.cockpitLink, cockpit.link)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .sheet(isPresented: $showFirstLaunch) {
+            FirstLaunchSheet(
+                initialHost: host,
+                discoveredHost: session.discoveredHost,
+                onConnectXPlane: { chosenHost in
+                    didCompleteOnboarding = true
+                    bench = false
+                    host = chosenHost
+                    navigator.release()
+                    link.start(host: chosenHost)
+                },
+                onStartOfflineTrainer: {
+                    didCompleteOnboarding = true
+                    bench = true
+                    navigator.release()
+                    link.start(host: host)
+                },
+                onDismiss: {
+                    didCompleteOnboarding = true
+                }
+            )
+        }
         .sheet(isPresented: $showInstructor) {
             InstructorView()
                 .cockpitEnvironment(cockpit, entitlements: entitlements, demoMode: demoMode)
@@ -463,7 +510,9 @@ struct RootView: View {
             cockpit.keyboard.onToggleATCDrawer = {
                 withAnimation(.easeInOut(duration: 0.2)) { showATC.toggle() }
             }
-            if host.isEmpty && !bench && session.discoveredHost == nil { showSettings = true }
+            if !didCompleteOnboarding && host.isEmpty && !bench && session.discoveredHost == nil {
+                showFirstLaunch = true
+            }
         }
         .onChange(of: screen) { _, new in
             UserDefaults.standard.set(new.rawValue, forKey: SettingKey.screen)
@@ -747,7 +796,7 @@ private struct ScreenSwitcherPopover: View {
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
             .background(active ? Color.cyan : Color(white: 0.18), in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(active ? Color.cyan : Color(white: 0.28), lineWidth: 1))
+            .overlay { RoundedRectangle(cornerRadius: 9).stroke(active ? Color.cyan : Color(white: 0.28), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -854,7 +903,6 @@ private struct DockedTrainerTopBar: View {
             .popover(isPresented: $showSimControls) {
                 SimControlsPopover()
                     .environmentObject(simulator)
-                    .environmentObject(link)
                     .environmentObject(atc)
                     .environmentObject(connext)
             }
@@ -935,6 +983,111 @@ private struct DockedTrainerTopBar: View {
     }
 }
 
+/// Compact, dismissible first-run welcome sheet so initial launch never blocks the cockpit
+/// with the full Settings form.
+private struct FirstLaunchSheet: View {
+    @State private var hostText: String
+    let discoveredHost: String?
+    let onConnectXPlane: (String) -> Void
+    let onStartOfflineTrainer: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    init(
+        initialHost: String,
+        discoveredHost: String?,
+        onConnectXPlane: @escaping (String) -> Void,
+        onStartOfflineTrainer: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self._hostText = State(initialValue: initialHost.isEmpty ? (discoveredHost ?? "") : initialHost)
+        self.discoveredHost = discoveredHost
+        self.onConnectXPlane = onConnectXPlane
+        self.onStartOfflineTrainer = onStartOfflineTrainer
+        self.onDismiss = onDismiss
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                VStack(spacing: 6) {
+                    Image(systemName: "airplane.circle.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.cyan)
+                    Text("Welcome to XAVIONICS")
+                        .font(.title2.bold())
+                    Text("Connect to X-Plane 12 on your network or launch the standalone Offline Flight Trainer.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.top, 8)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Connect to X-Plane 12")
+                        .font(.headline)
+                    TextField("Auto-discover or IP (e.g. 192.168.1.20)", text: $hostText)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                    if let found = discoveredHost {
+                        Button("Use discovered X-Plane at \(found)") {
+                            hostText = found
+                        }
+                        .font(.caption.bold())
+                        .foregroundStyle(.cyan)
+                    }
+                    Button {
+                        onConnectXPlane(hostText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        dismiss()
+                    } label: {
+                        Text("Connect to X-Plane 12")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+                }
+                .padding(14)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No Simulator Running?")
+                        .font(.headline)
+                    Text("Fly 22 IFR/VFR scenarios with live ATIS, virtual ATC, and full G500 TXi + GTN 650Xi + GFC 500 avionics offline.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        onStartOfflineTrainer()
+                        dismiss()
+                    } label: {
+                        Text("Start Offline Flight Trainer")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                }
+                .padding(14)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Dismiss") {
+                        onDismiss()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
 struct SettingsView: View {
     @State var host: String
     @State var screen: Screen
@@ -944,11 +1097,15 @@ struct SettingsView: View {
     @EnvironmentObject private var computer: EngineComputer
     @EnvironmentObject private var atc: ATCEngine
     @EnvironmentObject private var panelSync: PanelSync
+    @EnvironmentObject private var connext: ConnextBridge
     @EnvironmentObject private var fmsBridge: XPlaneFMSBridge
     @EnvironmentObject private var link: XPlaneLink
+    @EnvironmentObject private var rsg: RealSimGearGFC500
+    @EnvironmentObject private var midi: MIDIKnobController
     @EnvironmentObject private var keyboard: KeyboardShortcutManager
     @EnvironmentObject private var entitlements: EntitlementManager
     @EnvironmentObject private var demoMode: DemoModeManager
+    @ObservedObject private var audio = CockpitAudio.shared
     @AppStorage(SettingKey.aircraftProfile) private var profileID = AircraftProfile.sr22G1.id
     @AppStorage(SettingKey.oilTempSourceUnit) private var oilTempSourceUnit = EngineComputer.OilTempSourceUnit.auto.rawValue
     @AppStorage(SettingKey.vr) private var vr = 70
@@ -1050,17 +1207,6 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if bench {
-                        LabeledContent("Tail Number") {
-                            TextField("N224SR", text: $atc.tailNumber)
-                                .textInputAutocapitalization(.characters)
-                                .autocorrectionDisabled()
-                                .multilineTextAlignment(.trailing)
-                        }
-                        LabeledContent("ATC Aircraft Type") {
-                            TextField(activeProfile.atcTelephony, text: $atc.customAircraftType)
-                                .autocorrectionDisabled()
-                                .multilineTextAlignment(.trailing)
-                        }
                         Picker("Radio Coach Mode", selection: $atc.coachMode) {
                             ForEach(RadioCoachMode.allCases) { mode in
                                 Text(mode.rawValue).tag(mode)
@@ -1088,6 +1234,10 @@ struct SettingsView: View {
                         if let found = discoveredHost {
                             Button("Use discovered X-Plane at \(found)") { host = found }
                                 .foregroundStyle(.cyan)
+                        }
+                        Button("Reconnect") {
+                            link.start(host: host)
+                            CockpitHaptics.softkeyTap()
                         }
                     }
                     LabeledContent("Connection", value: link.isLive
@@ -1131,6 +1281,143 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Section("ForeFlight & Connext") {
+                    Toggle("Wi-Fi Flight Stream Bridge (:8765)", isOn: $connext.wifiBridgeEnabled)
+                    if let url = connext.bridgeURLString {
+                        LabeledContent("Bridge URL") {
+                            Text(url)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                    Button("Rotate Access Code") {
+                        connext.rotateAccessCode()
+                        CockpitHaptics.softkeyTap()
+                    }
+                    Toggle("Auto-Import Flight Plans from Clipboard", isOn: $connext.watchClipboard)
+                    Toggle("Broadcast GDL90 Ownship & Traffic (:4000)", isOn: $connext.gdl90Enabled)
+                    if connext.gdl90Enabled {
+                        LabeledContent("GDL90 Packets Sent", value: "\(connext.gdl90PacketsSent)")
+                            .font(.caption.monospacedDigit())
+                    }
+                    LabeledContent("Bridge Status", value: connext.lastStatus)
+                        .font(.caption)
+                }
+                Section("Hardware & External Devices") {
+                    Toggle("Auto-Connect RealSimGear GFC 500", isOn: $rsg.enabled)
+                    Toggle("Physical GFC 500 Mode (Show GI 275 Standby on Screen)", isOn: $rsg.physicalReplacesOnScreen)
+                    HStack {
+                        Circle().fill(rsg.isConnected ? Color.green : Color.orange).frame(width: 10, height: 10)
+                        Text(rsg.statusText).font(.subheadline)
+                        Spacer()
+                        if rsg.isConnected {
+                            Button("Disconnect") { rsg.disconnect() }
+                        } else {
+                            Button("Scan USB") { rsg.scanAndConnect() }
+                        }
+                    }
+                    if let err = rsg.lastError {
+                        Text("RealSimGear Error: \(err)").font(.caption).foregroundStyle(.red)
+                    }
+                    if !rsg.availablePorts.isEmpty {
+                        Picker("USB Serial Port", selection: Binding(
+                            get: { rsg.selectedPort },
+                            set: { rsg.connect(port: $0) }
+                        )) {
+                            Text("None").tag("")
+                            ForEach(rsg.availablePorts, id: \.self) { port in
+                                Text(URL(fileURLWithPath: port).lastPathComponent).tag(port)
+                            }
+                        }
+                    }
+                    if !rsg.deviceBanner.isEmpty {
+                        LabeledContent("Firmware", value: rsg.deviceBanner).font(.caption.monospaced())
+                    }
+                    LabeledContent("Last Serial Token", value: rsg.lastRawToken).font(.caption.monospaced())
+                    DisclosureGroup("Customize / Learn GFC 500 Tokens") {
+                        ForEach(RealSimGearGFC500.GFCAction.allCases) { action in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(action.rawValue).font(.subheadline)
+                                    Text(rsg.customBindings[action] ?? "Default RSG mapping")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if rsg.learningAction == action {
+                                    Button("Press / Turn…") { rsg.learningAction = nil }
+                                        .buttonStyle(.borderedProminent).tint(.orange)
+                                } else {
+                                    Button("Learn") { rsg.learningAction = action }
+                                        .buttonStyle(.bordered)
+                                }
+                                if rsg.customBindings[action] != nil {
+                                    Button(role: .destructive) { rsg.clearCustomBinding(for: action) } label: {
+                                        Image(systemName: "xmark.circle")
+                                    }
+                                    .accessibilityLabel("Clear binding for \(action.rawValue)")
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        if !rsg.customBindings.isEmpty {
+                            Button("Reset All to RSG Defaults", role: .destructive) { rsg.clearAllCustomBindings() }
+                        }
+                    }
+
+                    Toggle("Master Cockpit Audio (Cavalry Charge, C-Chord)", isOn: $audio.enabled)
+                    Toggle("Voice Callouts (Minimums, 500, Traffic, Terrain)", isOn: $audio.voiceEnabled)
+                        .disabled(!audio.enabled)
+                    HStack {
+                        Button("Test Cavalry Charge") { audio.playAutopilotDisconnect() }
+                        Spacer()
+                        Button("Test Minimums") { audio.callMinimums() }
+                    }
+
+                    HStack {
+                        Text(midi.connectedSources.isEmpty ? "No MIDI devices connected" : midi.connectedSources.joined(separator: ", "))
+                            .font(.caption).foregroundStyle(midi.connectedSources.isEmpty ? Color.secondary : Color.green)
+                        Spacer()
+                        Button("Reconnect") {
+                            midi.reconnect()
+                            CockpitHaptics.softkeyTap()
+                        }
+                    }
+                    if let err = midi.lastError {
+                        Text("MIDI Error: \(err)").font(.caption).foregroundStyle(.red)
+                    }
+                    Toggle("Relative Endless Encoders (e.g. X-Touch MC Mode)", isOn: $midi.relativeEncoders)
+                    LabeledContent("Last MIDI Event", value: midi.lastEventDescription)
+                        .font(.caption.monospaced())
+                    DisclosureGroup("CoreMIDI Rotary Knob Bindings") {
+                        ForEach(MIDIKnobController.Action.allCases) { action in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(action.rawValue).font(.subheadline)
+                                    Text(midi.bindings[action]?.label ?? "Not bound")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if midi.learningAction == action {
+                                    Button("Twist / Press…") { midi.learningAction = nil }
+                                        .buttonStyle(.borderedProminent).tint(.orange)
+                                } else {
+                                    Button("Learn") { midi.learningAction = action }
+                                        .buttonStyle(.bordered)
+                                }
+                                if midi.bindings[action] != nil {
+                                    Button(role: .destructive) { midi.clearBinding(for: action) } label: {
+                                        Image(systemName: "xmark.circle")
+                                    }
+                                    .accessibilityLabel("Clear binding for \(action.rawValue)")
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        if !midi.bindings.isEmpty {
+                            Button("Clear All MIDI Bindings", role: .destructive) { midi.clearAllBindings() }
+                        }
+                    }
+                }
                 Section("Engine Telemetry Units") {
                     Picker("Oil Temp Dataref Unit", selection: $oilTempSourceUnit) {
                         ForEach(EngineComputer.OilTempSourceUnit.allCases, id: \.rawValue) { unit in
@@ -1143,6 +1430,11 @@ struct SettingsView: View {
                     HStack {
                         Button("Push Plan to X-Plane") { fmsBridge.pushActivePlanNow() }
                             .disabled(!fmsBridge.isBridgeConnected || panelSync.role == .companion)
+                        Spacer()
+                        Button("Reconnect") {
+                            fmsBridge.restart()
+                            CockpitHaptics.softkeyTap()
+                        }
                         Spacer()
                         Button("Export .fms File") { _ = fmsBridge.exportActivePlanToFMSFile() }
                     }
@@ -1180,22 +1472,22 @@ struct SettingsView: View {
                         ForEach(availableScreens, id: \.self) { Text($0.pickerTitle) }
                     }
                 }
-                Section("Avionics Store") {
-                    Button {
-                        showStore = true
-                        CockpitHaptics.softkeyTap()
-                    } label: {
-                        Label("Avionics Store / Upgrades", systemImage: "cart")
-                    }
-                    Text(AvionicsFeatureFlag.isStoreEnabled
-                         ? "Buy extra panel packs, restore purchases, or try a demo."
-                         : "Coming Soon — extra panel packs are not on sale yet. The current SR22 suite stays free.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Restore Purchases") {
-                        Task {
-                            try? await entitlements.restore()
+                if AvionicsFeatureFlag.isStoreEnabled {
+                    Section("Avionics Store") {
+                        Button {
+                            showStore = true
                             CockpitHaptics.softkeyTap()
+                        } label: {
+                            Label("Avionics Store / Upgrades", systemImage: "cart")
+                        }
+                        Text("Buy extra panel packs, restore purchases, or try a demo.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Restore Purchases") {
+                            Task {
+                                try? await entitlements.restore()
+                                CockpitHaptics.softkeyTap()
+                            }
                         }
                     }
                 }
@@ -1302,7 +1594,7 @@ private struct ControlsPanelSlot: View {
     var body: some View {
         let view = ControlsView(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
                                 gfc: telemetry.gfcStatus, toggleTrack: { link.toggleTrackMode() },
-                                toggleESP: { link.toggleESP() }, setESPInterrupted: { link.espInterrupted = $0 },
+                                toggleESP: { link.toggleESP() }, setESPInterrupted: { link.setESPInterrupted($0) },
                                 toggleVFR: { link.toggleVFRSquawk() },
                                 values: telemetry.values, isLive: telemetry.isLive, identUntil: telemetry.identUntil,
                                 topPadding: topPadding, fitted: fitted,
@@ -1324,6 +1616,8 @@ private struct CompactGFCPanelSlot: View {
         CompactGFC500Bar(navigator: navigator, level: { link.levelFlight() }, nudge: { link.nudge($0) },
                          values: telemetry.values, isLive: telemetry.isLive,
                          identUntil: telemetry.identUntil, gfc: telemetry.gfcStatus,
+                         toggleESP: { link.toggleESP() },
+                         setESPInterrupted: { link.setESPInterrupted($0) },
                          toggleVFR: { link.toggleVFRSquawk() },
                          set: { link.set($0, to: $1) }, press: { link.press($0) })
     }
@@ -1354,6 +1648,7 @@ private extension View {
         demoMode: DemoModeManager
     ) -> some View {
         self
+            .environment(\.cockpitLink, cockpit.link)
             .environmentObject(cockpit.link)
             .environmentObject(cockpit.navigator)
             .environmentObject(cockpit.computer)

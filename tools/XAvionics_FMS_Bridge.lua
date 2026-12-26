@@ -14,6 +14,9 @@ local ffi = require("ffi")
 local XAVIONICS_HOST = "127.0.0.1" -- Auto-updated to whichever Mac/iPad IP sends packets to port 49106
 local XAVIONICS_PORT = 49105
 local LISTEN_PORT    = 49106
+local ALLOW_LAN      = false       -- Set true only if XAvionics runs on a separate device on your LAN
+local AUTH_TOKEN     = ""          -- Optional shared secret matching XAvionics FMS Bridge authToken
+local MAX_WAYPOINTS  = 200
 
 -- Bind XPLMNavigation C API via LuaJIT FFI (built into FlyWithLua)
 ffi.cdef[[
@@ -36,7 +39,8 @@ ffi.cdef[[
 local xplm = ffi.C
 local udp = socket.udp()
 udp:settimeout(0)
-udp:setsockname("0.0.0.0", LISTEN_PORT)
+local BIND_HOST = ALLOW_LAN and "0.0.0.0" or "127.0.0.1"
+udp:setsockname(BIND_HOST, LISTEN_PORT)
 
 -- os.clock() is CPU time, which runs slower than the wall clock; the timers below need real seconds.
 local now_seconds = socket.gettime
@@ -64,6 +68,19 @@ end
 
 local function escape_json(s)
     return (s or ""):gsub("\\", "\\\\"):gsub('"', '\\"')
+end
+
+local function token_field_json()
+    if AUTH_TOKEN ~= "" then
+        return string.format(',"token":"%s"', escape_json(AUTH_TOKEN))
+    end
+    return ""
+end
+
+local function is_authorized(msg)
+    if AUTH_TOKEN == "" then return true end
+    local tok = msg:match('"token"%s*:%s*"([^"]*)"')
+    return tok == AUTH_TOKEN
 end
 
 local function read_xplane_fms()
@@ -99,8 +116,8 @@ local function read_xplane_fms()
     end
 
     local active_json = active and tostring(active) or "null"
-    local json = string.format('{"op":"xp_plan","active":%s,"waypoints":[%s]}',
-                               active_json, table.concat(items, ","))
+    local json = string.format('{"op":"xp_plan","active":%s,"waypoints":[%s]%s}',
+                               active_json, table.concat(items, ","), token_field_json())
     return json, table.concat(sig_parts, "|")
 end
 
@@ -129,12 +146,15 @@ local function apply_incoming_plan(msg)
     local wpts = {}
 
     for block in msg:gmatch("{[^{}]+}") do
+        if #wpts >= MAX_WAYPOINTS then break end
         local ident = block:match('"ident"%s*:%s*"([^"]*)"')
         local t     = tonumber(block:match('"type"%s*:%s*(%-?%d+)'))
         local lat   = tonumber(block:match('"lat"%s*:%s*(%-?[%d%.]+)'))
         local lon   = tonumber(block:match('"lon"%s*:%s*(%-?[%d%.]+)'))
         local alt   = tonumber(block:match('"alt"%s*:%s*(%-?[%d%.]+)')) or 0
-        if ident and lat and lon then
+        if ident and lat and lon
+           and lat >= -90 and lat <= 90
+           and lon >= -180 and lon <= 180 then
             wpts[#wpts + 1] = { ident = ident, type = t or 28, lat = lat, lon = lon, alt = math.floor(alt + 0.5) }
         end
     end
@@ -186,13 +206,15 @@ function xavionics_fms_bridge_tick()
     while true do
         local data, sender_ip = udp:receivefrom()
         if not data then break end
-        if sender_ip and sender_ip ~= "" then
-            XAVIONICS_HOST = sender_ip
-        end
-        if data:find('"op"%s*:%s*"set_plan"') then
-            apply_incoming_plan(data)
-        elseif data:find('"op"%s*:%s*"get_plan"') then
-            last_sent_sig = nil -- send the plan at the next poll
+        if is_authorized(data) then
+            if sender_ip and sender_ip ~= "" then
+                XAVIONICS_HOST = sender_ip
+            end
+            if data:find('"op"%s*:%s*"set_plan"') then
+                apply_incoming_plan(data)
+            elseif data:find('"op"%s*:%s*"get_plan"') then
+                last_sent_sig = nil -- send the plan at the next poll
+            end
         end
     end
 
@@ -207,7 +229,8 @@ function xavionics_fms_bridge_tick()
                 last_heartbeat = now
             elseif now - last_heartbeat >= 4.0 then
                 last_heartbeat = now
-                udp:sendto('{"op":"hello","active":null,"waypoints":[]}', XAVIONICS_HOST, XAVIONICS_PORT)
+                local hello = string.format('{"op":"hello","active":null,"waypoints":[]%s}', token_field_json())
+                udp:sendto(hello, XAVIONICS_HOST, XAVIONICS_PORT)
             end
         end
     end

@@ -80,8 +80,7 @@ final class DemoModeManager: ObservableObject {
         guard let expiresAt else { return }
         let delay = max(0, expiresAt.timeIntervalSince(now()))
         expiryTask = Task { [weak self] in
-            let nanos = UInt64(delay * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: nanos)
+            try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return }
             self?.expireIfNeeded()
         }

@@ -107,7 +107,7 @@ enum ARTCCDatabase {
     /// Returns the FAA ARTCC Center and real sector frequency for any US coordinate & altitude.
     static func lookup(at point: GeoPoint, altitudeFt: Double) -> (sector: ARTCCSector, frequencyKhz: Int) {
         for artcc in all {
-            if contains(point: point, polygon: artcc.polygon) {
+            if point.isInside(polygon: artcc.polygon) {
                 return (artcc, artcc.frequencyKhz(at: point, altitudeFt: altitudeFt))
             }
         }
@@ -117,24 +117,6 @@ enum ARTCCDatabase {
             point.distance(to: GeoPoint(lat: $1.centerLat, lon: $1.centerLon))
         } ?? all[0]
         return (nearest, nearest.frequencyKhz(at: point, altitudeFt: altitudeFt))
-    }
-
-    /// Standard ray-casting point-in-polygon test in (lat, lon).
-    private static func contains(point: GeoPoint, polygon: [(Double, Double)]) -> Bool {
-        guard polygon.count >= 3 else { return false }
-        var inside = false
-        let x = point.lon
-        let y = point.lat
-        var j = polygon.count - 1
-        for i in 0..<polygon.count {
-            let yi = polygon[i].0, xi = polygon[i].1
-            let yj = polygon[j].0, xj = polygon[j].1
-            let intersect = ((yi > y) != (yj > y)) &&
-                (x < (xj - xi) * (y - yi) / ((yj - yi) == 0 ? 1e-9 : (yj - yi)) + xi)
-            if intersect { inside.toggle() }
-            j = i
-        }
-        return inside
     }
 
     // All 20 CONUS FAA ARTCCs + Anchorage (ZAN) & Honolulu (ZHN)

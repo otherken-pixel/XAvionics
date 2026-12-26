@@ -13,23 +13,8 @@ extension GTNView {
         return airports.last?.ident ?? destination
     }
 
-    private var cumulative: [Int: Double] {
-        let plan = navigator.plan
-        guard let active = navigator.active, navigator.offPlan == nil, plan.indices.contains(active),
-              var total = navigator.guidance?.distance else { return [:] }
-        var result = [active: total]
-        for index in plan.indices where index > active {
-            total += plan[index - 1].point.distance(to: plan[index].point)
-            result[index] = total
-        }
-        return result
-    }
-
     private func airwayHidden(_ index: Int) -> Bool {
-        guard let name = navigator.plan[index].airway, collapsedAirways.contains(name) else { return false }
-        if navigator.plan.indices.contains(navigator.active ?? -1),
-           navigator.plan[navigator.active!].airway == name { return false }
-        return navigator.plan.indices.contains(index + 1) && navigator.plan[index + 1].airway == name
+        navigator.isAirwayCollapsedRow(at: index, collapsedAirways: collapsedAirways)
     }
 
     @ViewBuilder
@@ -61,7 +46,8 @@ extension GTNView {
             }
             .padding(12)
         } else {
-        let totals = cumulative
+        let totals = navigator.cumulativeDistances()
+        let activeIdx = navigator.offPlan == nil ? navigator.active : nil
         VStack(spacing: 2) {
             HStack(spacing: 0) {
                 if let off = navigator.offPlan {
@@ -111,7 +97,7 @@ extension GTNView {
                                 }
                                 .padding(.horizontal, 10).padding(.vertical, 8)
                                 .background(Color(red: 0.04, green: 0.16, blue: 0.24), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan, lineWidth: 1.5))
+                                .overlay { RoundedRectangle(cornerRadius: 8).stroke(Color.cyan, lineWidth: 1.5) }
                             }
                             .buttonStyle(.plain)
                         }
@@ -120,6 +106,9 @@ extension GTNView {
                         }
                         if let off = navigator.offPlan {
                             row(off, index: nil, total: navigator.guidance?.distance)
+                            if navigator.pattern != nil && navigator.suspended {
+                                key("Exit Hold", lit: true) { navigator.unsuspend() }
+                            }
                         }
                         ForEach(Array(navigator.plan.enumerated()), id: \.offset) { index, waypoint in
                             if let kind = waypoint.leg?.kind,
@@ -134,7 +123,9 @@ extension GTNView {
                                 }
                             }
                             if !airwayHidden(index) {
-                                row(waypoint, index: index, total: totals[index])
+                                let rowTotal: Double? = totals.indices.contains(index) && (activeIdx.map { index >= $0 } ?? (navigator.offPlan == nil))
+                                    ? totals[index] : nil
+                                row(waypoint, index: index, total: rowTotal)
                                     .id(index)
                             }
                         }
@@ -142,7 +133,7 @@ extension GTNView {
                             Text("Add Waypoint").font(.system(size: 22))
                                 .frame(maxWidth: .infinity, minHeight: 74)
                                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+                                .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
                         }
                         .buttonStyle(.plain)
                         .id(navigator.plan.count)
@@ -335,7 +326,7 @@ extension GTNView {
                 .padding(.horizontal, 8)
                 .frame(width: 224, height: 70)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(current ? magenta.opacity(0.85) : Color(white: 0.4), lineWidth: 1))
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(current ? magenta.opacity(0.85) : Color(white: 0.4), lineWidth: 1) }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -376,7 +367,7 @@ extension GTNView {
         }
         .frame(height: 70)
         .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))
+        .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1) }
     }
 
     // MARK: - Menus
@@ -399,7 +390,7 @@ extension GTNView {
                         stack = [.flightPlan]
                     }
                     key("Edit Hold") { openHold(.plan(index), pattern) }
-                    key("Exit Hold", enabled: navigator.suspended && navigator.active == index) {
+                    key("Exit Hold", enabled: navigator.pattern != nil && navigator.suspended) {
                         navigator.unsuspend()
                         stack = [.flightPlan]
                     }
@@ -521,7 +512,7 @@ extension GTNView {
                         }
                         .padding(8)
                         .background(Color(red: 0.05, green: 0.14, blue: 0.2), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.6), lineWidth: 1))
+                        .overlay { RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.6), lineWidth: 1) }
                     }
                     Divider()
                 }

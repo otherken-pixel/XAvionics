@@ -386,10 +386,10 @@ extension GTNView {
                                 }
                                 .padding(.horizontal, 10).frame(height: 36)
                                 .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
-                                .overlay(
+                                .overlay {
                                     RoundedRectangle(cornerRadius: 6)
                                         .stroke(justLoaded || inStandby ? Color.green.opacity(0.75) : Color.clear, lineWidth: 1)
-                                )
+                                }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)

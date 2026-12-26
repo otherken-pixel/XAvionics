@@ -226,18 +226,6 @@ struct AirportBook: Sendable {
         }
         return ""
     }
-
-    /// Search airports by name substring (for GTN/MFD Search Name).
-    func searchName(_ query: String, limit: Int = 20) -> [(ident: String, name: String)] {
-        let q = query.trimmingCharacters(in: .whitespaces).uppercased()
-        guard q.count >= 2 else { return [] }
-        var found: [(String, String)] = []
-        for (ident, entry) in entries where entry.name.uppercased().contains(q) {
-            found.append((ident, entry.name))
-            if found.count >= limit { break }
-        }
-        return found.sorted { $0.0 < $1.0 }
-    }
 }
 
 /// Exact 3D runway threshold geometry for PFD Synthetic Vision (SVT), loaded from App/NavData/runways.txt.
@@ -286,26 +274,18 @@ struct RunwayDatabase: Sendable {
                                     widthFt: max(wid, 40))
                 list.append(geo)
                 let mid = geo.midpoint
-                sq[square(Int(floor(mid.lat)), Int(floor(mid.lon))), default: []].append(geo)
+                sq[GeoPoint.squareKey(lat: mid.lat, lon: mid.lon), default: []].append(geo)
             }
             if !list.isEmpty { byApt[ident] = list }
         }
         return RunwayDatabase(squares: sq, byAirport: byApt, elevations: elevs)
     }
 
-    private static func square(_ lat: Int, _ lon: Int) -> Int {
-        lat * 1000 + (lon + 540) % 360
-    }
-
     func nearby(_ center: GeoPoint, radiusNM: Double = 15) -> [RunwayGeo] {
-        let dLat = radiusNM / 60
-        let dLon = dLat / max(cos(center.lat.radians), 0.2)
         var out: [RunwayGeo] = []
-        for lat in Int(floor(center.lat - dLat))...Int(floor(center.lat + dLat)) {
-            for lon in Int(floor(center.lon - dLon))...Int(floor(center.lon + dLon)) {
-                for r in squares[Self.square(lat, lon)] ?? [] {
-                    if center.distance(to: r.midpoint) <= radiusNM { out.append(r) }
-                }
+        for key in GeoPoint.squareKeys(around: center, radiusNM: radiusNM) {
+            for r in squares[key] ?? [] {
+                if center.distance(to: r.midpoint) <= radiusNM { out.append(r) }
             }
         }
         return out

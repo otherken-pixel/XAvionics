@@ -393,8 +393,10 @@ private struct FreeSuitePanelMarker: View {
 struct PaidPanelPlaceholderView: View {
     let panelID: AvionicsPanelID
     let context: PanelContext
+    var presentedFromStore: Bool = false
     @EnvironmentObject private var entitlements: EntitlementManager
     @EnvironmentObject private var demo: DemoModeManager
+    @Environment(\.dismiss) private var dismiss
     @State private var showStore = false
 
     var body: some View {
@@ -415,9 +417,15 @@ struct PaidPanelPlaceholderView: View {
                     .font(.caption)
                     .foregroundStyle(.cyan)
                     .multilineTextAlignment(.center)
-                Button("Avionics Store") { showStore = true }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
+                HStack(spacing: 12) {
+                    if !presentedFromStore {
+                        Button("Avionics Store") { showStore = true }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.cyan)
+                    }
+                    Button("Close") { dismiss() }
+                        .buttonStyle(.bordered)
+                }
             }
             .padding(24)
 
@@ -425,7 +433,13 @@ struct PaidPanelPlaceholderView: View {
                 DemoWatermarkOverlay(
                     panelName: module?.displayName ?? panelID.rawValue,
                     remaining: demo.remaining(for: panelID),
-                    onUpgrade: { showStore = true }
+                    onUpgrade: {
+                        if presentedFromStore {
+                            dismiss()
+                        } else {
+                            showStore = true
+                        }
+                    }
                 )
             }
         }

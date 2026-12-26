@@ -49,11 +49,6 @@ enum ATCSpeechFormatter {
         return speakDigits(String(format: "%04d", hundredths))
     }
 
-    /// Formats a 4-digit squawk code: 421 -> "zero four two one".
-    static func spokenSquawk(_ code: Int) -> String {
-        speakDigits(String(format: "%04d", code))
-    }
-
     /// Formats an altitude per 2-4-17:
     /// 10000 -> "one zero thousand", 5500 -> "five thousand five hundred", 18000 -> "flight level one eight zero".
     static func spokenAltitude(_ ft: Int) -> String {

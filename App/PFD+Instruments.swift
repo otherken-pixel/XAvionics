@@ -269,7 +269,7 @@ extension PFDView {
 
     /// The VNAV path, where a glidepath would sit when there is none.
     func drawVNAV(_ context: GraphicsContext) {
-        guard navigator.vnavOn, (values[.hasVertical] ?? 0) < 1, let path = navigator.vertical else { return }
+        guard !gpsLOI, navigator.vnavOn, (values[.hasVertical] ?? 0) < 1, let path = navigator.vertical else { return }
         if let top = path.toTop, top <= 60 {
             text(context, "TOD \(Int(top))s", at: CGPoint(x: 735, y: 100), size: 14, color: magenta)
         }
@@ -515,7 +515,12 @@ extension PFDView {
         let showPreviewGS = isGPS && (values[.hasVertical] ?? 0) < 1
             && navigator.loadedLocalizer != nil && (values[.nav1HasGs] ?? 0) >= 1
             && values[.nav1Active] == navigator.loadedLocalizer.map({ Double($0.frequency) })
-        if !declutter && !backCourseGSCutoff && (values[.hasVertical] ?? 0) >= 1, let dots = values[.verticalDots] {
+        if !declutter && gpsLOI {
+            let loiRect = CGRect(x: 742, y: 90, width: 38, height: 22)
+            fill(context, loiRect, .black.opacity(0.9))
+            context.stroke(Path(loiRect), with: .color(amber), lineWidth: 1.5)
+            text(context, "LOI", at: CGPoint(x: loiRect.midX, y: loiRect.midY), size: 13, color: amber)
+        } else if !declutter && !backCourseGSCutoff && (values[.hasVertical] ?? 0) >= 1, let dots = values[.verticalDots] {
             fill(context, CGRect(x: 760, y: 112, width: 20, height: 174), .black.opacity(0.55))
             fill(context, CGRect(x: 760, y: 90, width: 20, height: 20), .black.opacity(0.85))
             text(context, "G", at: CGPoint(x: 770, y: 100), size: 15, color: sourceColor)

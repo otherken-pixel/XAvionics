@@ -169,6 +169,11 @@ extension Navigator {
                 vnavCoupled = false
                 return
             }
+            // Disengage if pilot dialed ALT SEL at or above current altitude.
+            if selected >= altitude + 20 {
+                vnavCoupled = false
+                return
+            }
             // Garmin rule: never descend below the higher of ALT SEL and the VNAV constraint floor.
             let floorAlt = max(selected, path.altitude)
             if altitude <= floorAlt + 60 {
@@ -179,8 +184,10 @@ extension Navigator {
                     command(.selectedVerticalSpeed, 0)
                     if !inAlt { keypress(.altitude) }
                 } else {
-                    // Reaching ALT SEL -> let X-Plane ALTS capture naturally.
-                    command(.selectedVerticalSpeed, 0)
+                    // Reaching ALT SEL -> maintain gentle closing descent so X-Plane ALTS captures naturally.
+                    let remainingFt = altitude - selected
+                    let closing: Double = remainingFt > 30 ? -200 : -100
+                    if values[.selectedVerticalSpeed] != closing { command(.selectedVerticalSpeed, closing) }
                 }
                 return
             }

@@ -151,7 +151,7 @@ enum SVTRunwayRenderer {
             let numPos = threshold + inward * min(75.0, lenM * 0.12)
             if let proj = cam.projectENU(numPos, nearZ: 12.0), proj.depthMeters < 3800 {
                 let sz = max(9.0, min(15.0, 16.0 - proj.depthMeters / 450.0))
-                let resolved = ctx.resolve(Text(label).font(.system(size: sz, weight: .heavy, design: .monospaced)).foregroundColor(.white))
+                let resolved = ctx.resolve(Text(label).font(.system(size: sz, weight: .heavy, design: .monospaced)).foregroundStyle(.white))
                 ctx.draw(resolved, at: proj.screen, anchor: .center)
             }
         }
