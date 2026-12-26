@@ -212,14 +212,28 @@ struct NavDatabase: Sendable {
             .min { near.distance(to: $0.point) < near.distance(to: $1.point) }
     }
 
-    /// Nearest VOR or Localizer matching a tuned NAV frequency (in tens of kHz, e.g. 11500 = 115.00 MHz).
+    /// Nearest Localizer or VOR matching a tuned NAV frequency (in tens of kHz, e.g. 11090 = 110.90 MHz).
     func navaidIdent(frequency: Int, near: GeoPoint?) -> String? {
         guard let near else { return nil }
+        if let loc = nearestLocalizer(frequency: frequency, near: near, radius: 35.0) {
+            return "\(loc.ident) LOC"
+        }
         let candidates = (nearby(near, radius: 130).filter { $0.type == "V" && $0.runway == frequency })
         if let vor = candidates.min(by: { near.distance(to: $0.point) < near.distance(to: $1.point) }) {
             return vor.ident
         }
         return nil
+    }
+
+    /// Nearest localizers with a published frequency, sorted by distance.
+    func nearestLocalizers(near: GeoPoint, radius: Double = 60, limit: Int = 12) -> [Waypoint] {
+        var found: [Waypoint] = []
+        for (_, list) in localizersByFreq {
+            for loc in list where near.distance(to: loc.point) <= radius {
+                found.append(loc)
+            }
+        }
+        return Array(found.sorted { near.distance(to: $0.point) < near.distance(to: $1.point) }.prefix(limit))
     }
 
     /// Nearest VORs that have a published frequency, sorted by distance (for GTN NAV Find).

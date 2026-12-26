@@ -5,6 +5,7 @@ enum SettingKey {
     static let bench = "bench"
     static let cockpitHaptics = "cockpitHaptics"
     static let com833 = "com833"
+    static let customATCAircraftType = "customATCAircraftType"
     static let destination = "destination"
     static let displayBrightness = "displayBrightness"
     static let duoSplitRightPane = "duoSplitRightPane"

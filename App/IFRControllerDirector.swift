@@ -254,10 +254,18 @@ final class IFRControllerDirector {
             return GeoPoint(lat: lat, lon: lon).distance(to: last.point)
         }()
 
+        let availableApproaches = Self.availableApproaches(
+            for: dstIdent,
+            activeRunway: dstRwy,
+            near: position,
+            navigator: navigator
+        )
+
         let tactical = computeApproachVectorHint(
-            aircraft: GeoPoint(lat: lat, lon: lon),
+            aircraft: position,
             altFt: altFt,
             navigator: navigator,
+            dstIdent: dstIdent,
             dstRwy: dstRwy
         )
 
@@ -272,10 +280,17 @@ final class IFRControllerDirector {
         )
 
         let failures = Self.activeFailureNames(values: v)
+        let profile = AircraftProfile.current
+        let telephony = AircraftProfile.effectiveATCTelephony
+        let spokenCS = ATCEngine.phoneticCallsign(callsign, aircraftType: telephony)
+        let shortCS = ATCEngine.abbreviatedCallsign(callsign, aircraftType: telephony)
 
         return IFRWorldSnapshot(
             callsign: callsign,
-            aircraftType: "SR22\(filedFlight?.equipmentSuffix ?? "/G")",
+            spokenCallsign: spokenCS,
+            shortCallsign: shortCS,
+            aircraftTelephony: telephony,
+            aircraftType: "\(profile.icaoType)\(filedFlight?.equipmentSuffix ?? "/G")",
             flightPhase: phase,
             position: .init(lat: lat, lon: lon, altFt: altFt, iasKt: iasKt, gsKt: gsKt, hdgMag: hdgMag, vsFpm: vsFpm, onGround: onGround),
             radios: .init(com1Khz: com1, com2Khz: com2, micSelect: mic, activeTxKhz: activeTx, tunedStationName: tunedStation, squawk: squawk, xpdrMode: xpdrMode, identActive: identActive),
@@ -303,6 +318,7 @@ final class IFRControllerDirector {
             ),
             activeClearance: clearance,
             tacticalGeometry: tactical,
+            availableApproaches: availableApproaches,
             nearbyFacilities: nearby,
             depTaxiways: depTaxiways,
             dstTaxiways: dstTaxiways,
@@ -372,9 +388,27 @@ final class IFRControllerDirector {
             return "climbout_handoff"
         }
 
+        // 1.5. Arrival Approach Handoff & Approach Assignment (14-32 NM from destination)
+        if !onGround && agl > 1200 && tunedActive &&
+           clearance.clearedApproach == nil &&
+           !firedMilestones.contains("arrival_approach_handoff") &&
+           (clearance.activeFacilityRole == "center" || clearance.activeFacilityRole == "departure"),
+           let lat = v[.latitude], let lon = v[.longitude] {
+            let pos = GeoPoint(lat: lat, lon: lon)
+            let destPoint = navigator?.plan.last?.point
+                ?? navigator?.database.find(flight.destination, near: pos).first(where: { $0.type == "A" })?.point
+            if let destPoint {
+                let distDst = pos.distance(to: destPoint)
+                if distDst <= 32.0 && distDst >= 14.0 {
+                    firedMilestones.insert("arrival_approach_handoff")
+                    return "arrival_approach_handoff"
+                }
+            }
+        }
+
         // 2. FAF Handoff (Approach -> Tower within 2 NM of FAF when cleared for approach)
         if let lat = v[.latitude], let lon = v[.longitude],
-           let hint = computeApproachVectorHint(aircraft: GeoPoint(lat: lat, lon: lon), altFt: Int(altFt), navigator: navigator, dstRwy: runway(at: flight.destination, weather: weather(at: flight.destination, values: v, variation: navigator?.variation ?? 0), book: book)) {
+           let hint = computeApproachVectorHint(aircraft: GeoPoint(lat: lat, lon: lon), altFt: Int(altFt), navigator: navigator, dstIdent: flight.destination, dstRwy: runway(at: flight.destination, weather: weather(at: flight.destination, values: v, variation: navigator?.variation ?? 0), book: book)) {
             if clearance.clearedApproach != nil && hint.distToFafNm <= 2.2 && !firedMilestones.contains("faf_tower_handoff") && clearance.activeFacilityRole == "approach" {
                 firedMilestones.insert("faf_tower_handoff")
                 return "faf_tower_handoff"
@@ -565,7 +599,8 @@ final class IFRControllerDirector {
     func buildCustomVocabulary(callsign: String, navigator: Navigator?, book: AirportBook, link: XPlaneLink? = nil) -> [String] {
         var terms: [String] = [
             callsign,
-            "Cirrus", "SR22",
+            AircraftProfile.effectiveATCTelephony,
+            AircraftProfile.current.icaoType,
             "IFR", "VFR", "ATIS", "CRAFT", "CTAF", "UNICOM",
             "RNAV", "LPV", "LNAV", "ILS", "LOC", "VOR", "DME", "GPS", "VLOC",
             "squawk", "ident", "altimeter", "maintain", "climb", "descend",
@@ -603,7 +638,8 @@ final class IFRControllerDirector {
         pilotText: String?,
         coachMode: RadioCoachMode
     ) -> GeminiATCResponse {
-        let cs = snapshot.callsign
+        let cs = snapshot.spokenCallsign
+        let shortCS = snapshot.shortCallsign
         let dep = snapshot.filedPlan.departure
         let dst = snapshot.filedPlan.destination
         let role = clearance.activeFacilityRole
@@ -642,6 +678,48 @@ final class IFRControllerDirector {
                 maskInTranscript: false, updatedClearance: nil, handoff: nil, readbackAudit: nil,
                 pilotSuggestion: coachMode == .checkride ? nil : "Squawking \(String(format: "%04d", sqk)) and ident, \(cs)."
             )
+        case "arrival_approach_handoff":
+            let appFacility = snapshot.nearbyFacilities.first(where: { $0.airport == dst && $0.role == "approach" })
+            let expectedApp = snapshot.tacticalGeometry?.approachName
+                ?? snapshot.availableApproaches.first?.name
+                ?? "ILS runway \(snapshot.weather.activeDstRunway)"
+            let descentAlt = snapshot.tacticalGeometry?.minSafeAltFt
+                ?? snapshot.availableApproaches.first?.minSafeAltFt
+                ?? 3000
+            let altimeter = String(format: "%.2f", snapshot.weather.altimeterInHg)
+            if let appFacility, abs(appFacility.frequencyKhz - clearance.activeFacilityFreqKhz) >= 6 {
+                let handoff = FacilityHandoff(stationName: appFacility.name, frequencyKhz: appFacility.frequencyKhz, facilityRole: "approach")
+                let freqStr = String(format: "%.3f", Double(appFacility.frequencyKhz) / 1000.0)
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(shortCS), descend and maintain \(descentAlt), expect vectors \(expectedApp) approach. Contact \(appFacility.name) on \(freqStr).",
+                    clearanceSegments: [
+                        "\(shortCS), descend and maintain \(descentAlt),",
+                        "expect vectors \(expectedApp) approach,",
+                        "contact \(appFacility.name) on \(freqStr)."
+                    ],
+                    numbersSummary: "Descend \(descentAlt), expect \(expectedApp), \(appFacility.name) \(freqStr).",
+                    maskInTranscript: true,
+                    updatedClearance: ActiveClearanceDelta(assignedAltFt: descentAlt),
+                    handoff: handoff, readbackAudit: nil,
+                    pilotSuggestion: coachMode == .checkride ? nil : "Descend and maintain \(descentAlt), expect \(expectedApp), over to \(appFacility.name) \(freqStr), \(shortCS)."
+                )
+            } else {
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(shortCS), descend and maintain \(descentAlt), \(dst) altimeter \(altimeter), expect vectors \(expectedApp) approach.",
+                    clearanceSegments: [
+                        "\(shortCS), descend and maintain \(descentAlt),",
+                        "\(dst) altimeter \(altimeter),",
+                        "expect vectors \(expectedApp) approach."
+                    ],
+                    numbersSummary: "Descend \(descentAlt), altimeter \(altimeter), expect \(expectedApp).",
+                    maskInTranscript: false,
+                    updatedClearance: ActiveClearanceDelta(assignedAltFt: descentAlt),
+                    handoff: nil, readbackAudit: nil,
+                    pilotSuggestion: coachMode == .checkride ? nil : "Descend and maintain \(descentAlt), expect \(expectedApp), \(shortCS)."
+                )
+            }
         case "ptac_approach_clearance":
             if let hint = snapshot.tacticalGeometry {
                 let delta = ActiveClearanceDelta(
@@ -810,6 +888,42 @@ final class IFRControllerDirector {
             )
         }
 
+        if !snapshot.position.onGround &&
+           (low.contains("approach") || low.contains("ils") || low.contains("rnav") || low.contains("vectors") || low.contains("localizer")) {
+            if let hint = snapshot.tacticalGeometry {
+                let delta = ActiveClearanceDelta(
+                    assignedAltFt: hint.minSafeAltFt,
+                    assignedHdgMag: hint.interceptHeadingMag,
+                    clearedApproach: hint.approachName,
+                    clearedRunway: hint.runway
+                )
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(cs), \(hint.suggestedPTAC)",
+                    clearanceSegments: [
+                        "\(cs), \(Int(hint.distToFafNm.rounded())) miles from \(hint.fafIdent),",
+                        "turn heading \(String(format: "%03d", hint.interceptHeadingMag)),",
+                        "maintain \(hint.minSafeAltFt) until established,",
+                        "cleared \(hint.approachName) runway \(hint.runway) approach."
+                    ],
+                    numbersSummary: "Heading \(String(format: "%03d", hint.interceptHeadingMag)), \(hint.minSafeAltFt) until established, \(hint.approachName) runway \(hint.runway).",
+                    maskInTranscript: true, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                    pilotSuggestion: coachMode == .checkride ? nil : "Heading \(String(format: "%03d", hint.interceptHeadingMag)), maintain \(hint.minSafeAltFt) until established, cleared \(hint.approachName) runway \(hint.runway), \(shortCS)."
+                )
+            } else if let app = snapshot.availableApproaches.first {
+                let msa = app.minSafeAltFt ?? 3000
+                let delta = ActiveClearanceDelta(assignedAltFt: msa, clearedApproach: app.name, clearedRunway: app.runway)
+                return GeminiATCResponse(
+                    shouldRespond: true, stationName: station, facilityRole: role,
+                    spokenText: "\(cs), expect vectors \(app.name) runway \(app.runway) approach, descend and maintain \(msa), altimeter \(String(format: "%.2f", snapshot.weather.altimeterInHg)).",
+                    clearanceSegments: ["\(cs), expect vectors \(app.name) runway \(app.runway) approach, descend and maintain \(msa)."],
+                    numbersSummary: "Expect \(app.name) runway \(app.runway), maintain \(msa).",
+                    maskInTranscript: false, updatedClearance: delta, handoff: nil, readbackAudit: nil,
+                    pilotSuggestion: coachMode == .checkride ? nil : "Expect \(app.name) runway \(app.runway), descend and maintain \(msa), \(shortCS)."
+                )
+            }
+        }
+
         // Default airborne en-route / approach acknowledgement
         let alt = clearance.assignedAltFt ?? snapshot.filedPlan.cruiseAltFt
         return GeminiATCResponse(
@@ -823,17 +937,118 @@ final class IFRControllerDirector {
         )
     }
 
-    // MARK: - Geometric PTAC Vectors-to-Final Calculator
+    // MARK: - Geometric PTAC Vectors-to-Final Calculator & Published Approach Lookup
+
+    private static func approachRunway(from cifpName: String) -> String {
+        if cifpName.hasPrefix("VIS-RW") { return String(cifpName.dropFirst(6)) }
+        let rest = cifpName.dropFirst()
+        let digits = rest.prefix(2)
+        guard digits.count == 2, digits.allSatisfy(\.isNumber) else { return "" }
+        let after = rest.dropFirst(2)
+        if let side = after.first, "LCR".contains(side) {
+            return String(digits) + String(side)
+        }
+        return String(digits)
+    }
+
+    private static func normalizedRunwayKey(_ rwy: String) -> String {
+        let trimmed = rwy.trimmingCharacters(in: .whitespaces).uppercased()
+        if trimmed.hasPrefix("RW") { return String(trimmed.dropFirst(2)) }
+        return trimmed
+    }
+
+    private static func approachPriority(_ cifpName: String, activeRunway: String) -> Int {
+        let rwy = normalizedRunwayKey(approachRunway(from: cifpName))
+        let target = normalizedRunwayKey(activeRunway)
+        let rwyMatch = !rwy.isEmpty && (rwy == target || Int(rwy.prefix(2)) == Int(target.prefix(2)))
+        let kindRank: Int
+        if cifpName.hasPrefix("I") { kindRank = 0 }          // ILS preferred
+        else if cifpName.hasPrefix("R") || cifpName.hasPrefix("H") { kindRank = 1 } // RNAV
+        else if cifpName.hasPrefix("L") { kindRank = 2 }     // LOC
+        else if cifpName.hasPrefix("VIS-") { kindRank = 5 }  // Visual last
+        else { kindRank = 3 }                                // VOR / NDB / LDA
+        return (rwyMatch ? 0 : 10) + kindRank
+    }
+
+    private static func availableApproaches(
+        for airportIdent: String,
+        activeRunway: String,
+        near: GeoPoint,
+        navigator: Navigator?
+    ) -> [IFRWorldSnapshot.AvailableApproach] {
+        guard let db = navigator?.database,
+              let apt = db.find(airportIdent, near: near).first(where: { $0.type == "A" }),
+              let procs = db.procedures(for: apt) else { return [] }
+
+        let variation = navigator?.variation ?? 0
+        let allNames = procs.names(.approach)
+        let instrumentNames = allNames.filter { !$0.hasPrefix("VIS-") }
+        let candidates = instrumentNames.isEmpty ? allNames : instrumentNames
+        let sorted = candidates.sorted {
+            let p1 = approachPriority($0, activeRunway: activeRunway)
+            let p2 = approachPriority($1, activeRunway: activeRunway)
+            return p1 != p2 ? p1 < p2 : $0 < $1
+        }
+
+        return sorted.prefix(6).map { rawName in
+            let title = AirportProcedures.title(rawName)
+            let rwy = approachRunway(from: rawName)
+            let transitions = Array(procs.transitions(.approach, rawName).prefix(4))
+            let legs = procs.legs(.approach, rawName, transition: nil, runway: nil, database: db, variation: variation)
+            let faf = legs.first(where: { $0.leg?.role == .faf })
+            let map = legs.first(where: { $0.leg?.role == .map })
+            let course = (map?.leg?.course ?? faf?.leg?.course).map { normalizeHeading($0) }
+            let msa = faf?.leg?.altitude.map { Int($0.rounded()) }
+            let locFreq = legs.first(where: { $0.leg?.localizer != nil })?.leg?.localizer
+                .map { String(format: "%.2f", Double($0) / 100.0) }
+            return IFRWorldSnapshot.AvailableApproach(
+                name: title,
+                runway: rwy.isEmpty ? activeRunway : rwy,
+                transitions: transitions,
+                fafIdent: faf?.ident,
+                finalCourseMag: course,
+                minSafeAltFt: msa,
+                localizerFreqMHz: locFreq
+            )
+        }
+    }
 
     private func computeApproachVectorHint(
         aircraft: GeoPoint,
         altFt: Int,
         navigator: Navigator?,
+        dstIdent: String,
         dstRwy: String
     ) -> IFRWorldSnapshot.ApproachVectorHint? {
-        guard let plan = navigator?.plan else { return nil }
-        guard let faf = plan.first(where: { $0.leg?.role == .faf }),
-              let leg = faf.leg else { return nil }
+        // 1. Prefer the pilot's currently loaded approach in the GTN flight plan
+        var fafWaypoint: Waypoint? = navigator?.plan.first(where: { $0.leg?.role == .faf })
+
+        // 2. If no approach is loaded yet, look up the best published approach for the active runway
+        //    so ATC can proactively assign & vector the pilot onto a real approach instead of "direct airport"!
+        if fafWaypoint == nil,
+           let db = navigator?.database,
+           let apt = db.find(dstIdent, near: aircraft).first(where: { $0.type == "A" }),
+           let procs = db.procedures(for: apt) {
+            let instrumentNames = procs.names(.approach).filter { !$0.hasPrefix("VIS-") }
+            let chosenRaw: String? = {
+                if let cleared = clearance.clearedApproach?.uppercased(),
+                   let match = instrumentNames.first(where: { AirportProcedures.title($0).uppercased() == cleared }) {
+                    return match
+                }
+                return instrumentNames.min {
+                    let p1 = Self.approachPriority($0, activeRunway: dstRwy)
+                    let p2 = Self.approachPriority($1, activeRunway: dstRwy)
+                    return p1 != p2 ? p1 < p2 : $0 < $1
+                }
+            }()
+            if let chosenRaw {
+                let legs = procs.legs(.approach, chosenRaw, transition: nil, runway: nil,
+                                      database: db, variation: navigator?.variation ?? 0)
+                fafWaypoint = legs.first(where: { $0.leg?.role == .faf })
+            }
+        }
+
+        guard let faf = fafWaypoint, let leg = faf.leg else { return nil }
 
         let dist = aircraft.distance(to: faf.point)
         let brgToFaf = Self.normalizeHeading(aircraft.bearing(to: faf.point))

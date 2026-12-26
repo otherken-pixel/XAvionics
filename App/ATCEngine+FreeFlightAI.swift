@@ -48,7 +48,7 @@ extension ATCEngine {
         Task { @MainActor in
             defer { aiIsTestingKey = false }
             do {
-                let res = try await geminiClient.testConnectionAndVoice(callsign: tailNumber, quality: aiTTSQuality)
+                let res = try await geminiClient.testConnectionAndVoice(callsign: spokenCallsign, quality: aiTTSQuality)
                 aiUsingOfflineFallback = false
                 if let wav = res.audioData {
                     CockpitAudio.shared.playRadioAudioData(wav, distanceFactor: 0.12)

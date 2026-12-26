@@ -37,8 +37,23 @@ extension Navigator {
             stop()
         }
         save()
-        if kind != .approach { activatePlan() }
+        if kind == .approach {
+            autoLoadLocalizerStandby()
+        } else {
+            activatePlan()
+        }
         return start
+    }
+
+    /// Per Garmin GTN 650Xi Pilot's Guide: loading or activating an ILS/LOC approach
+    /// automatically populates the published localizer frequency into NAV1 Standby
+    /// (without overwriting NAV1 Active — the pilot flip-flops when ready).
+    func autoLoadLocalizerStandby() {
+        guard !isCompanionSlave, let loc = loadedLocalizer else { return }
+        let activeFreq = Int((liveValues[.nav1Active] ?? 0).rounded())
+        let standbyFreq = Int((liveValues[.nav1Standby] ?? 0).rounded())
+        guard activeFreq != loc.frequency && standbyFreq != loc.frequency else { return }
+        command(.nav1Standby, Double(loc.frequency))
     }
 
     func activateProcedure(at start: Int) {
@@ -46,6 +61,7 @@ extension Navigator {
         switchedToVLOC = false
         missedArmed = false
         hilptDeclinedIndex = nil
+        autoLoadLocalizerStandby()
         directTo(plan[start])
     }
 
@@ -117,6 +133,7 @@ extension Navigator {
         pattern = nil
         isVectored = true
         active = faf
+        autoLoadLocalizerStandby()
         update()
     }
 

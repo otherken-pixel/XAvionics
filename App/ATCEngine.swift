@@ -210,6 +210,19 @@ final class ATCEngine: ObservableObject {
         didSet { UserDefaults.standard.set(tailNumber.uppercased(), forKey: "practiceTailNumber") }
     }
 
+    /// Optional custom ATC aircraft telephony (e.g. "Skyhawk", "Baron", "Mooney").
+    /// Blank uses the selected AircraftProfile's telephony name.
+    @Published var customAircraftType: String = {
+        UserDefaults.standard.string(forKey: SettingKey.customATCAircraftType) ?? ""
+    }() {
+        didSet { UserDefaults.standard.set(customAircraftType.trimmingCharacters(in: .whitespaces), forKey: SettingKey.customATCAircraftType) }
+    }
+
+    var activeAircraftTelephony: String {
+        let custom = customAircraftType.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? AircraftProfile.current.atcTelephony : custom
+    }
+
     @Published var voiceRecognitionEnabled: Bool = {
         UserDefaults.standard.bool(forKey: "voiceReadbackEnabled")
     }() {
@@ -355,13 +368,11 @@ final class ATCEngine: ObservableObject {
     }
 
     var spokenCallsign: String {
-        Self.phoneticCallsign(tailNumber)
+        Self.phoneticCallsign(tailNumber, aircraftType: activeAircraftTelephony)
     }
 
     var shortCallsign: String {
-        let clean = tailNumber.uppercased().replacingOccurrences(of: "N", with: "")
-        let suffix = String(clean.suffix(3))
-        return "Cirrus \(Self.phoneticDigits(suffix))"
+        Self.abbreviatedCallsign(tailNumber, aircraftType: activeAircraftTelephony)
     }
 
     var completedCount: Int {
@@ -1236,10 +1247,21 @@ final class ATCEngine: ObservableObject {
         String(format: "%.3f", Double(khz) / 1000.0)
     }
 
-    nonisolated static func phoneticCallsign(_ tail: String) -> String {
+    nonisolated static func phoneticCallsign(_ tail: String, aircraftType: String? = nil) -> String {
         let clean = tail.uppercased().trimmingCharacters(in: .whitespaces)
         let body = clean.hasPrefix("N") ? String(clean.dropFirst()) : clean
-        return "Cirrus \(phoneticDigits(body))"
+        let make = aircraftType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = (make?.isEmpty == false) ? make! : AircraftProfile.effectiveATCTelephony
+        return "\(prefix) \(phoneticDigits(body))"
+    }
+
+    nonisolated static func abbreviatedCallsign(_ tail: String, aircraftType: String? = nil) -> String {
+        let clean = tail.uppercased().trimmingCharacters(in: .whitespaces)
+        let body = clean.hasPrefix("N") ? String(clean.dropFirst()) : clean
+        let suffix = String(body.suffix(3))
+        let make = aircraftType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = (make?.isEmpty == false) ? make! : AircraftProfile.effectiveATCTelephony
+        return "\(prefix) \(phoneticDigits(suffix))"
     }
 
     nonisolated static func phoneticDigits(_ raw: String) -> String {

@@ -649,29 +649,63 @@ struct GTNView: View {
         }
         let activeBadge: String? = onNav ? (navIdentOn ? "ID" : nil) : (comSquelchOpen ? "SQ" : nil)
         let stbyLabel = (!onNav && monitorStandby) ? "STBY MON" : "STBY"
+        let loadedLoc = navigator.loadedLocalizer
+        let nav1ActiveInt = Int((values[.nav1Active] ?? 0).rounded())
+        let nav1StbyInt = Int((values[.nav1Standby] ?? 0).rounded())
+        let needsLocActive = loadedLoc.map { $0.frequency != nav1ActiveInt } ?? false
 
         return VStack(spacing: 3) {
+            // Direct COM / VLOC selector bar so pilots can 1-tap switch to NAV/ILS tuning & flip-flop
+            HStack(spacing: 2) {
+                Button {
+                    showNavRadio = false
+                    knobFocus = .com
+                } label: {
+                    Text("COM\(unit)")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(maxWidth: .infinity, minHeight: 20)
+                        .background(!onNav ? Color.cyan : Color(white: 0.14), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(!onNav ? .black : .gray)
+                }
+                Button {
+                    showNavRadio = true
+                    knobFocus = .nav
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("VLOC\(unit)")
+                            .font(.system(size: 11, weight: .bold))
+                        if !onNav && needsLocActive {
+                            Circle().fill(Color.yellow).frame(width: 5, height: 5)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 20)
+                    .background(onNav ? Color.cyan : Color(white: 0.14), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(onNav ? .black : (needsLocActive ? .yellow : .gray))
+                }
+            }
+            .buttonStyle(.plain)
+
             // Unified GTN 650Xi Active/STBY radio box with cyan STBY digits and cyan knob-focus border.
             VStack(spacing: 0) {
                 Button { press(onNav ? .swapNav1 : .swapCom1) } label: {
                     VStack(spacing: -2) {
                         HStack(spacing: 4) {
-                            Text(name).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                            Text(name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
                             if let activeBadge {
-                                Text(activeBadge).font(.system(size: 10, weight: .heavy)).foregroundStyle(.green)
+                                Text(activeBadge).font(.system(size: 9, weight: .heavy)).foregroundStyle(.green)
                                     .padding(.horizontal, 3).background(Color.green.opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
                             }
                             Spacer(minLength: 2)
                             Text("\(radioVolume)%").font(.system(size: 10).monospacedDigit()).foregroundStyle(.gray)
                         }
-                        Text(shown(active)).font(.system(size: 27, weight: .semibold).monospacedDigit())
+                        Text(shown(active)).font(.system(size: 26, weight: .semibold).monospacedDigit())
                             .foregroundStyle(radioFailed ? .red : .green)
                             .lineLimit(1).minimumScaleFactor(0.75)
                         Text(station(active)).font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading)
                             .foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 3)
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, minHeight: 50)
                     .background(Color.black)
                 }
                 .buttonStyle(.plain)
@@ -682,27 +716,40 @@ struct GTNView: View {
                         .foregroundStyle(.cyan)
                         .padding(.horizontal, 6).background(Color.black)
                 }
-                .frame(height: 10)
+                .frame(height: 8)
 
                 Button { show(onNav ? .nav : .com) } label: {
                     VStack(spacing: -2) {
                         HStack {
-                            Text(stbyLabel).font(.system(size: 11)).foregroundStyle(monitorStandby && !onNav ? .green : .white)
+                            Text(stbyLabel).font(.system(size: 10)).foregroundStyle(monitorStandby && !onNav ? .green : .white)
                             Spacer()
                         }
                         // Pilot's Guide Color Conventions (p. 1-19 & p. 1-3): Standby frequency is CYAN!
-                        Text(shown(standby)).font(.system(size: 26, weight: .semibold).monospacedDigit())
+                        Text(shown(standby)).font(.system(size: 25, weight: .semibold).monospacedDigit())
                             .foregroundStyle(radioFailed ? .red : .cyan)
                             .lineLimit(1).minimumScaleFactor(0.75)
                         Text(station(standby)).font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading)
                             .foregroundStyle(.cyan.opacity(0.85)).lineLimit(1)
                     }
                     .padding(.horizontal, 6).padding(.vertical, 2)
-                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .frame(maxWidth: .infinity, minHeight: 50)
                     .background(Color.black)
                     .overlay(RoundedRectangle(cornerRadius: 4).stroke(stbyFocused ? Color.cyan : Color.clear, lineWidth: 2))
                 }
                 .buttonStyle(.plain)
+
+                if onNav, let loc = loadedLoc, loc.frequency != nav1ActiveInt, loc.frequency != nav1StbyInt {
+                    Button {
+                        set(.nav1Standby, Double(loc.frequency))
+                    } label: {
+                        Text(String(format: "Load LOC %.2f", Double(loc.frequency) / 100.0))
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity, minHeight: 18)
+                            .background(Color.yellow)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .background(Color.black, in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.4), lineWidth: 1))

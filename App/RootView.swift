@@ -931,6 +931,11 @@ struct SettingsView: View {
                             .autocorrectionDisabled()
                             .multilineTextAlignment(.trailing)
                     }
+                    LabeledContent("ATC Aircraft Type") {
+                        TextField(activeProfile.atcTelephony, text: $atc.customAircraftType)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                    }
                     Picker("ATC Mode", selection: $atc.atcMode) {
                         ForEach(ATCMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
@@ -1031,6 +1036,11 @@ struct SettingsView: View {
                         LabeledContent("Tail Number") {
                             TextField("N224SR", text: $atc.tailNumber)
                                 .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("ATC Aircraft Type") {
+                            TextField(activeProfile.atcTelephony, text: $atc.customAircraftType)
                                 .autocorrectionDisabled()
                                 .multilineTextAlignment(.trailing)
                         }
