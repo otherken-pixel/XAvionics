@@ -63,6 +63,9 @@ final class Cockpit: ObservableObject {
         // Closed while training, and since switched back to X-Plane.
         if !UserDefaults.standard.bool(forKey: SettingKey.bench) { navigator.restoreLivePlan() }
         connext.start(navigator: navigator, link: link)
+        FirstTimeSetupStore.onRerun = { [weak self] in
+            self?.stopLocalNetworkServicesForSetupRerun()
+        }
         startLocalNetworkServicesIfAllowed()
         midi.start(link: link, navigator: navigator, atc: atc)
         keyboard.attach(link: link, navigator: navigator, simulator: simulator, atc: atc)
@@ -89,9 +92,28 @@ final class Cockpit: ObservableObject {
         fmsBridge.start(navigator: navigator, link: link)
     }
 
+    func stopLocalNetworkServicesForSetupRerun() {
+        panelSync.stop()
+        fmsBridge.stop()
+        didStartPanelSync = false
+        didStartFMSBridge = false
+        if link.isBeaconListening {
+            link.stop()
+        }
+    }
+
     func resumeLink(host: String) {
-        if FirstTimeSetupStore.shouldPresentSetup() {
-            CockpitAudio.shared.setupMuted = setup.step != .aiATC
+        if FirstTimeSetupStore.shouldPresentSetup() || setup.isPresenting {
+            CockpitAudio.shared.setupMuted = setup.step != .aiATC && !setup.connectionOnly
+            if FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(
+                setupPresenting: setup.isPresenting || FirstTimeSetupStore.shouldPresentSetup(),
+                isScanning: setup.isScanning,
+                beaconListening: link.isBeaconListening,
+                isLive: link.isLive,
+                isBench: link.isBench
+            ) {
+                return
+            }
             if !FirstTimeSetupStore.allowsLocalNetwork() {
                 if !link.isBench {
                     link.startBenchPreview()
@@ -100,7 +122,12 @@ final class Cockpit: ObservableObject {
             }
         }
         startLocalNetworkServicesIfAllowed()
-        if setup.isPresenting, !setup.choseLiveConnection, !setup.choseCompanionPairing {
+        if setup.isPresenting,
+           !setup.choseLiveConnection,
+           !setup.choseCompanionPairing,
+           !setup.isScanning,
+           !link.isBeaconListening,
+           !(link.isLive && !link.isBench) {
             if !link.isBench { link.startBenchPreview() }
             return
         }

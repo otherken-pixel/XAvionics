@@ -46,15 +46,27 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
     ) -> DeviceClass {
         if isMac { return .mac }
         if idiomIsPhone {
-            if screenMinSide < 560 { return .duoFolded }
+            // Unfolded Duo inner canvas is wider than a phone and shorter than an iPad.
             if screenMaxSide <= 1020 && screenMinSide >= 520 { return .duoUnfolded }
-            return .duoFolded
+            // Folded Duo cover is about 466 x 678. Ordinary iPhones are narrower than 450 pt.
+            if screenMinSide >= 450 && screenMinSide < 520 && screenMaxSide <= 720 { return .duoFolded }
+            return .iPad
         }
         return .iPad
     }
 
     static func from(metrics: CockpitLayoutMetrics) -> DeviceClass {
         if metrics.isMac { return .mac }
+        #if canImport(UIKit)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            return inferred(
+                isMac: false,
+                idiomIsPhone: true,
+                screenMinSide: min(metrics.size.width, metrics.size.height),
+                screenMaxSide: max(metrics.size.width, metrics.size.height)
+            )
+        }
+        #endif
         switch metrics.posture {
         case .compactCover: return .duoFolded
         case .duoLandscape, .duoPortrait, .flexTabletop: return .duoUnfolded
@@ -67,6 +79,14 @@ enum DeviceClass: String, Codable, CaseIterable, Sendable, Hashable {
         if metrics.isMac { return .mac }
         #if canImport(UIKit)
         if UIDevice.current.userInterfaceIdiom == .pad { return .iPad }
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            return inferred(
+                isMac: false,
+                idiomIsPhone: true,
+                screenMinSide: min(metrics.size.width, metrics.size.height),
+                screenMaxSide: max(metrics.size.width, metrics.size.height)
+            )
+        }
         #endif
         return from(metrics: metrics)
     }

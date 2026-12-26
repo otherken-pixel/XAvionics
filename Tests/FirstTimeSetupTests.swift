@@ -167,6 +167,15 @@ final class FirstTimeSetupTests: XCTestCase {
             DeviceClass.inferred(isMac: false, idiomIsPhone: false, screenMinSide: 820, screenMaxSide: 1180),
             .iPad
         )
+        XCTAssertEqual(
+            DeviceClass.inferred(isMac: false, idiomIsPhone: true, screenMinSide: 390, screenMaxSide: 844),
+            .iPad,
+            "Ordinary iPhones must not be classified as a folded Duo"
+        )
+        XCTAssertEqual(
+            DeviceClass.inferred(isMac: false, idiomIsPhone: true, screenMinSide: 430, screenMaxSide: 932),
+            .iPad
+        )
         XCTAssertEqual(FirstTimeSetupStore.factoryDefaultPanel(for: .duoFolded), .gi275)
         XCTAssertEqual(FirstTimeSetupStore.panelChoices(for: .duoFolded), [.gi275])
 
@@ -205,6 +214,63 @@ final class FirstTimeSetupTests: XCTestCase {
         FirstTimeSetupStore.resetForRerun()
         XCTAssertFalse(FirstTimeSetupStore.hasCompleted())
         XCTAssertFalse(FirstTimeSetupStore.allowsLocalNetwork())
+    }
+
+    func testSceneActivationPreservesScanAndLiveSession() {
+        XCTAssertTrue(
+            FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(
+                setupPresenting: true,
+                isScanning: true,
+                beaconListening: true,
+                isLive: false,
+                isBench: false
+            )
+        )
+        XCTAssertTrue(
+            FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(
+                setupPresenting: true,
+                isScanning: false,
+                beaconListening: false,
+                isLive: true,
+                isBench: false
+            )
+        )
+        XCTAssertFalse(
+            FirstTimeSetupStore.shouldPreserveLinkOnSceneActivation(
+                setupPresenting: true,
+                isScanning: false,
+                beaconListening: false,
+                isLive: true,
+                isBench: true
+            )
+        )
+    }
+
+    func testConnectionOnlyScanRemembersBenchRestore() {
+        let setup = FirstTimeSetupController()
+        setup.presentConnectionStep()
+        setup.restoreBenchAfterConnectionOnlyScan = true
+        setup.dismissConnectionOnly()
+        XCTAssertTrue(setup.consumeBenchRestoreAfterConnectionOnlyScan())
+        XCTAssertFalse(setup.consumeBenchRestoreAfterConnectionOnlyScan())
+    }
+
+    func testFinishDoesNotNeedToRestartAnAlreadyChosenHost() {
+        let link = XPlaneLink()
+        XCTAssertFalse(link.isLive && !link.isBench)
+        // The live-session guard is endpoint based; an idle link must still be eligible to connect.
+        XCTAssertTrue(link.session.connectedEndpoint.isEmpty)
+    }
+
+    func testRerunInvokesLocalNetworkStopHandler() {
+        let previous = FirstTimeSetupStore.onRerun
+        var stopped = false
+        FirstTimeSetupStore.onRerun = { stopped = true }
+        FirstTimeSetupStore.complete()
+        FirstTimeSetupStore.resetForRerun()
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(FirstTimeSetupStore.allowsLocalNetwork())
+        FirstTimeSetupStore.onRerun = previous
     }
 
     func testBenchPreviewStopsAPreviousLiveDiscoverySocket() {

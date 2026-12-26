@@ -552,6 +552,11 @@ struct RootView: View {
         }
         .onChange(of: setup.isPresenting) { _, presenting in
             CockpitAudio.shared.setupMuted = presenting && !setup.connectionOnly && setup.step != .aiATC
+            if !presenting, setup.consumeBenchRestoreAfterConnectionOnlyScan(), !setup.choseLiveConnection {
+                bench = true
+                navigator.release()
+                link.start(host: host)
+            }
         }
         .aiATCConsentAlerts(atc: cockpit.atc)
     }
@@ -572,6 +577,9 @@ struct RootView: View {
     private func beginSetupScan() {
         FirstTimeSetupStore.unlockLocalNetwork()
         cockpit.startLocalNetworkServicesIfAllowed()
+        if setup.connectionOnly {
+            setup.restoreBenchAfterConnectionOnlyScan = bench || (link.isBench && !link.isBenchPreview)
+        }
         bench = false
         setup.choseBench = false
         setup.isScanning = true
@@ -670,7 +678,7 @@ struct RootView: View {
             if !link.isBench { link.start(host: host) }
         } else if setup.choseLiveConnection || setup.choseCompanionPairing {
             bench = false
-            if setup.choseLiveConnection, !host.isEmpty {
+            if setup.choseLiveConnection, !host.isEmpty, !alreadyConnected(to: host) {
                 link.beginUserDiscovery(host: host)
             }
         } else if link.isBenchPreview {
@@ -688,6 +696,14 @@ struct RootView: View {
         }
         refreshConnectTipEligibility()
         CockpitHaptics.modeEngage()
+    }
+
+    private func alreadyConnected(to host: String) -> Bool {
+        guard link.isLive, !link.isBench else { return false }
+        let endpoint = link.session.connectedEndpoint
+        let chosen = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !chosen.isEmpty else { return false }
+        return endpoint == chosen || endpoint.hasPrefix(chosen + ":") || endpoint.hasPrefix(chosen)
     }
 
     private func refreshConnectTipEligibility() {

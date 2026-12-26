@@ -50,9 +50,27 @@ enum FirstTimeSetupStore {
         recordLaunchOnce(defaults: defaults)
     }
 
+    /// Called when setup is rerun so PanelSync and the FMS bridge stop before the next Connect / Scan / Pair.
+    static var onRerun: (() -> Void)?
+
     static func resetForRerun(defaults: UserDefaults = .standard) {
         defaults.set(false, forKey: SettingKey.hasCompletedFirstTimeSetup)
         defaults.set(false, forKey: SettingKey.localNetworkDiscoveryUnlocked)
+        onRerun?()
+    }
+
+    /// Scene reactivation must not cancel an in-progress scan or an already-live X-Plane session.
+    static func shouldPreserveLinkOnSceneActivation(
+        setupPresenting: Bool,
+        isScanning: Bool,
+        beaconListening: Bool,
+        isLive: Bool,
+        isBench: Bool
+    ) -> Bool {
+        guard setupPresenting else { return false }
+        if isScanning || beaconListening { return true }
+        if isLive && !isBench { return true }
+        return false
     }
 
     static func recordLaunch(defaults: UserDefaults = .standard) {
@@ -241,6 +259,8 @@ final class FirstTimeSetupController: ObservableObject {
     @Published var pairingExpanded = false
     @Published var radioCheckStatus: String?
     @Published var scanGeneration = 0
+    /// Connection-only Scan temporarily leaves Bench Mode; restore it if the card is dismissed without connecting.
+    var restoreBenchAfterConnectionOnlyScan = false
     private var didSeedPresentation = false
     private(set) var activeDevice: DeviceClass = .iPad
     private var pausedTrainerForReduceMotion = false
@@ -359,6 +379,12 @@ final class FirstTimeSetupController: ObservableObject {
         connectionOnly = false
         isScanning = false
         step = .connect
+    }
+
+    func consumeBenchRestoreAfterConnectionOnlyScan() -> Bool {
+        let restore = restoreBenchAfterConnectionOnlyScan
+        restoreBenchAfterConnectionOnlyScan = false
+        return restore
     }
 
     var scanTimedOut: Bool {
